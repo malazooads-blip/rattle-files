@@ -1,0 +1,238 @@
+//! Dialogs use plain text for filenames. The application never constructs
+//! a shell command from a path or treats user text as markup.
+use crate::{App, Item, disk};
+use crate::ffi::*;
+use crate::ui::*;
+use crate::disk::{z, text, clean, display};
+use std::os::unix::fs::MetadataExt;
+
+unsafe fn dialog(parent: P, title: &str) -> (P, P) {
+    unsafe {
+        let d = gtk_dialog_new();
+        gtk_window_set_transient_for(d, parent);
+        gtk_window_set_title(d, z(title).as_ptr());
+        gtk_window_set_modal(d, 1);
+        gtk_window_set_default_size(d, 436, -1);
+        gtk_window_set_position(d, 4);
+        class(d, "rf", true);
+        gtk_container_set_border_width(d, 10);
+        let pane = gtk_box_new(1, 13);
+        margin(pane, 12, 15);
+        pack(gtk_dialog_get_content_area(d), pane, true);
+        let heading = label(title, "brand");
+        pack(pane, heading, false);
+        (d, pane)
+    }
+}
+
+unsafe fn paragraph(pane: P, message: &str) -> P {
+    unsafe {
+        let body = label(message, "");
+        gtk_label_set_line_wrap(body, 1);
+        gtk_label_set_line_wrap_mode(body, 2);
+        gtk_label_set_max_width_chars(body, 49);
+        gtk_label_set_lines(body, 12);
+        gtk_label_set_selectable(body, 1);
+        pack(pane, body, true);
+        body
+    }
+}
+
+unsafe fn buttons(dialog: P, action: &str, danger: bool) {
+    unsafe {
+        gtk_dialog_add_button(dialog, c"Cancel".as_ptr(), -6);
+        let ok = gtk_dialog_add_button(dialog, z(action).as_ptr(), -5);
+        class(ok, "action", true);
+        if danger { class(ok, "destructive-action", true); }
+        gtk_dialog_set_default_response(dialog, if danger { -6 } else { -5 });
+    }
+}
+
+impl App {
+    pub fn message(&self, title: &str, msg: &str) {
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, title);
+            paragraph(pane, msg);
+            gtk_dialog_add_button(dialog, c"Close".as_ptr(), -7);
+            gtk_dialog_set_default_response(dialog, -7);
+            gtk_widget_show_all(dialog);
+            gtk_dialog_run(dialog);
+            gtk_widget_destroy(dialog);
+        }
+    }
+
+    pub fn error(&self, title: &str, msg: &str) { self.message(title, msg); }
+
+    pub fn confirm_trash(&self, items: &[Item]) -> bool {
+        let prompt = if items.len() == 1 {
+            format!("Move “{}” to Trash?", clean(&items[0].name))
+        } else { format!("Move {} selected items to Trash?", items.len()) };
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, "Move to Trash");
+            paragraph(pane, &prompt);
+            buttons(dialog, "Move to Trash", true);
+            gtk_widget_show_all(dialog);
+            let yes = gtk_dialog_run(dialog) == -5;
+            gtk_widget_destroy(dialog);
+            yes
+        }
+    }
+
+    pub fn name_dialog(&mut self, command: usize, chosen: &[Item]) {
+        let is_rename = command == RENAME;
+        if is_rename && chosen.len() != 1 { return; }
+        let (title, action, initial) = if is_rename {
+            ("Rename", "Rename", chosen[0].name.as_str())
+        } else if command == NEW_FOLDER {
+            ("New folder", "Create", "New folder")
+        } else { ("New file", "Create", "Untitled.txt") };
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, title);
+            let entry = gtk_entry_new();
+            gtk_entry_set_activates_default(entry, 1);
+            gtk_entry_set_text(entry, z(initial).as_ptr());
+            pack(pane, entry, false);
+            let warning = paragraph(pane, "");
+            class(warning, "danger", true);
+            buttons(dialog, action, false);
+            gtk_widget_show_all(dialog);
+            gtk_widget_hide(warning);
+            gtk_widget_grab_focus(entry);
+            let mut end = -1;
+            if command == NEW_FILE || (is_rename && !chosen[0].dir) {
+                if let Some(i) = initial.rfind('.') {
+                    if i != 0 { end = initial[..i].chars().count() as i32; }
+                }
+            }
+            gtk_editable_select_region(entry, 0, end);
+            while gtk_dialog_run(dialog) == -5 {
+                let name = text(gtk_entry_get_text(entry));
+                let result = if is_rename { disk::rename(&chosen[0], &name) }
+                    else { disk::create(&self.cwd, &name, command == NEW_FOLDER) };
+                match result {
+                    Err(err) => {
+                        set_label(warning, &err);
+                        gtk_widget_show(warning);
+                        gtk_widget_grab_focus(entry);
+                    }
+                    Ok(path) => {
+                        gtk_widget_destroy(dialog);
+                        if name.starts_with('.') { self.hidden = true; }
+                        self.clear_search();
+                        self.refresh(&[path]);
+                        self.notify(if is_rename { "Renamed" } else { "Created" });
+                        return;
+                    }
+                }
+            }
+            gtk_widget_destroy(dialog);
+        }
+    }
+
+    pub fn properties(&self, item: &Item) {
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, "Properties");
+            let row = gtk_box_new(0, 13);
+            pack(row, symbol(&item.icon, 50), false);
+            let name = short_label(&clean(&item.name), "strong", 35);
+            tip(name, &clean(&item.name));
+            pack(row, name, true);
+            pack(pane, row, false);
+            let mut info = format!("{}\n\n{}", display(&item.path), item.kind);
+            if !item.dir { info.push_str(&format!("   ·   {} ({} bytes)", disk::bytes(item.size), item.size)); }
+            if item.valid { info.push_str(&format!("\nModified   {}", disk::date(item.modified))); }
+            if let Ok(m) = std::fs::symlink_metadata(&item.path) {
+                info.push_str(&format!("\nPermissions   {:o}", m.mode() & 0o7777));
+            }
+            if item.link {
+                if let Ok(target) = std::fs::read_link(&item.path) {
+                    info.push_str(&format!("\nLink target   {}", display(&target)));
+                }
+            }
+            paragraph(pane, &info);
+            gtk_dialog_add_button(dialog, c"Copy path".as_ptr(), 1);
+            gtk_dialog_add_button(dialog, c"Close".as_ptr(), -7);
+            gtk_dialog_set_default_response(dialog, -7);
+            gtk_widget_show_all(dialog);
+            let result = gtk_dialog_run(dialog);
+            gtk_widget_destroy(dialog);
+            if result == 1 { self.copy_text(&display(&item.path)); }
+        }
+    }
+
+    pub fn copy_text(&self, value: &str) {
+        unsafe {
+            let clipboard = gtk_clipboard_get(gdk_atom_intern_static_string(c"CLIPBOARD".as_ptr()));
+            gtk_clipboard_set_text(clipboard, z(value).as_ptr(), -1);
+            gtk_clipboard_store(clipboard);
+        }
+    }
+}
+
+unsafe fn shortcut_group(parent: P, title: &str, entries: &[(&str, &str)]) {
+    unsafe {
+        let group = gtk_box_new(1, 7);
+        pack(parent, group, false);
+        pack(group, label(title, "section"), false);
+        for &(keys, meaning) in entries {
+            let line = gtk_box_new(0, 14);
+            let name = label(keys, "strong");
+            gtk_widget_set_size_request(name, 116, -1);
+            pack(line, name, false);
+            pack(line, label(meaning, "muted"), true);
+            pack(group, line, false);
+        }
+    }
+}
+
+impl App {
+    pub fn shortcuts(&self) {
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, "Keyboard shortcuts");
+            let columns = gtk_box_new(0, 24);
+            let left = gtk_box_new(1, 18);
+            let right = gtk_box_new(1, 18);
+            pack(pane, columns, true);
+            pack(columns, left, true);
+            pack(columns, gtk_separator_new(1), false);
+            pack(columns, right, true);
+            shortcut_group(left, "BROWSE", &[
+                ("Alt+← / →", "Back / forward"),
+                ("Alt+↑", "Parent folder"),
+                ("Alt+Home", "Home folder"),
+                ("Ctrl+L", "Enter a path"),
+                ("Ctrl+F", "Find in folder"),
+                ("Ctrl+H", "Show hidden files"),
+                ("Ctrl+1 / 2", "List / grid"),
+                ("F5", "Refresh"),
+            ]);
+            shortcut_group(left, "WINDOW", &[
+                ("F1", "Keyboard shortcuts"),
+                ("Esc", "Clear or cancel"),
+                ("Ctrl+Q", "Quit"),
+            ]);
+            shortcut_group(right, "FILES", &[
+                ("Ctrl+N", "New file"),
+                ("Ctrl+Shift+N", "New folder"),
+                ("Ctrl+A", "Select all"),
+                ("Ctrl+C / X / V", "Copy / cut / paste"),
+                ("Ctrl+Shift+C", "Copy path"),
+                ("F2", "Rename"),
+                ("Space", "Properties"),
+                ("Delete", "Move to Trash"),
+            ]);
+            shortcut_group(right, "MEDIA VIEWER", &[
+                ("Page Up / Down", "Previous / next"),
+                ("+ / − / 0 / R", "Zoom / fit / rotate"),
+                ("Space / M", "Play or pause / mute"),
+                ("← / →", "Seek 5 seconds"),
+                ("F / Esc", "Full screen / back"),
+            ]);
+            gtk_dialog_add_button(dialog, c"Close".as_ptr(), -7);
+            gtk_dialog_set_default_response(dialog, -7);
+            gtk_widget_show_all(dialog);
+            gtk_dialog_run(dialog);
+            gtk_widget_destroy(dialog);
+        }
+    }
+}

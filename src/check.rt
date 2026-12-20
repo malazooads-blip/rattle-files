@@ -1,0 +1,106 @@
+#![targets("x86_64-linux")]
+mod disk;
+mod ffi;
+use disk::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::os::unix::fs::symlink;
+use std::time::Duration;
+
+#[unconfined]
+fn transfer(input: &Path, base: &Path, op: Operation, ok: bool) {
+    let job = start(vec![inspect(input.to_path_buf())], base.to_path_buf(), op);
+    for _ in 0..1000 {
+        if job.lock().finished {
+            let p = job.lock();
+            println!("{} completed, errors {:?}", p.completed, p.errors);
+            assert_eq!(p.errors.is_empty(), ok);
+            assert_eq!(p.completed, if ok { 1 } else { 0 });
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("Operation timed out");
+}
+
+#[unconfined]
+fn main() {
+    let base = PathBuf::from(std::env::var("RATTLE_TEST_DIR").unwrap());
+    fs::create_dir(&base).unwrap();
+    let a = create(&base, "A", true).unwrap();
+    let b = create(&base, "B", true).unwrap();
+    let f = create(&a, "صور جميلة.txt", false).unwrap();
+    fs::write(&f, b"original bytes").unwrap();
+    assert!(create(&a, "صور جميلة.txt", false).is_err());
+    for bad in ["", " ", "..", ".", "../out", "a/b", "a\0b"] {
+        assert!(check_name(bad).is_err());
+    }
+    let other = create(&a, "book.txt", false).unwrap();
+    assert!(rename(&inspect(other.clone()), "صور جميلة.txt").is_err());
+    assert_eq!(fs::read_to_string(&f).unwrap(), "original bytes");
+    let renamed = rename(&inspect(other), "book 2.txt").unwrap();
+    fs::write(&renamed, b"second document").unwrap();
+    symlink("book 2.txt", a.join("link")).unwrap();
+    create(&a, ".hidden", false).unwrap();
+    assert_eq!(read(&a, false).unwrap().len(), 3);
+    assert_eq!(read(&a, true).unwrap().len(), 4);
+    println!("Names, Unicode, hidden files and collision protection passed");
+    transfer(&a, &b, Operation::Copy, true);
+    assert_eq!(fs::read_to_string(b.join("A/صور جميلة.txt")).unwrap(), "original bytes");
+    assert_eq!(fs::read_link(b.join("A/link")).unwrap(), PathBuf::from("book 2.txt"));
+    transfer(&a, &b, Operation::Copy, false);
+    transfer(&a, &a, Operation::Copy, false);
+    transfer(&f, &a, Operation::Copy, true);
+    assert_eq!(fs::read_to_string(a.join("صور جميلة (copy).txt")).unwrap(), "original bytes");
+    transfer(&f, &b, Operation::Move, true);
+    assert!(!f.exists() && b.join("صور جميلة.txt").exists());
+    transfer(&b.join("صور جميلة.txt"), &base, Operation::Trash, true);
+    assert!(!b.join("صور جميلة.txt").exists());
+    assert!(a.join("book 2.txt").exists());
+    println!("Copy, move, Trash and links passed");
+
+    let media = create(&base, "Media", true).unwrap();
+    for name in ["صورة جميلة.JpG", "sample.png", "photo.webp", "drawing.SVG"] {
+        assert_eq!(inspect(create(&media, name, false).unwrap()).kind, "Image");
+    }
+    for name in ["فيلم.MP4", "A & B.webm", "holiday.mov", "video.mkv"] {
+        assert_eq!(inspect(create(&media, name, false).unwrap()).kind, "Video");
+    }
+    assert!(inspect(create(&media, "folder.png", true).unwrap()).dir);
+    assert_eq!(inspect(create(&media, "pic.png.txt", false).unwrap()).kind, "Text document");
+    println!("Media names, extensions and folders passed");
+
+    let c = create(&base, "C", true).unwrap();
+    symlink(&a, c.join("shortcut")).unwrap();
+    transfer(&a, &c.join("shortcut"), Operation::Copy, false);
+    symlink("missing", c.join("book 2.txt")).unwrap();
+    transfer(&renamed, &c, Operation::Copy, false);
+    transfer(&renamed, &c, Operation::Move, false);
+    assert_eq!(fs::read_link(c.join("book 2.txt")).unwrap(), PathBuf::from("missing"));
+    assert_eq!(fs::read_to_string(&renamed).unwrap(), "second document");
+
+    let blob = vec![42u8; 1048595];
+    let large = a.join("a > b & c.bin");
+    fs::write(&large, &blob).unwrap();
+    transfer(&large, &c, Operation::Copy, true);
+    assert_eq!(fs::read(c.join("a > b & c.bin")).unwrap(), blob);
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(Progress {
+        completed: 0, total: 1, bytes: 0, name: String::new(),
+        cancel: true, finished: false, errors: Vec::new(), written: Vec::new(),
+    }));
+    assert!(perform(&inspect(large.clone()), &b, Operation::Copy, &progress).is_err());
+    assert!(!b.join("a > b & c.bin").exists());
+    assert!(read(&b, true).unwrap().iter().all(|x| !x.name.starts_with(".rattle-files-")));
+
+    let original = inspect(large.clone());
+    let saved = rename(&original, "saved.bin").unwrap();
+    fs::File::create_new(&large).unwrap();
+    assert!(unchanged(&original).is_err());
+    assert!(perform(&original, &b, Operation::Trash, &progress).is_err());
+    assert!(large.exists() && saved.exists());
+    let raw = a.join(std::ffi::OsString::from_vec(vec![0xff, 0xfe, 0x61]));
+    fs::write(&raw, b"native name").unwrap();
+    transfer(&raw, &c, Operation::Copy, true);
+    assert_eq!(fs::read(c.join(raw.file_name().unwrap())).unwrap(), b"native name".to_vec());
+    println!("Multi-buffer files, links, non-UTF-8 names, stale selections and cancellation passed");
+}

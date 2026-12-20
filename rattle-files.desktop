@@ -1,0 +1,16 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Rattle Files
+GenericName=File Manager
+GenericName[ar]=مدير الملفات
+Comment=Organize local files, view pictures and play videos
+Comment[ar]=نظّم ملفاتك واعرض الصور وشغّل الفيديو
+Exec=rattle-files %f
+Icon=rattle-files
+Terminal=false
+Categories=System;FileTools;FileManager;
+Keywords=Folders;Files;Images;Videos;
+Keywords[ar]=مجلدات;ملفات;صور;فيديو;
+StartupNotify=false
+StartupWMClass=rattle-files

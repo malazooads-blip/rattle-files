@@ -1,0 +1,417 @@
+//! Local filesystem operations. Retain the original Linux path bytes separately
+//! from the display text, including for names that are not valid UTF-8.
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::io;
+use std::os::linux;
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use crate::ffi::*;
+
+#[derive(Clone, Drop)]
+pub struct Item {
+    pub path: PathBuf,
+    pub name: String,
+    pub folded: String,
+    pub sort_key: Vec<u8>,
+    pub kind: String,
+    pub icon: String,
+    pub dir: bool,
+    pub link: bool,
+    pub size: u64,
+    pub modified: i64,
+    pub valid: bool,
+    pub identity: (u64, u64),
+}
+
+pub fn z(s: &str) -> CString {
+    CString::new(s.as_bytes().to_vec()).unwrap()
+}
+
+pub fn path_z(path: &Path) -> CString {
+    CString::new(path.as_os_str().as_bytes().to_vec()).unwrap()
+}
+
+pub unsafe fn text(p: S) -> String {
+    if p.is_null() { return String::new(); }
+    unsafe { CStr::from_ptr(p).to_string_lossy().to_string() }
+}
+
+pub fn display(path: &Path) -> String {
+    path.to_string_lossy().to_string()
+}
+
+pub fn basename(path: &Path) -> String {
+    match path.file_name() {
+        Some(name) => name.to_string_lossy().to_string(),
+        None => "File System".to_string(),
+    }
+}
+
+pub fn clean(s: &str) -> String {
+    s.replace('\n', "↵").replace('\r', "↵").replace('\t', "⇥")
+}
+
+pub fn bytes(n: u64) -> String {
+    if n < 1024 { return format!("{} B", n); }
+    let units = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    let mut unit = 0;
+    let mut amount = n as f64 / 1024.0;
+    while amount >= 1024.0 && unit < 5 {
+        unit += 1;
+        amount /= 1024.0;
+    }
+    format!("{:.1} {}", amount, units[unit])
+}
+
+pub fn date(seconds: i64) -> String {
+    unsafe {
+        let local = g_date_time_new_from_unix_local(seconds);
+        if local.is_null() { return "—".to_string(); }
+        let stamp = g_date_time_format(local, c"%b %e, %Y   %H:%M".as_ptr());
+        let result = text(stamp as S);
+        g_free(stamp);
+        g_date_time_unref(local);
+        result
+    }
+}
+
+fn category(path: &Path, dir: bool, link: bool, regular: bool) -> (String, String) {
+    if link {
+        let label = if dir { "Folder link" } else { "Symbolic link" };
+        return (label.to_string(), (if dir { "folder" } else { "emblem-symbolic-link" }).to_string());
+    }
+    if dir { return ("Folder".to_string(), "folder".to_string()); }
+    if !regular { return ("Special file".to_string(), "application-octet-stream".to_string()); }
+    let ext = match path.extension() {
+        Some(s) => s.to_string_lossy().to_lowercase(),
+        None => String::new(),
+    };
+    let (kind, icon) = match ext.as_str() {
+        "pdf" => ("PDF document", "application-pdf"),
+        "txt" | "log" | "rtf" => ("Text document", "text-x-generic"),
+        "md" | "mdx" | "markdown" => ("Markdown", "text-x-generic"),
+        "docx" | "doc" | "odt" => ("Document", "x-office-document"),
+        "csv" | "tsv" | "ods" | "xls" | "xlsx" => ("Spreadsheet", "x-office-spreadsheet"),
+        "odp" | "ppt" | "pptx" => ("Presentation", "x-office-presentation"),
+        "heic" | "heif" | "jxl" | "svg" | "avif" | "webp" | "bmp" | "jpeg" | "jpg" | "png" | "gif" | "tif" | "tiff" | "ico" => ("Image", "image-x-generic"),
+        "mp3" | "flac" | "wav" | "m4a" | "ogg" | "aac" | "opus" => ("Audio", "audio-x-generic"),
+        "mkv" | "wmv" | "mpg" | "ogv" | "3gp" | "mts" | "m2ts" | "flv" | "webm" | "mp4" | "avi" | "mov" | "m4v" | "mpeg" => ("Video", "video-x-generic"),
+        "tar" | "xz" | "bz2" | "gz" | "zst" | "tgz" | "zip" | "rar" | "7z" => ("Archive", "package-x-generic"),
+        "html" | "htm" => ("Web page", "text-html"),
+        "rt" => ("Rattle source", "text-x-script"),
+        "rs" | "py" | "sh" | "c" | "cpp" | "h" | "go" | "java" | "js" | "ts" | "tsx" | "css" | "jsx" | "rb" | "php" => ("Source code", "text-x-script"),
+        "json" | "yml" | "yaml" | "toml" | "xml" | "ini" | "conf" => ("Data file", "text-x-generic"),
+        "ttf" | "otf" | "woff" | "woff2" => ("Font", "font-x-generic"),
+        "rpm" | "deb" | "appimage" => ("Package", "package-x-generic"),
+        "iso" | "img" => ("Disk image", "media-optical"),
+        _ => ("File", "text-x-generic"),
+    };
+    (kind.to_string(), icon.to_string())
+}
+
+fn key_for(name: &str) -> Vec<u8> {
+    unsafe {
+        let key = g_utf8_collate_key_for_filename(z(name).as_ptr(), -1);
+        if key.is_null() { return name.as_bytes().to_vec(); }
+        let bytes = CStr::from_ptr(key as S).to_bytes().to_vec();
+        g_free(key);
+        bytes
+    }
+}
+
+pub fn inspect(path: PathBuf) -> Item {
+    let name = basename(&path);
+    let folded = name.to_lowercase();
+    let sort_key = key_for(&folded);
+    let (dir, link, regular, size, modified, valid, identity) = match fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            let link = meta.file_type().is_symlink();
+            let dir = meta.is_dir() || (link && path.is_dir());
+            (dir, link, meta.is_file(), meta.len(), meta.mtime(), true, (meta.dev(), meta.ino()))
+        }
+        Err(_) => (false, false, false, 0, 0, false, (0, 0)),
+    };
+    let (kind, icon) = category(&path, dir, link, regular);
+    Item { path, name, folded, sort_key, kind, icon, dir, link, size, modified, valid, identity }
+}
+
+pub fn read(folder: &Path, hidden: bool) -> Result<Vec<Item>, String> {
+    let mut entries = Vec::new();
+    let stream = fs::read_dir(folder).map_err(|e| e.to_string())?;
+    for child in stream {
+        let entry = child.map_err(|e| e.to_string())?;
+        if !hidden && entry.file_name().as_bytes().starts_with(b".") { continue; }
+        entries.push(inspect(entry.path()));
+    }
+    Ok(entries)
+}
+
+pub fn sort(entries: &mut Vec<Item>, field: i32, reverse: bool) {
+    entries.sort_unstable_by(|a, b| {
+        if a.dir != b.dir { return b.dir.cmp(&a.dir); }
+        let order = match field {
+            1 => a.size.cmp(&b.size),
+            2 => a.kind.cmp(&b.kind),
+            3 => a.modified.cmp(&b.modified),
+            _ => a.sort_key.cmp(&b.sort_key),
+        };
+        let order = order.then_with(|| a.sort_key.cmp(&b.sort_key)).then_with(|| a.path.cmp(&b.path));
+        if reverse { order.reverse() } else { order }
+    });
+}
+
+pub fn check_name(name: &str) -> Result<(), String> {
+    if name.trim().is_empty() { return Err("Enter a name.".to_string()); }
+    if name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err("Choose a single name without a slash, other than . or ..".to_string());
+    }
+    if name.len() > 255 { return Err("This name is longer than 255 bytes.".to_string()); }
+    Ok(())
+}
+
+pub fn create(base: &Path, name: &str, folder: bool) -> Result<PathBuf, String> {
+    check_name(name)?;
+    let dest = base.join(name);
+    if folder {
+        fs::create_dir(&dest).map_err(|e| e.to_string())?;
+    } else {
+        fs::File::create_new(&dest).map_err(|e| e.to_string())?;
+    }
+    Ok(dest)
+}
+
+// Atomic no-replace even if a different process creates the destination
+// between selection and confirmation. Linux AT_FDCWD is -100, RENAME_NOREPLACE is 1.
+pub fn move_to(old: &Path, new: &Path) -> Result<(), String> {
+    let src = path_z(old);
+    let dst = path_z(new);
+    let result = linux::renameat2(4294967196, src.as_bytes_with_nul(), 4294967196, dst.as_bytes_with_nul(), 1);
+    if result == 0 { return Ok(()); }
+    if result == -18 { return Err("These locations are on different drives. Copy first, then move the original to Trash.".to_string()); }
+    if result == -17 { return Err("An item with that name already exists.".to_string()); }
+    Err(io::Error::from_raw_os_error((-result) as i32).to_string())
+}
+
+pub fn unchanged(item: &Item) -> Result<(), String> {
+    let m = fs::symlink_metadata(&item.path).map_err(|e| e.to_string())?;
+    if !item.valid || (m.dev(), m.ino()) != item.identity {
+        return Err("The selected item changed on disk. Refresh and select it again.".to_string());
+    }
+    Ok(())
+}
+
+pub fn rename(item: &Item, name: &str) -> Result<PathBuf, String> {
+    check_name(name)?;
+    unchanged(item)?;
+    let dest = item.path.with_file_name(name);
+    if dest != item.path { move_to(&item.path, &dest)?; }
+    Ok(dest)
+}
+
+unsafe fn gio_error(error: *mut GError) -> String {
+    if error.is_null() { return "The desktop could not complete this operation.".to_string(); }
+    unsafe {
+        let message = text((*error).message);
+        g_error_free(error);
+        message
+    }
+}
+
+pub fn trash(path: &Path) -> Result<(), String> {
+    unsafe {
+        let file = g_file_new_for_path(path_z(path).as_ptr());
+        let mut error = std::ptr::null_mut::<GError>();
+        let ok = g_file_trash(file, std::ptr::null_mut::<u8>(), &mut error);
+        g_object_unref(file);
+        if ok == 0 { Err(gio_error(error)) } else { Ok(()) }
+    }
+}
+
+pub fn launch(path: &Path) -> Result<(), String> {
+    if !path.is_file() { return Err("Only regular files can be opened in an application.".to_string()); }
+    unsafe {
+        let file = g_file_new_for_path(path_z(path).as_ptr());
+        let uri = g_file_get_uri(file);
+        let mut error = std::ptr::null_mut::<GError>();
+        let ok = g_app_info_launch_default_for_uri(uri as S, std::ptr::null_mut::<u8>(), &mut error);
+        g_free(uri);
+        g_object_unref(file);
+        if ok == 0 { Err(gio_error(error)) } else { Ok(()) }
+    }
+}
+
+// Work on a separate thread so the window stays usable during large transfers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Operation { Copy, Move, Trash }
+
+#[derive(Drop)]
+pub struct Progress {
+    pub completed: usize,
+    pub total: usize,
+    pub bytes: u64,
+    pub name: String,
+    pub cancel: bool,
+    pub finished: bool,
+    pub errors: Vec<String>,
+    pub written: Vec<PathBuf>,
+}
+
+pub type Job = Arc<Mutex<Progress>>;
+
+fn next_copy(source: &Path, base: &Path, folder: bool) -> Result<PathBuf, String> {
+    let raw = source.file_name().ok_or("This location cannot be copied.".to_string())?;
+    let original = base.join(raw);
+    if original != source { return Ok(original); }
+    let name = raw.to_str().ok_or("Rename this file to a UTF-8 name before duplicating it here.".to_string())?;
+    let mut stem = name;
+    let mut suffix = "";
+    if !folder {
+        if let Some(i) = name.rfind('.') {
+            if i != 0 {
+                stem = &name[..i];
+                suffix = &name[i..];
+            }
+        }
+    }
+    for i in 1..10001 {
+        let label = if i == 1 { "copy".to_string() } else { format!("copy {}", i) };
+        let candidate = base.join(format!("{} ({}){}", stem, label, suffix));
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("Choose a different destination.".to_string())
+}
+
+fn copy_data(source: &Path, dest: &Path, progress: &Job) -> io::Result<()> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{OpenOptionsExt, DirBuilderExt, PermissionsExt};
+    let mut queue = vec![(source.to_path_buf(), dest.to_path_buf())];
+    let mut buffer = vec![0u8; 262144];
+    let mut directories = Vec::new();
+    while let Some((input, output)) = queue.pop() {
+        if progress.lock().cancel { return Err(io::Error::other("Copy cancelled.")); }
+        let m = fs::symlink_metadata(&input)?;
+        if m.file_type().is_symlink() {
+            symlink(fs::read_link(&input)?, &output)?;
+        } else if m.is_dir() {
+            fs::DirBuilder::new().mode(0o700).create(&output)?;
+            directories.push((output.clone(), m.mode() & 0o777, m.modified().ok()));
+            for entry in fs::read_dir(&input)? {
+                let child = entry?;
+                queue.push((child.path(), output.join(child.file_name())));
+            }
+        } else if m.is_file() {
+            // O_NOFOLLOW and O_NONBLOCK protect against a last-minute link or FIFO.
+            let mut from = fs::OpenOptions::new().read(true).custom_flags(0x20800).open(&input)?;
+            let opened = from.metadata()?;
+            if !opened.is_file() || opened.dev() != m.dev() || opened.ino() != m.ino() {
+                return Err(io::Error::other("The source file changed during the copy."));
+            }
+            let mut to = fs::OpenOptions::new().write(true).create_new(true).mode(m.mode() & 0o777).open(&output)?;
+            let mut copied = 0u64;
+            loop {
+                if progress.lock().cancel { return Err(io::Error::other("Copy cancelled.")); }
+                let n = from.read(&mut buffer)?;
+                if n == 0 { break; }
+                to.write_all(&buffer[..n])?;
+                copied += n as u64;
+                progress.lock().bytes += n as u64;
+            }
+            to.flush()?;
+            let end = from.metadata()?;
+            if end.len() != copied || opened.len() != copied || opened.mtime() != end.mtime() || opened.mtime_nsec() != end.mtime_nsec() {
+                return Err(io::Error::other("The source changed during the copy. Try again."));
+            }
+            if let Ok(time) = opened.modified() { let _ = to.set_modified(time); }
+        } else {
+            return Err(io::Error::other("Special files cannot be copied."));
+        }
+    }
+    // Apply final folder attributes after populating each directory.
+    while let Some((path, mode, modified)) = directories.pop() {
+        let dir = fs::OpenOptions::new().read(true).custom_flags(0x30000).open(&path)?;
+        if let Some(time) = modified { let _ = dir.set_modified(time); }
+        let _ = dir.set_permissions(fs::Permissions::from_mode(mode & 0o755));
+    }
+    Ok(())
+}
+
+fn copy_to(item: &Item, base: &Path, job: &Job) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let src = &item.path;
+    if item.dir && !item.link {
+        let parent = fs::canonicalize(base).map_err(|e| e.to_string())?;
+        let original = fs::canonicalize(src).map_err(|e| e.to_string())?;
+        if parent.starts_with(&original) {
+            return Err("Choose a destination outside the source folder.".to_string());
+        }
+    }
+    let dest = next_copy(src, base, item.dir)?;
+    if fs::symlink_metadata(&dest).is_ok() {
+        return Err("An item with this name already exists. Nothing was replaced.".to_string());
+    }
+    // Stage inside a new private directory. Publish only a completed copy.
+    let staging = base.join(format!(".rattle-files-{}-{}", std::process::id(), unsafe { g_get_monotonic_time() }));
+    fs::DirBuilder::new().mode(0o700).create(&staging).map_err(|e| e.to_string())?;
+    let payload = staging.join("contents");
+    let created = fs::symlink_metadata(&staging).map_err(|e| e.to_string())?;
+    let result = copy_data(src, &payload, job).map_err(|e| e.to_string())
+        .and_then(|_| if job.lock().cancel { Err("Copy cancelled.".to_string()) } else { Ok(()) })
+        .and_then(|_| move_to(&payload, &dest));
+    // Only this operation's private staging area can ever be removed.
+    if let Ok(current) = fs::symlink_metadata(&staging) {
+        if current.is_dir() && current.dev() == created.dev() && current.ino() == created.ino() {
+            if result.is_ok() { let _ = fs::remove_dir(&staging); }
+            else { let _ = fs::remove_dir_all(&staging); }
+        }
+    }
+    result?;
+    Ok(dest)
+}
+
+pub fn perform(item: &Item, base: &Path, op: Operation, progress: &Job) -> Result<Option<PathBuf>, String> {
+    unchanged(item)?;
+    match op {
+        Operation::Trash => {
+            trash(&item.path)?;
+            Ok(None)
+        }
+        Operation::Move => {
+            let name = item.path.file_name().ok_or("This location cannot be moved.".to_string())?;
+            let dest = base.join(name);
+            if dest != item.path { move_to(&item.path, &dest)?; }
+            Ok(Some(dest))
+        }
+        Operation::Copy => Ok(Some(copy_to(item, base, progress)?)),
+    }
+}
+
+pub fn start(items: Vec<Item>, base: PathBuf, op: Operation) -> Job {
+    let job = Arc::new(Mutex::new(Progress {
+        completed: 0, total: items.len(), bytes: 0, name: String::new(),
+        cancel: false, finished: false, errors: Vec::new(), written: Vec::new(),
+    }));
+    let state = job.clone();
+    std::thread::spawn_detached(move || {
+        for item in items {
+            if state.lock().cancel { break; }
+            state.lock().name = item.name.clone();
+            let result = perform(&item, &base, op, &state);
+            let mut status = state.lock();
+            match result {
+                Ok(written) => {
+                    status.completed += 1;
+                    if let Some(dest) = written { status.written.push(dest); }
+                }
+                Err(e) => status.errors.push(format!("{} — {}", clean(&item.name), e)),
+            }
+        }
+        state.lock().finished = true;
+    });
+    job
+}

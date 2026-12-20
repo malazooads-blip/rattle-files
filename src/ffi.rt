@@ -1,0 +1,319 @@
+//! Narrow x86-64 bindings for GLib, GIO and GTK 3.
+pub type P = *mut u8;
+pub type S = *const i8;
+
+#[repr(C)]
+pub struct GError {
+    pub domain: u32,
+    pub code: i32,
+    pub message: S,
+}
+
+unsafe extern "C" {
+    pub fn g_free(p: P);
+    pub fn g_date_time_new_from_unix_local(stamp: i64) -> P;
+    pub fn g_date_time_format(time: P, pattern: S) -> P;
+    pub fn g_date_time_unref(time: P);
+    pub fn g_utf8_collate_key_for_filename(name: S, len: isize) -> P;
+    pub fn g_object_unref(obj: P);
+    pub fn g_error_free(err: *mut GError);
+    pub fn g_file_new_for_path(path: S) -> P;
+    pub fn g_file_get_uri(file: P) -> P;
+    pub fn g_file_trash(file: P, cancel: P, error: *mut *mut GError) -> i32;
+    pub fn g_app_info_launch_default_for_uri(uri: S, context: P, error: *mut *mut GError) -> i32;
+}
+
+unsafe extern "C" {
+    pub fn g_get_monotonic_time() -> i64;
+    pub fn g_app_info_launch_default_for_uri_async(uri: S, context: P, cancel: P, callback: P, data: P);
+}
+
+#[repr(C)]
+pub struct Link {
+    pub data: P,
+    pub next: *mut Link,
+    pub prev: *mut Link,
+}
+
+#[repr(C)]
+#[derive(Drop)]
+pub struct Iter {
+    pub stamp: i32,
+    pub a: P,
+    pub b: P,
+    pub c: P,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Color { pub r: f64, pub g: f64, pub b: f64, pub a: f64 }
+
+pub type Callback = extern "C" fn(P, P);
+pub type Event = extern "C" fn(P, P, P) -> i32;
+pub type Timer = extern "C" fn(P) -> i32;
+pub type Row = extern "C" fn(P, P, P, P);
+pub type Tile = extern "C" fn(P, P, P);
+
+unsafe extern "C" {
+    pub fn gtk_init_check(argc: P, argv: P) -> i32;
+    pub fn gtk_main();
+    pub fn gtk_main_quit();
+    pub fn g_set_application_name(name: S);
+    pub fn g_set_prgname(name: S);
+    pub fn g_get_user_special_dir(kind: i32) -> S;
+    pub fn g_list_free(list: *mut Link);
+    pub fn g_timeout_add(ms: u32, call: Timer, data: P) -> u32;
+    pub fn g_source_remove(id: u32) -> i32;
+    pub fn g_object_set_data(obj: P, name: S, data: P);
+    pub fn g_object_get_data(obj: P, name: S) -> P;
+    #[link_name = "g_signal_connect_data"]
+    pub fn hook(obj: P, signal: S, call: Callback, data: P, free: P, flags: i32) -> usize;
+    #[link_name = "g_signal_connect_data"]
+    pub fn hook_event(obj: P, signal: S, call: Event, data: P, free: P, flags: i32) -> usize;
+    #[link_name = "g_signal_connect_data"]
+    pub fn hook_row(obj: P, signal: S, call: Row, data: P, free: P, flags: i32) -> usize;
+    #[link_name = "g_signal_connect_data"]
+    pub fn hook_tile(obj: P, signal: S, call: Tile, data: P, free: P, flags: i32) -> usize;
+    #[link_name = "g_object_set"]
+    pub fn set_int(obj: P, attr: S, value: i32, end: P);
+    pub fn gdk_event_get_keyval(event: P, value: *mut u32) -> i32;
+    pub fn gdk_event_get_state(event: P, value: *mut u32) -> i32;
+    pub fn gdk_event_get_button(event: P, value: *mut u32) -> i32;
+    pub fn gdk_event_get_coords(event: P, x: *mut f64, y: *mut f64) -> i32;
+    pub fn gdk_keyval_to_lower(code: u32) -> u32;
+    pub fn gdk_screen_get_default() -> P;
+    pub fn gdk_pixbuf_get_type() -> usize;
+    pub fn gdk_pixbuf_new_from_file_at_scale(path: S, w: i32, h: i32, aspect: i32, err: P) -> P;
+    pub fn gdk_pixbuf_loader_new() -> P;
+    pub fn gdk_pixbuf_loader_write(loader: P, data: *const u8, size: usize, err: P) -> i32;
+    pub fn gdk_pixbuf_loader_close(loader: P, err: P) -> i32;
+    pub fn gdk_pixbuf_loader_get_pixbuf(loader: P) -> P;
+    pub fn g_object_ref(obj: P) -> P;
+    pub fn gdk_atom_intern_static_string(s: S) -> P;
+    pub fn gtk_clipboard_get(atom: P) -> P;
+    pub fn gtk_clipboard_set_text(board: P, value: S, len: i32);
+    pub fn gtk_clipboard_store(board: P);
+    pub fn gtk_window_new(kind: i32) -> P;
+    pub fn gtk_window_set_title(win: P, title: S);
+    pub fn gtk_window_set_icon(win: P, img: P);
+    pub fn gtk_window_set_default_size(win: P, w: i32, h: i32);
+    pub fn gtk_window_set_position(win: P, pos: i32);
+    pub fn gtk_window_set_transient_for(win: P, parent: P);
+    pub fn gtk_window_set_modal(win: P, modal: i32);
+    pub fn gtk_window_set_resizable(win: P, value: i32);
+    pub fn gtk_window_get_focus(win: P) -> P;
+    pub fn gtk_widget_show_all(widget: P);
+    pub fn gtk_widget_show(widget: P);
+    pub fn gtk_widget_hide(widget: P);
+    pub fn gtk_widget_set_visible(widget: P, show: i32);
+    pub fn gtk_widget_get_visible(widget: P) -> i32;
+    pub fn gtk_widget_destroy(widget: P);
+    pub fn gtk_widget_grab_focus(widget: P);
+    pub fn gtk_widget_set_size_request(widget: P, w: i32, h: i32);
+    pub fn gtk_widget_set_hexpand(widget: P, expand: i32);
+    pub fn gtk_widget_set_vexpand(widget: P, expand: i32);
+    pub fn gtk_widget_set_valign(widget: P, align: i32);
+    pub fn gtk_widget_set_halign(widget: P, align: i32);
+    pub fn gtk_widget_set_sensitive(widget: P, value: i32);
+    pub fn gtk_widget_set_tooltip_text(widget: P, value: S);
+    pub fn gtk_widget_get_style_context(widget: P) -> P;
+    pub fn gtk_widget_set_margin_start(widget: P, n: i32);
+    pub fn gtk_widget_set_margin_end(widget: P, n: i32);
+    pub fn gtk_widget_set_margin_top(widget: P, n: i32);
+    pub fn gtk_widget_set_margin_bottom(widget: P, n: i32);
+    pub fn gtk_style_context_add_class(ctx: P, name: S);
+    pub fn gtk_style_context_remove_class(ctx: P, name: S);
+    pub fn gtk_style_context_get_color(ctx: P, state: i32, color: *mut Color);
+    pub fn gtk_style_context_add_provider_for_screen(screen: P, provider: P, priority: u32);
+    pub fn gtk_css_provider_new() -> P;
+    pub fn gtk_css_provider_load_from_data(provider: P, css: S, len: isize, err: *mut *mut GError) -> i32;
+    pub fn gtk_container_add(container: P, widget: P);
+    pub fn gtk_container_get_children(container: P) -> *mut Link;
+    pub fn gtk_container_set_border_width(container: P, n: u32);
+    pub fn gtk_box_new(vertical: i32, spacing: i32) -> P;
+    pub fn gtk_box_pack_start(container: P, widget: P, expand: i32, fill: i32, padding: u32);
+    pub fn gtk_button_new() -> P;
+    pub fn gtk_button_new_with_label(label: S) -> P;
+    pub fn gtk_button_set_relief(btn: P, kind: i32);
+    pub fn gtk_label_new(value: S) -> P;
+    pub fn gtk_label_set_text(label: P, value: S);
+    pub fn gtk_label_set_xalign(label: P, value: f32);
+    pub fn gtk_label_set_ellipsize(label: P, kind: i32);
+    pub fn gtk_label_set_max_width_chars(label: P, n: i32);
+    pub fn gtk_label_set_selectable(label: P, selectable: i32);
+    pub fn gtk_label_set_line_wrap(label: P, wrap: i32);
+    pub fn gtk_label_set_line_wrap_mode(label: P, mode: i32);
+    pub fn gtk_label_set_lines(label: P, n: i32);
+    pub fn gtk_image_new_from_icon_name(icon: S, size: i32) -> P;
+    pub fn gtk_image_set_pixel_size(image: P, px: i32);
+    pub fn gtk_image_new_from_pixbuf(pixbuf: P) -> P;
+    pub fn gtk_icon_theme_get_default() -> P;
+    pub fn gtk_icon_theme_load_icon(theme: P, name: S, size: i32, flags: i32, err: P) -> P;
+    pub fn gtk_entry_new() -> P;
+    pub fn gtk_search_entry_new() -> P;
+    pub fn gtk_entry_set_text(entry: P, value: S);
+    pub fn gtk_entry_get_text(entry: P) -> S;
+    pub fn gtk_entry_set_placeholder_text(entry: P, value: S);
+    pub fn gtk_entry_set_activates_default(entry: P, flag: i32);
+    pub fn gtk_editable_select_region(entry: P, start: i32, end: i32);
+    pub fn gtk_progress_bar_new() -> P;
+    pub fn gtk_progress_bar_set_fraction(bar: P, x: f64);
+    pub fn gtk_separator_new(vertical: i32) -> P;
+    pub fn gtk_spinner_new() -> P;
+    pub fn gtk_spinner_start(spinner: P);
+    pub fn gtk_spinner_stop(spinner: P);
+    pub fn gtk_scrolled_window_new(horizontal: P, vertical: P) -> P;
+    pub fn gtk_scrolled_window_set_policy(scroll: P, x: i32, y: i32);
+    pub fn gtk_scrolled_window_get_vadjustment(scroll: P) -> P;
+    pub fn gtk_adjustment_set_value(adj: P, value: f64);
+    pub fn gtk_adjustment_get_value(adj: P) -> f64;
+    pub fn gtk_stack_new() -> P;
+    pub fn gtk_stack_add_named(stack: P, child: P, name: S);
+    pub fn gtk_stack_set_visible_child(stack: P, child: P);
+    pub fn gtk_stack_set_homogeneous(stack: P, flag: i32);
+    pub fn gtk_dialog_new() -> P;
+    pub fn gtk_dialog_add_button(dialog: P, text: S, response: i32) -> P;
+    pub fn gtk_dialog_set_default_response(dialog: P, response: i32);
+    pub fn gtk_dialog_get_content_area(dialog: P) -> P;
+    pub fn gtk_dialog_run(dialog: P) -> i32;
+    pub fn gtk_menu_new() -> P;
+    pub fn gtk_menu_item_new_with_label(label: S) -> P;
+    pub fn gtk_separator_menu_item_new() -> P;
+    pub fn gtk_menu_shell_append(menu: P, widget: P);
+    pub fn gtk_menu_popup_at_pointer(menu: P, event: P);
+    pub fn gtk_menu_popup_at_widget(menu: P, widget: P, a: i32, b: i32, event: P);
+    pub fn gtk_menu_attach_to_widget(menu: P, widget: P, detach: P);
+    pub fn gtk_list_store_newv(n: i32, types: *mut usize) -> P;
+    pub fn gtk_list_store_append(model: P, iter: *mut Iter);
+    #[link_name = "gtk_list_store_set"]
+    pub fn fill(model: P, iter: *mut Iter, c0: i32, pix: P, c1: i32, name: S, c2: i32, size: S, c3: i32, kind: S, c4: i32, modified: S, c5: i32, tip: S, end: i32);
+    pub fn gtk_tree_view_new() -> P;
+    pub fn gtk_tree_view_set_model(view: P, model: P);
+    pub fn gtk_tree_view_set_enable_search(view: P, value: i32);
+    pub fn gtk_tree_view_set_rubber_banding(view: P, enabled: i32);
+    pub fn gtk_tree_view_set_tooltip_column(view: P, col: i32);
+    pub fn gtk_tree_view_get_selection(view: P) -> P;
+    pub fn gtk_tree_view_get_path_at_pos(view: P, x: i32, y: i32, path: *mut P, column: P, cx: P, cy: P) -> i32;
+    pub fn gtk_tree_view_scroll_to_cell(view: P, path: P, column: P, align: i32, row: f32, col: f32);
+    pub fn gtk_tree_view_append_column(view: P, column: P) -> i32;
+    pub fn gtk_tree_view_column_new() -> P;
+    pub fn gtk_tree_view_column_set_title(col: P, title: S);
+    pub fn gtk_tree_view_column_set_expand(col: P, flag: i32);
+    pub fn gtk_tree_view_column_set_min_width(col: P, px: i32);
+    pub fn gtk_tree_view_column_set_resizable(col: P, flag: i32);
+    pub fn gtk_tree_view_column_set_clickable(col: P, flag: i32);
+    pub fn gtk_tree_view_column_set_sort_indicator(col: P, flag: i32);
+    pub fn gtk_tree_view_column_set_sort_order(col: P, order: i32);
+    pub fn gtk_tree_view_column_pack_start(col: P, render: P, expand: i32);
+    pub fn gtk_tree_view_column_add_attribute(col: P, render: P, key: S, which: i32);
+    pub fn gtk_cell_renderer_text_new() -> P;
+    pub fn gtk_cell_renderer_pixbuf_new() -> P;
+    pub fn gtk_cell_renderer_set_padding(render: P, x: i32, y: i32);
+    pub fn gtk_tree_selection_set_mode(sel: P, kind: i32);
+    pub fn gtk_tree_selection_get_selected_rows(sel: P, model: P) -> *mut Link;
+    pub fn gtk_tree_selection_select_all(sel: P);
+    pub fn gtk_tree_selection_unselect_all(sel: P);
+    pub fn gtk_tree_selection_select_path(sel: P, path: P);
+    pub fn gtk_tree_selection_path_is_selected(sel: P, path: P) -> i32;
+    pub fn gtk_tree_path_new_from_string(value: S) -> P;
+    pub fn gtk_tree_path_get_indices(path: P) -> *mut i32;
+    pub fn gtk_tree_path_free(path: P);
+    pub fn gtk_icon_view_new() -> P;
+    pub fn gtk_icon_view_set_model(view: P, model: P);
+    pub fn gtk_icon_view_set_selection_mode(view: P, kind: i32);
+    pub fn gtk_icon_view_set_pixbuf_column(view: P, col: i32);
+    pub fn gtk_icon_view_set_text_column(view: P, col: i32);
+    pub fn gtk_icon_view_set_tooltip_column(view: P, col: i32);
+    pub fn gtk_icon_view_set_item_width(view: P, size: i32);
+    pub fn gtk_icon_view_set_margin(view: P, margin: i32);
+    pub fn gtk_icon_view_set_item_padding(view: P, padding: i32);
+    pub fn gtk_icon_view_get_selected_items(view: P) -> *mut Link;
+    pub fn gtk_icon_view_get_path_at_pos(view: P, x: i32, y: i32) -> P;
+    pub fn gtk_icon_view_path_is_selected(view: P, path: P) -> i32;
+    pub fn gtk_icon_view_unselect_all(view: P);
+    pub fn gtk_icon_view_select_all(view: P);
+    pub fn gtk_icon_view_select_path(view: P, path: P);
+    pub fn gtk_icon_view_scroll_to_path(view: P, path: P, align: i32, row: f32, col: f32);
+    pub fn g_file_query_filesystem_info(file: P, attrs: S, cancel: P, err: P) -> P;
+    pub fn g_file_info_get_attribute_uint64(info: P, name: S) -> u64;
+    pub fn g_markup_escape_text(text: S, len: isize) -> P;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Target {
+    pub name: S,
+    pub flags: u32,
+    pub info: u32,
+}
+pub type Provide = extern "C" fn(P, P, u32, P);
+
+unsafe extern "C" {
+    pub fn gtk_clipboard_set_with_owner(clip: P, targets: *const Target, n: u32, get: Provide, clear: Callback, owner: P) -> i32;
+    pub fn gtk_clipboard_get_owner(clip: P) -> P;
+    pub fn gtk_clipboard_clear(clip: P);
+    pub fn gtk_clipboard_wait_for_uris(clip: P) -> *mut S;
+    pub fn gtk_clipboard_wait_is_uris_available(clip: P) -> i32;
+    pub fn gtk_selection_data_get_target(selection: P) -> P;
+    pub fn gtk_selection_data_set(selection: P, kind: P, format: i32, bytes: *const u8, len: i32);
+    pub fn gtk_selection_data_set_text(selection: P, text: S, len: i32) -> i32;
+    pub fn g_file_new_for_uri(uri: S) -> P;
+    pub fn g_file_get_path(file: P) -> P;
+    pub fn g_strfreev(strings: *mut S);
+    pub fn g_list_append(list: *mut Link, data: P) -> *mut Link;
+    pub fn g_app_info_get_default_for_type(kind: S, uri: i32) -> P;
+    pub fn g_app_info_launch_uris(app: P, uris: *mut Link, ctx: P, error: *mut *mut GError) -> i32;
+}
+
+// Image drawing, video controls and the GStreamer playback pipeline.
+unsafe extern "C" {
+    pub fn gtk_window_fullscreen(win: P);
+    pub fn gtk_window_unfullscreen(win: P);
+    pub fn gtk_widget_get_allocated_width(w: P) -> i32;
+    pub fn gtk_widget_get_allocated_height(w: P) -> i32;
+    pub fn gtk_widget_queue_draw(w: P);
+    pub fn gtk_widget_add_events(w: P, flags: i32);
+    pub fn gtk_drawing_area_new() -> P;
+    pub fn gtk_container_remove(container: P, child: P);
+    pub fn gtk_scale_new_with_range(orientation: i32, min: f64, max: f64, step: f64) -> P;
+    pub fn gtk_scale_set_draw_value(scale: P, draw: i32);
+    pub fn gtk_range_set_value(scale: P, value: f64);
+    pub fn gtk_range_get_value(scale: P) -> f64;
+    pub fn gtk_image_set_from_icon_name(img: P, name: S, size: i32);
+    pub fn gtk_bin_get_child(bin: P) -> P;
+    pub fn gdk_pixbuf_get_file_info(path: S, width: *mut i32, height: *mut i32) -> P;
+    pub fn gdk_pixbuf_get_width(pix: P) -> i32;
+    pub fn gdk_pixbuf_get_height(pix: P) -> i32;
+    pub fn gdk_pixbuf_apply_embedded_orientation(pix: P) -> P;
+    pub fn gdk_pixbuf_rotate_simple(pix: P, rotation: i32) -> P;
+    pub fn gdk_cairo_set_source_pixbuf(ctx: P, pix: P, x: f64, y: f64);
+    pub fn gdk_event_get_scroll_direction(e: P, direction: *mut i32) -> i32;
+    pub fn gdk_event_get_scroll_deltas(e: P, dx: *mut f64, dy: *mut f64) -> i32;
+    pub fn cairo_save(ctx: P);
+    pub fn cairo_restore(ctx: P);
+    pub fn cairo_translate(ctx: P, x: f64, y: f64);
+    pub fn cairo_scale(ctx: P, x: f64, y: f64);
+    pub fn cairo_paint(ctx: P);
+    pub fn cairo_set_source_rgb(ctx: P, r: f64, g: f64, b: f64);
+    #[link_name = "g_object_get"]
+    pub fn get_object(obj: P, property: S, result: *mut P, end: P);
+    #[link_name = "g_object_set"]
+    pub fn set_object(obj: P, property: S, value: P, end: P);
+    #[link_name = "g_object_set"]
+    pub fn set_string(obj: P, property: S, value: S, end: P);
+    pub fn gst_init_check(argc: P, argv: P, error: P) -> i32;
+    pub fn gst_element_factory_make(kind: S, name: S) -> P;
+    pub fn gst_object_ref_sink(obj: P) -> P;
+    pub fn gst_object_unref(obj: P);
+    pub fn gst_element_set_state(element: P, state: i32) -> i32;
+    pub fn gst_element_get_bus(element: P) -> P;
+    pub fn gst_bus_pop_filtered(bus: P, mask: u32) -> P;
+    pub fn gst_message_has_name(msg: P, name: S) -> i32;
+    pub fn gst_message_parse_error(msg: P, err: *mut *mut GError, debug: P);
+    pub fn gst_message_unref(msg: P);
+    pub fn gst_element_query_position(element: P, format: i32, position: *mut i64) -> i32;
+    pub fn gst_element_query_duration(element: P, format: i32, duration: *mut i64) -> i32;
+    pub fn gst_element_seek_simple(element: P, format: i32, flags: i32, position: i64) -> i32;
+    pub fn gst_stream_volume_set_volume(element: P, format: i32, value: f64);
+    pub fn gst_stream_volume_set_mute(element: P, mute: i32);
+}

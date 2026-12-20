@@ -1,0 +1,578 @@
+//! An in-process viewer. Only the GTK main loop accesses the widgets.
+//! GStreamer decodes on its streaming threads and delivers video to gtksink.
+use crate::{App, Item, disk, dispatch};
+use crate::ffi::*;
+use crate::ui::{nil, pack, class, margin, tip, connect, button, label, short_label, set_label};
+use crate::disk::{text, z, path_z, clean};
+use std::ptr;
+
+pub const FIRST: usize = 40;
+const PREVIOUS: usize = 40;
+const NEXT: usize = 41;
+const FULL: usize = 42;
+const CLOSE: usize = 43;
+const MINUS: usize = 44;
+const PLUS: usize = 45;
+const FIT: usize = 46;
+const ROTATE: usize = 47;
+const PLAY: usize = 48;
+const SEEK: usize = 49;
+const VOLUME: usize = 50;
+const MUTE: usize = 51;
+const EXTERNAL: usize = 52;
+pub const LAST: usize = 52;
+const SECOND: i64 = 1000000000;
+const TIME: i32 = 3;
+const PLAYING: i32 = 4;
+const PAUSED: i32 = 3;
+const STOPPED: i32 = 1;
+
+pub fn supported(item: &Item) -> bool {
+    item.kind == "Image" || item.kind == "Video"
+}
+
+#[derive(Drop)]
+pub struct Viewer {
+    window: P, title: P, count: P, previous: P, next: P, full: P,
+    pages: P, canvas: P, screen: P, error: P, problem: P,
+    image_bar: P, size: P, percent: P,
+    controls: P, toggle: P, time: P, timeline: P, volume: P, sound: P,
+    items: Vec<Item>, index: usize, fullscreen: bool,
+    pix: P, zoom: f64, offset: (f64, f64), drag: Option<(f64, f64)>,
+    player: P, bus: P, video_widget: P,
+    playing: bool, ended: bool, muted: bool, length: i64, position: i64,
+}
+
+fn timecode(ns: i64) -> String {
+    let n = ns.max(0) / SECOND;
+    if n >= 3600 { format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60) }
+    else { format!("{}:{:02}", n / 60, n % 60) }
+}
+
+unsafe fn tool(row: P, image: &str, hint: &str, id: usize, data: P) -> P {
+    unsafe {
+        let w = button(image, "", hint, "tool", id, data);
+        pack(row, w, false);
+        w
+    }
+}
+
+unsafe fn icon(btn: P, image: &str, title: &str) {
+    unsafe {
+        let children = gtk_container_get_children(gtk_bin_get_child(btn));
+        if !children.is_null() {
+            gtk_image_set_from_icon_name((*children).data, z(image).as_ptr(), 1);
+            g_list_free(children);
+        }
+        tip(btn, title);
+    }
+}
+
+unsafe fn slider(row: P, id: usize, data: P, stretch: bool) -> P {
+    unsafe {
+        let range = gtk_scale_new_with_range(0, 0.0, 1.0, 0.001);
+        gtk_scale_set_draw_value(range, 0);
+        gtk_range_set_value(range, if stretch { 0.0 } else { 0.8 });
+        gtk_widget_set_size_request(range, if stretch { 100 } else { 116 }, -1);
+        connect(range, "value-changed", id, data);
+        pack(row, range, stretch);
+        range
+    }
+}
+
+extern "C" fn close_view(_w: P, _e: P, data: P) -> i32 {
+    dispatch(data, |app| { app.close_viewer(); 1 });
+    1
+}
+
+extern "C" fn draw(_w: P, cr: P, data: P) -> i32 {
+    dispatch(data, |app| {
+        if let Some(view) = &mut app.viewer { unsafe { view.paint(cr); } }
+        1
+    })
+}
+
+extern "C" fn wheel(_w: P, e: P, data: P) -> i32 {
+    dispatch(data, |app| {
+        unsafe {
+            let mut direction = 0;
+            let (mut dx, mut dy) = (0.0, 0.0);
+            if gdk_event_get_scroll_direction(e, &mut direction) != 0 {
+                if direction == 0 { dy = -1.0; }
+                if direction == 1 { dy = 1.0; }
+            } else { gdk_event_get_scroll_deltas(e, &mut dx, &mut dy); }
+            if dy != 0.0 { app.media_action(if dy < 0.0 { PLUS } else { MINUS }); }
+        }
+        1
+    })
+}
+
+extern "C" fn pointer(_w: P, e: P, data: P) -> i32 {
+    dispatch(data, |app| {
+        if let Some(view) = &mut app.viewer {
+            unsafe {
+                let (mut x, mut y) = (0.0, 0.0);
+                let mut state = 0;
+                let mut btn = 0;
+                gdk_event_get_coords(e, &mut x, &mut y);
+                gdk_event_get_state(e, &mut state);
+                let button_event = gdk_event_get_button(e, &mut btn) != 0;
+                if button_event && btn == 1 && state & 256 == 0 {
+                    view.drag = Some((x, y));
+                } else if !button_event && state & 256 != 0 {
+                    if let Some((old_x, old_y)) = view.drag {
+                        view.offset.0 += x - old_x;
+                        view.offset.1 += y - old_y;
+                        view.drag = Some((x, y));
+                        gtk_widget_queue_draw(view.canvas);
+                    }
+                } else { view.drag = None; }
+            }
+        }
+        1
+    })
+}
+
+impl Viewer {
+    unsafe fn build(parent: P, data: P, items: Vec<Item>, index: usize) -> Viewer {
+        unsafe {
+            let window = gtk_window_new(0);
+            gtk_window_set_transient_for(window, parent);
+            gtk_window_set_modal(window, 1);
+            gtk_window_set_position(window, 4);
+            gtk_window_set_default_size(window, 1000, 680);
+            gtk_widget_set_size_request(window, 570, 360);
+            class(window, "rf", true);
+            class(window, "viewer", true);
+            let root = gtk_box_new(1, 0);
+            gtk_container_add(window, root);
+            let header = gtk_box_new(0, 0);
+            class(header, "media-bar", true);
+            pack(root, header, false);
+            let bar = gtk_box_new(0, 5);
+            margin(bar, 13, 10);
+            pack(header, bar, true);
+            let previous = tool(bar, "go-previous-symbolic", "Previous  ·  Page Up", PREVIOUS, data);
+            let count = label("", "muted");
+            pack(bar, count, false);
+            let next = tool(bar, "go-next-symbolic", "Next  ·  Page Down", NEXT, data);
+            let title = short_label("", "strong", 70);
+            margin(title, 14, 0);
+            gtk_label_set_xalign(title, 0.5);
+            pack(bar, title, true);
+            tool(bar, "document-open-symbolic", "Open in the system app", EXTERNAL, data);
+            let full = tool(bar, "view-fullscreen-symbolic", "Full screen  ·  F", FULL, data);
+            tool(bar, "window-close-symbolic", "Close viewer  ·  Esc", CLOSE, data);
+            let pages = gtk_stack_new();
+            gtk_stack_set_homogeneous(pages, 0);
+            class(pages, "canvas", true);
+            pack(root, pages, true);
+            let canvas = gtk_drawing_area_new();
+            gtk_widget_add_events(canvas, 4 | 256 | 512 | 1024 | 2097152 | 8388608);
+            hook_event(canvas, c"draw".as_ptr(), draw, data, nil(), 0);
+            hook_event(canvas, c"scroll-event".as_ptr(), wheel, data, nil(), 0);
+            for name in ["button-press-event", "motion-notify-event", "button-release-event"] {
+                hook_event(canvas, z(name).as_ptr(), pointer, data, nil(), 0);
+            }
+            gtk_stack_add_named(pages, canvas, c"image".as_ptr());
+            let screen = gtk_box_new(1, 0);
+            gtk_stack_add_named(pages, screen, c"video".as_ptr());
+            let error = gtk_box_new(1, 15);
+            gtk_widget_set_halign(error, 3);
+            gtk_widget_set_valign(error, 3);
+            let problem = label("", "muted");
+            gtk_label_set_line_wrap(problem, 1);
+            gtk_label_set_line_wrap_mode(problem, 2);
+            gtk_label_set_max_width_chars(problem, 52);
+            pack(error, label("Preview unavailable", "brand"), false);
+            pack(error, problem, false);
+            let open = button("document-open-symbolic", "Open in system app", "", "action", EXTERNAL, data);
+            gtk_widget_set_halign(open, 1);
+            pack(error, open, false);
+            gtk_stack_add_named(pages, error, c"error".as_ptr());
+            let bottom = gtk_box_new(1, 0);
+            class(bottom, "media-bar", true);
+            pack(root, bottom, false);
+            let image_bar = gtk_box_new(0, 5);
+            margin(image_bar, 16, 11);
+            pack(bottom, image_bar, false);
+            let size = short_label("", "muted", 30);
+            pack(image_bar, size, true);
+            tool(image_bar, "zoom-out-symbolic", "Zoom out  ·  −", MINUS, data);
+            let percent = label("", "media-time");
+            gtk_widget_set_size_request(percent, 56, -1);
+            gtk_label_set_xalign(percent, 0.5);
+            pack(image_bar, percent, false);
+            tool(image_bar, "zoom-in-symbolic", "Zoom in  ·  +", PLUS, data);
+            tool(image_bar, "zoom-fit-best-symbolic", "Fit to window  ·  0", FIT, data);
+            tool(image_bar, "object-rotate-right-symbolic", "Rotate view  ·  R", ROTATE, data);
+            let controls = gtk_box_new(0, 7);
+            margin(controls, 16, 11);
+            pack(bottom, controls, false);
+            let toggle = tool(controls, "media-playback-pause-symbolic", "Pause  ·  Space", PLAY, data);
+            class(toggle, "active", true);
+            let time = label("0:00 / 0:00", "media-time");
+            pack(controls, time, false);
+            let timeline = slider(controls, SEEK, data, true);
+            let sound = tool(controls, "audio-volume-high-symbolic", "Mute  ·  M", MUTE, data);
+            let volume = slider(controls, VOLUME, data, false);
+            hook_event(window, c"delete-event".as_ptr(), close_view, data, nil(), 0);
+            hook_event(window, c"key-press-event".as_ptr(), crate::key, data, nil(), 0);
+            gtk_widget_show_all(window);
+            Viewer {
+                window, title, count, previous, next, full, pages, canvas, screen, error, problem,
+                image_bar, size, percent, controls, toggle, time, timeline, volume, sound,
+                items, index, fullscreen: false, pix: nil(), zoom: 1.0, offset: (0.0, 0.0), drag: None,
+                player: nil(), bus: nil(), video_widget: nil(), playing: false, ended: false,
+                muted: false, length: 0, position: 0,
+            }
+        }
+    }
+
+    unsafe fn paint(&mut self, cr: P) {
+        unsafe {
+            cairo_save(cr);
+            cairo_set_source_rgb(cr, 0.062, 0.082, 0.094);
+            cairo_paint(cr);
+            if !self.pix.is_null() {
+                let w = gtk_widget_get_allocated_width(self.canvas) as f64;
+                let h = gtk_widget_get_allocated_height(self.canvas) as f64;
+                let iw = gdk_pixbuf_get_width(self.pix) as f64;
+                let ih = gdk_pixbuf_get_height(self.pix) as f64;
+                let ratio = (w / iw).min(h / ih).min(1.0) * self.zoom;
+                let dx = (w - iw * ratio) / 2.0;
+                let dy = (h - ih * ratio) / 2.0;
+                let lim_x = (-dx).max(0.0);
+                let lim_y = (-dy).max(0.0);
+                self.offset.0 = self.offset.0.max(-lim_x).min(lim_x);
+                self.offset.1 = self.offset.1.max(-lim_y).min(lim_y);
+                cairo_translate(cr, dx + self.offset.0, dy + self.offset.1);
+                cairo_scale(cr, ratio, ratio);
+                gdk_cairo_set_source_pixbuf(cr, self.pix, 0.0, 0.0);
+                cairo_paint(cr);
+                set_label(self.percent, &format!("{}%", (ratio * 100.0 + 0.5) as i32));
+            }
+            cairo_restore(cr);
+        }
+    }
+
+    unsafe fn release(&mut self) {
+        unsafe {
+            if !self.pix.is_null() {
+                g_object_unref(self.pix);
+                self.pix = nil();
+            }
+            if !self.player.is_null() {
+                gst_element_set_state(self.player, STOPPED);
+                if !self.video_widget.is_null() {
+                    gtk_container_remove(self.screen, self.video_widget);
+                    self.video_widget = nil();
+                }
+                if !self.bus.is_null() { gst_object_unref(self.bus); self.bus = nil(); }
+                gst_object_unref(self.player);
+                self.player = nil();
+            }
+            self.playing = false;
+            self.ended = false;
+            self.length = 0;
+            self.position = 0;
+            self.drag = None;
+            self.offset = (0.0, 0.0);
+            self.zoom = 1.0;
+        }
+    }
+
+    unsafe fn fail(&mut self, reason: &str) {
+        unsafe {
+            self.release();
+            gtk_widget_hide(self.image_bar);
+            gtk_widget_hide(self.controls);
+            set_label(self.problem, reason);
+            gtk_stack_set_visible_child(self.pages, self.error);
+        }
+    }
+
+    unsafe fn load(&mut self) {
+        unsafe {
+            self.release();
+            let item = self.items[self.index].clone();
+            let name = clean(&item.name);
+            set_label(self.title, &name);
+            tip(self.title, &name);
+            gtk_window_set_title(self.window, z(&format!("{} — Rattle Viewer", name)).as_ptr());
+            set_label(self.count, &format!("{} / {}", self.index + 1, self.items.len()));
+            gtk_widget_set_sensitive(self.previous, if self.index > 0 { 1 } else { 0 });
+            gtk_widget_set_sensitive(self.next, if self.index + 1 < self.items.len() { 1 } else { 0 });
+            if disk::unchanged(&item).is_err() || !item.path.is_file() {
+                self.fail("This file is unavailable or has changed on disk.");
+                return;
+            }
+            let video = item.kind == "Video";
+            gtk_widget_set_visible(self.image_bar, if video { 0 } else { 1 });
+            gtk_widget_set_visible(self.controls, if video { 1 } else { 0 });
+            if video { self.video(&item); } else { self.image(&item); }
+        }
+    }
+
+    unsafe fn image(&mut self, item: &Item) {
+        unsafe {
+            let path = path_z(&item.path);
+            let (mut width, mut height) = (0, 0);
+            gdk_pixbuf_get_file_info(path.as_ptr(), &mut width, &mut height);
+            // Bound the decoded surface for large photos. Rasterize vectors at
+            // a useful size even when their nominal dimensions are icon-sized.
+            let vector = item.folded.ends_with(".svg");
+            let (w, h) = if vector { (2048, 2048) }
+                else if width > 0 && height > 0 && width <= 5120 && height <= 5120 { (width, height) }
+                else { (5120, 5120) };
+            let decoded = gdk_pixbuf_new_from_file_at_scale(path.as_ptr(), w, h, 1, nil());
+            if decoded.is_null() {
+                self.fail("The image could not be decoded. It may be damaged or use an unsupported format.");
+                return;
+            }
+            self.pix = gdk_pixbuf_apply_embedded_orientation(decoded);
+            g_object_unref(decoded);
+            if self.pix.is_null() { self.fail("Unable to read this image."); return; }
+            let dimensions = if vector { "SVG".to_string() }
+                else if width > 0 && height > 0 { format!("{} × {} px", width, height) }
+                else { format!("{} × {} px", gdk_pixbuf_get_width(self.pix), gdk_pixbuf_get_height(self.pix)) };
+            set_label(self.size, &format!("{}   ·   {}", dimensions, disk::bytes(item.size)));
+            gtk_stack_set_visible_child(self.pages, self.canvas);
+            gtk_widget_queue_draw(self.canvas);
+        }
+    }
+
+    unsafe fn video(&mut self, item: &Item) {
+        unsafe {
+            if gst_init_check(nil(), nil(), nil()) == 0 { self.fail("GStreamer could not start."); return; }
+            let play = gst_element_factory_make(c"playbin".as_ptr(), ptr::null::<i8>());
+            let output = gst_element_factory_make(c"gtksink".as_ptr(), ptr::null::<i8>());
+            if play.is_null() || output.is_null() {
+                if !play.is_null() { gst_object_unref(play); }
+                if !output.is_null() { gst_object_unref(output); }
+                self.fail("Install GStreamer's playback and GTK 3 plug-ins to play videos here.");
+                return;
+            }
+            self.player = gst_object_ref_sink(play);
+            gst_object_ref_sink(output);
+            set_object(play, c"video-sink".as_ptr(), output, nil());
+            get_object(output, c"widget".as_ptr(), &mut self.video_widget, nil());
+            gst_object_unref(output);
+            if self.video_widget.is_null() { self.fail("Cannot start the video display."); return; }
+            pack(self.screen, self.video_widget, true);
+            gtk_widget_show(self.video_widget);
+            g_object_unref(self.video_widget);
+            gtk_stack_set_visible_child(self.pages, self.screen);
+            let file = g_file_new_for_path(path_z(&item.path).as_ptr());
+            let uri = g_file_get_uri(file);
+            set_string(play, c"uri".as_ptr(), uri as S, nil());
+            g_free(uri);
+            g_object_unref(file);
+            self.bus = gst_element_get_bus(play);
+            gtk_range_set_value(self.timeline, 0.0);
+            gtk_widget_set_sensitive(self.timeline, 0);
+            set_label(self.time, "0:00 / 0:00");
+            self.audio();
+            self.set_playing(true);
+        }
+    }
+
+    unsafe fn audio(&self) {
+        unsafe {
+            if self.player.is_null() { return; }
+            let value = gtk_range_get_value(self.volume);
+            gst_stream_volume_set_volume(self.player, 0, value);
+            gst_stream_volume_set_mute(self.player, if self.muted { 1 } else { 0 });
+            if self.muted || value == 0.0 { icon(self.sound, "audio-volume-muted-symbolic", "Unmute  ·  M"); }
+            else { icon(self.sound, "audio-volume-high-symbolic", "Mute  ·  M"); }
+        }
+    }
+
+    unsafe fn set_playing(&mut self, yes: bool) {
+        unsafe {
+            if self.player.is_null() { return; }
+            if yes && self.ended { self.seek(0); }
+            if gst_element_set_state(self.player, if yes { PLAYING } else { PAUSED }) == 0 {
+                self.fail("The player could not start. Check the file and installed codecs.");
+                return;
+            }
+            self.playing = yes;
+            if yes { icon(self.toggle, "media-playback-pause-symbolic", "Pause  ·  Space"); }
+            else { icon(self.toggle, "media-playback-start-symbolic", "Play  ·  Space"); }
+        }
+    }
+
+    unsafe fn seek(&mut self, position: i64) {
+        unsafe {
+            if self.player.is_null() || self.length <= 0 { return; }
+            let target = position.max(0).min(self.length);
+            // Flush old buffers and seek to the selected timestamp.
+            if gst_element_seek_simple(self.player, TIME, 1 | 2, target) != 0 {
+                self.position = target;
+                self.ended = false;
+                self.show_time();
+            }
+        }
+    }
+
+    unsafe fn show_time(&self) {
+        unsafe {
+            if self.length > 0 {
+                gtk_widget_set_sensitive(self.timeline, 1);
+                gtk_range_set_value(self.timeline, self.position as f64 / self.length as f64);
+            }
+            set_label(self.time, &format!("{} / {}", timecode(self.position), timecode(self.length)));
+        }
+    }
+
+    pub fn update(&mut self) {
+        unsafe {
+            if self.player.is_null() || self.bus.is_null() { return; }
+            // Only EOS (1) and ERROR (2) need intervention. GTK owns the
+            // timer, so all widget mutations happen on the main thread.
+            let msg = gst_bus_pop_filtered(self.bus, 3);
+            if !msg.is_null() {
+                if gst_message_has_name(msg, c"GstMessageError".as_ptr()) != 0 {
+                    let mut error = ptr::null_mut::<GError>();
+                    gst_message_parse_error(msg, &mut error, nil());
+                    let reason = if error.is_null() { "The file cannot be played.".to_string() } else {
+                        let description = text((*error).message);
+                        g_error_free(error);
+                        description
+                    };
+                    gst_message_unref(msg);
+                    self.fail(&reason);
+                    return;
+                }
+                gst_message_unref(msg);
+                self.set_playing(false);
+                self.ended = true;
+                self.position = self.length;
+                self.show_time();
+                return;
+            }
+            if self.ended { return; }
+            let (mut pos, mut total) = (0, 0);
+            if gst_element_query_duration(self.player, TIME, &mut total) != 0 && total > 0 { self.length = total; }
+            if gst_element_query_position(self.player, TIME, &mut pos) != 0 && pos >= 0 { self.position = pos; }
+            self.show_time();
+        }
+    }
+
+    unsafe fn control(&mut self, command: usize) {
+        unsafe {
+            match command {
+                PREVIOUS => if self.index > 0 { self.index -= 1; self.load(); },
+                NEXT => if self.index + 1 < self.items.len() { self.index += 1; self.load(); },
+                FULL => {
+                    self.fullscreen = !self.fullscreen;
+                    if self.fullscreen {
+                        gtk_window_fullscreen(self.window);
+                        icon(self.full, "view-restore-symbolic", "Leave full screen  ·  F");
+                    } else {
+                        gtk_window_unfullscreen(self.window);
+                        icon(self.full, "view-fullscreen-symbolic", "Full screen  ·  F");
+                    }
+                }
+                PLUS | MINUS | FIT | ROTATE => {
+                    if self.pix.is_null() { return; }
+                    if command == ROTATE {
+                        let after = gdk_pixbuf_rotate_simple(self.pix, 270);
+                        if !after.is_null() {
+                            g_object_unref(self.pix);
+                            self.pix = after;
+                        }
+                    }
+                    if command == PLUS { self.zoom = (self.zoom * 1.25).min(32.0); }
+                    else if command == MINUS { self.zoom = (self.zoom * 0.8).max(0.1); }
+                    else { self.zoom = 1.0; self.offset = (0.0, 0.0); }
+                    gtk_widget_queue_draw(self.canvas);
+                }
+                PLAY => self.set_playing(!self.playing),
+                SEEK => self.seek((gtk_range_get_value(self.timeline) * self.length as f64) as i64),
+                VOLUME => { self.muted = false; self.audio(); }
+                MUTE => {
+                    if gtk_range_get_value(self.volume) == 0.0 {
+                        gtk_range_set_value(self.volume, 0.8);
+                        self.muted = false;
+                    } else { self.muted = !self.muted; }
+                    self.audio();
+                }
+                EXTERNAL => {
+                    let item = &self.items[self.index];
+                    let result = disk::unchanged(item).and_then(|_| disk::launch(&item.path));
+                    if let Err(message) = result { self.fail(&message); }
+                    else if self.playing { self.set_playing(false); }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl App {
+    pub fn preview(&mut self, item: &Item) {
+        self.close_viewer();
+        let mut items = Vec::new();
+        let mut position = None;
+        for &idx in &self.visible {
+            let entry = &self.files[idx];
+            if supported(entry) {
+                if entry.path == item.path { position = Some(items.len()); }
+                items.push(entry.clone());
+            }
+        }
+        let index = match position {
+            Some(i) => i,
+            None => { items.clear(); items.push(item.clone()); 0 }
+        };
+        unsafe {
+            let mut view = Viewer::build(self.ui.win, self.data, items, index);
+            view.load();
+            self.viewer = Some(view);
+        }
+    }
+
+    pub fn close_viewer(&mut self) {
+        if let Some(mut view) = self.viewer.take() {
+            unsafe {
+                view.release();
+                gtk_widget_destroy(view.window);
+            }
+            self.focus();
+        }
+    }
+
+    pub fn media_action(&mut self, id: usize) {
+        if id == CLOSE { self.close_viewer(); }
+        else if let Some(view) = &mut self.viewer { unsafe { view.control(id); } }
+    }
+
+    pub fn media_key(&mut self, key: u32, state: u32) -> i32 {
+        let Some(view) = &mut self.viewer else { return 0; };
+        let command = match key {
+            0xff1b => if view.fullscreen { FULL } else { CLOSE },
+            0xffc8 | 102 => FULL,
+            0xff55 => PREVIOUS,
+            0xff56 => NEXT,
+            0xff51 | 0xff53 => {
+                if !view.player.is_null() && state & 4 == 0 {
+                    let step = if key == 0xff51 { -5 } else { 5 };
+                    unsafe { view.seek(view.position + step * SECOND); }
+                    return 1;
+                }
+                if key == 0xff51 { PREVIOUS } else { NEXT }
+            }
+            32 => PLAY,
+            109 => MUTE,
+            43 | 61 | 0xffab => PLUS,
+            45 | 0xffad => MINUS,
+            48 | 0xffb0 => FIT,
+            114 => ROTATE,
+            119 | 113 if state & 4 != 0 => CLOSE,
+            _ => return 0,
+        };
+        self.media_action(command);
+        1
+    }
+}

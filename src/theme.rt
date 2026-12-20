@@ -1,0 +1,169 @@
+//! Native GTK styling and small vector assets, embedded in the executable.
+use crate::ffi::*;
+use crate::disk::{text, z};
+
+pub const MARK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Rattle Files</title>
+  <defs>
+    <linearGradient id="tray" x2="0.7" y2="1">
+      <stop stop-color="#19ac97"/><stop offset="1" stop-color="#00665f"/>
+    </linearGradient>
+    <linearGradient id="cover" x2="0.3" y2="1">
+      <stop stop-color="#ffffff"/><stop offset="1" stop-color="#d5fff3"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="62" height="62" rx="16" fill="url(#tray)"/>
+  <path d="M9 19a5 5 0 0 1 5-5h11l7 6h17a5 5 0 0 1 5 5v21H9z" fill="#87edd2"/>
+  <path d="M18 18h29a3 3 0 0 1 3 3v18H15V21a3 3 0 0 1 3-3Z" fill="#164949" transform="rotate(-6 32 28)"/>
+  <circle cx="23" cy="24" r="3" fill="#ffc85b"/>
+  <path d="m23 32 8-8 5 4 5-6 10 9Z" fill="#52cbbb"/>
+  <path d="M8 32a4 4 0 0 1 4-5h40a4 4 0 0 1 4 5l-3 15a6 6 0 0 1-6 5H17a6 6 0 0 1-6-5Z" fill="url(#cover)"/>
+  <path d="M28 34a1.6 1.6 0 0 1 2.4-1.4l9.1 5.3a1.7 1.7 0 0 1 0 3l-9.1 5.3A1.6 1.6 0 0 1 28 45Z" fill="#00796b"/>
+</svg>"##;
+
+const FOLDER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<path fill="#259e93" d="M3 15a6 6 0 0 1 6-6h15l8 7h23a6 6 0 0 1 6 6v26a6 6 0 0 1-6 6H9a6 6 0 0 1-6-6Z"/>
+<rect fill="#d0f7ec" x="7" y="20" width="50" height="22" rx="4"/>
+<path fill="#57c4b6" d="M3 28a4 4 0 0 1 4-4h50a4 4 0 0 1 4 4v20a6 6 0 0 1-6 6H9a6 6 0 0 1-6-6Z"/>
+<path fill="#3cb3a4" d="M3 46v2a6 6 0 0 0 6 6h46a6 6 0 0 0 6-6v-2a6 6 0 0 1-6 6H9a6 6 0 0 1-6-6Z"/></svg>"##;
+
+pub unsafe fn vector(svg: &str, px: i32) -> P {
+    unsafe {
+        let loader = gdk_pixbuf_loader_new();
+        let source = svg.replace(r#"width="64" height="64""#, &format!(r#"width="{}" height="{}""#, px, px));
+        let ok = gdk_pixbuf_loader_write(loader, source.as_ptr(), source.len(), std::ptr::null_mut::<u8>());
+        let closed = gdk_pixbuf_loader_close(loader, std::ptr::null_mut::<u8>());
+        let mut pix = std::ptr::null_mut::<u8>();
+        if ok != 0 && closed != 0 {
+            let found = gdk_pixbuf_loader_get_pixbuf(loader);
+            if !found.is_null() { pix = g_object_ref(found); }
+        }
+        g_object_unref(loader);
+        pix
+    }
+}
+
+pub unsafe fn icon(name: &str, size: i32) -> P {
+    unsafe {
+        if name == "folder" || name == "rattle-files" {
+            let pix = vector(if name == "folder" { FOLDER } else { MARK }, size);
+            if !pix.is_null() { return pix; }
+        }
+        let theme = gtk_icon_theme_get_default();
+        let pix = gtk_icon_theme_load_icon(theme, z(name).as_ptr(), size, 16, std::ptr::null_mut::<u8>());
+        if !pix.is_null() { return pix; }
+        gtk_icon_theme_load_icon(theme, c"text-x-generic".as_ptr(), size, 16, std::ptr::null_mut::<u8>())
+    }
+}
+
+const LIGHT: &str = r#"
+@define-color paper #ffffff;
+@define-color side #f3f7f7;
+@define-color ink #192b31;
+@define-color soft #596a71;
+@define-color line #e1e8e8;
+@define-color highlight #d6f1eb;
+@define-color teal #006b60;
+@define-color hover #e7efef;
+@define-color hot #b3313d;
+"#;
+const DARK: &str = r#"
+@define-color paper #1c2228;
+@define-color side #171d23;
+@define-color ink #ecf2f2;
+@define-color soft #a3b3b9;
+@define-color line #333e45;
+@define-color highlight #174943;
+@define-color teal #7adcca;
+@define-color hover #2b373c;
+@define-color hot #ff9097;
+"#;
+const STYLE: &str = r#"
+.rf, .rf .surface, .rf .view, .rf scrolledwindow, .rf viewport {
+    background: @paper; color: @ink;
+}
+.rf { font-family: "Noto Sans", "DejaVu Sans", sans-serif; font-size: 10.5pt; }
+.rf .side, .rf .side scrolledwindow, .rf .side viewport { background: @side; }
+.rf .side { border-right: 1px solid @line; }
+.rf .brand { font-size: 13pt; font-weight: 700; letter-spacing: -0.3px; }
+.rf .bar { border-bottom: 1px solid @line; }
+.rf .muted, .rf .status, .rf .section { color: @soft; }
+.rf .section { font-size: 9pt; font-weight: 700; letter-spacing: 0.7px; }
+.rf .headline { font-size: 17pt; font-weight: 700; letter-spacing: -0.5px; }
+.rf .status { font-size: 9.5pt; border-top: 1px solid @line; }
+.rf .sub { font-size: 9.5pt; }
+.rf .strong { font-weight: 600; }
+.rf button.tool, .rf button.place, .rf button.crumb, .rf button.action {
+    border: none; outline-offset: -3px; border-radius: 8px; background: transparent;
+    color: @ink; padding: 0 8px; min-height: 34px; min-width: 18px;
+    box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; transition: 100ms;
+}
+.rf button.tool { color: @soft; }
+.rf button.tool:hover, .rf button.place:hover, .rf button.crumb:hover { background: @hover; color: @ink; }
+.rf button.tool:disabled { opacity: 0.38; }
+.rf button.active, .rf button.active:hover { color: @teal; background: @highlight; }
+.rf button.place { min-height: 38px; padding: 0 12px; }
+.rf button.place.active { font-weight: 600; }
+.rf button.crumb { padding: 0 6px; min-height: 32px; min-width: 8px; color: @soft; }
+.rf button.tail { font-weight: 600; color: @ink; }
+.rf button.action { color: white; background: #087e71; font-weight: 600; padding: 0 14px; }
+.rf button.action:hover { background: #06695e; }
+.rf button.destructive-action { background: #bc3944; }
+.rf button.destructive-action:hover { background: #a02c36; }
+.rf button.danger, .rf .danger { color: @hot; }
+.rf separator { background: @line; min-width: 1px; min-height: 1px; }
+.rf entry { background: @paper; color: @ink; border: 1px solid @line; border-radius: 8px; padding: 0 9px; min-height: 34px; }
+.rf entry:focus { border-color: @teal; box-shadow: inset 0 0 0 1px @teal; }
+.rf .view { border: none; }
+.rf treeview.view { -GtkTreeView-horizontal-separator: 4; -GtkTreeView-vertical-separator: 0; }
+.rf treeview.view header button {
+    min-height: 35px; padding: 0 8px; border: none; border-top: 1px solid @line;
+    border-bottom: 1px solid @line; border-radius: 0; background: @side; color: @soft;
+    font-size: 9.5pt; font-weight: 600; text-shadow: none; box-shadow: none;
+}
+.rf treeview.view header button:first-child { padding-left: 21px; }
+.rf treeview.view header button:hover { color: @teal; background: @hover; }
+.rf treeview.view:hover, .rf iconview.view cell:hover, .rf iconview.view:hover { background: alpha(@hover,0.72); }
+.rf treeview.view:selected, .rf treeview.view:selected:hover, .rf iconview.view cell:selected, .rf iconview.view:selected, .rf iconview.view:selected:focus {
+    background: @highlight; color: @ink;
+}
+.rf iconview.view cell { border-radius: 9px; }
+.rf iconview.view { border-radius: 8px; }
+.rf progressbar trough, .rf progressbar progress { min-height: 5px; border: none; border-radius: 10px; background: @line; }
+.rf progressbar progress { background: #20a18d; }
+.rf .count { font-size: 10pt; color: @soft; }
+.rf .notice { color: @teal; font-weight: 600; }
+.rf.viewer, .rf.viewer .canvas, .rf.viewer .canvas viewport {
+    background: #101518; color: #eef4f3;
+}
+.rf.viewer .media-bar { background: #1b2429; color: #eef4f3; }
+.rf.viewer button.tool { color: #d7e5e5; }
+.rf.viewer button.tool:hover { background: #334449; color: white; }
+.rf.viewer button.tool.active { background: #46cfb4; color: #092925; }
+.rf.viewer button.tool.active:hover { background: #79e7d2; color: #092925; }
+.rf.viewer .muted { color: #b1c6c7; }
+.rf.viewer .media-time { font-family: monospace; color: #d7e5e5; }
+.rf.viewer scale trough { min-height: 5px; background: #45575c; border: 0; border-radius: 6px; }
+.rf.viewer scale highlight { background: #46cfb4; border: 0; border-radius: 6px; }
+.rf.viewer scale slider { background: #e3fff8; border: 0; min-width: 13px; min-height: 13px; }
+.rf .empty { color: @soft; font-size: 12pt; font-weight: 500; }
+"#;
+
+pub unsafe fn apply(window: P) {
+    unsafe {
+        let mut color = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        gtk_style_context_get_color(gtk_widget_get_style_context(window), 0, &mut color);
+        let palette = if color.r + color.g + color.b > 1.5 { DARK } else { LIGHT };
+        let sheet = z(&format!("{}\n{}", palette, STYLE));
+        let css = gtk_css_provider_new();
+        let mut error = std::ptr::null_mut::<GError>();
+        if gtk_css_provider_load_from_data(css, sheet.as_ptr(), -1, &mut error) == 0 {
+            if !error.is_null() {
+                eprintln!("{}", text((*error).message));
+                g_error_free(error);
+            }
+        }
+        gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), css, 800);
+        g_object_unref(css);
+    }
+}

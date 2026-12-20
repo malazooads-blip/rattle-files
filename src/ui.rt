@@ -1,0 +1,516 @@
+//! GTK widgets live on the main thread. A single handler receives commands
+//! from toolbar buttons, menu items, sidebar shortcuts and column headers.
+use std::path::{Path, PathBuf};
+use std::ptr;
+use crate::ffi::*;
+use crate::theme;
+use crate::disk::{z, text, path_z, display, bytes, clean, basename};
+
+pub const BACK: usize = 1;
+pub const FORWARD: usize = 2;
+pub const UP: usize = 3;
+pub const REFRESH: usize = 4;
+pub const LOCATION: usize = 5;
+pub const FIND: usize = 6;
+pub const MORE: usize = 7;
+pub const LIST: usize = 8;
+pub const GRID: usize = 9;
+pub const NEW_FOLDER: usize = 10;
+pub const NEW_FILE: usize = 11;
+pub const CUT: usize = 12;
+pub const COPY: usize = 13;
+pub const PASTE: usize = 14;
+pub const RENAME: usize = 15;
+pub const TRASH: usize = 16;
+pub const OPEN: usize = 17;
+pub const INFO: usize = 18;
+pub const ALL: usize = 19;
+pub const HIDDEN: usize = 20;
+pub const COPY_PATH: usize = 21;
+pub const HELP: usize = 22;
+pub const GO: usize = 23;
+pub const FILTER: usize = 24;
+pub const SELECTION: usize = 25;
+pub const CANCEL: usize = 26;
+pub const SHOW_TRASH: usize = 27;
+pub const SORT: usize = 30;
+pub const PLACE: usize = 100;
+pub const CRUMB: usize = 10000;
+
+pub fn nil() -> P { ptr::null_mut::<u8>() }
+
+pub unsafe fn class(w: P, name: &str, yes: bool) {
+    if name.is_empty() { return; }
+    unsafe {
+        let ctx = gtk_widget_get_style_context(w);
+        if yes { gtk_style_context_add_class(ctx, z(name).as_ptr()); }
+        else { gtk_style_context_remove_class(ctx, z(name).as_ptr()); }
+    }
+}
+
+pub unsafe fn margin(w: P, x: i32, y: i32) {
+    unsafe {
+        gtk_widget_set_margin_start(w, x);
+        gtk_widget_set_margin_end(w, x);
+        gtk_widget_set_margin_top(w, y);
+        gtk_widget_set_margin_bottom(w, y);
+    }
+}
+
+pub unsafe fn pack(box_: P, child: P, grow: bool) {
+    unsafe { gtk_box_pack_start(box_, child, if grow { 1 } else { 0 }, 1, 0); }
+}
+
+pub unsafe fn label(s: &str, style: &str) -> P {
+    unsafe {
+        let w = gtk_label_new(z(s).as_ptr());
+        gtk_label_set_xalign(w, 0.0);
+        class(w, style, true);
+        w
+    }
+}
+
+pub unsafe fn short_label(s: &str, style: &str, width: i32) -> P {
+    unsafe {
+        let w = label(s, style);
+        gtk_label_set_ellipsize(w, 3);
+        gtk_label_set_max_width_chars(w, width);
+        w
+    }
+}
+
+pub unsafe fn set_label(w: P, s: &str) {
+    unsafe { gtk_label_set_text(w, z(s).as_ptr()); }
+}
+
+pub unsafe fn tip(w: P, s: &str) {
+    unsafe { gtk_widget_set_tooltip_text(w, z(s).as_ptr()); }
+}
+
+pub unsafe fn connect(w: P, signal: &str, id: usize, data: P) {
+    unsafe {
+        g_object_set_data(w, c"rattle-command".as_ptr(), id as P);
+        hook(w, z(signal).as_ptr(), crate::clicked, data, nil(), 0);
+    }
+}
+
+pub unsafe fn glyph(name: &str, size: i32) -> P {
+    unsafe {
+        let image = gtk_image_new_from_icon_name(z(name).as_ptr(), 1);
+        gtk_image_set_pixel_size(image, size);
+        image
+    }
+}
+
+pub unsafe fn symbol(name: &str, size: i32) -> P {
+    unsafe {
+        let pix = theme::icon(name, size);
+        let image = gtk_image_new_from_pixbuf(pix);
+        if !pix.is_null() { g_object_unref(pix); }
+        image
+    }
+}
+
+pub unsafe fn button(icon: &str, caption: &str, hint: &str, style: &str, id: usize, data: P) -> P {
+    unsafe {
+        let w = gtk_button_new();
+        gtk_button_set_relief(w, 2);
+        let content = gtk_box_new(0, if style == "place" { 12 } else { 8 });
+        if !icon.is_empty() { pack(content, glyph(icon, 17), false); }
+        if !caption.is_empty() {
+            let cap = short_label(caption, "", if style == "crumb" { 16 } else { 19 });
+            pack(content, cap, true);
+        }
+        gtk_container_add(w, content);
+        gtk_widget_set_valign(w, 3);
+        class(w, style, true);
+        if !hint.is_empty() { tip(w, hint); }
+        connect(w, "clicked", id, data);
+        w
+    }
+}
+
+unsafe fn tool(parent: P, icon: &str, title: &str, id: usize, data: P) -> P {
+    unsafe {
+        let w = button(icon, "", title, "tool", id, data);
+        pack(parent, w, false);
+        w
+    }
+}
+
+unsafe fn section(parent: P, title: &str) {
+    unsafe {
+        let w = label(title, "section");
+        margin(w, 12, 8);
+        gtk_widget_set_margin_top(w, 17);
+        pack(parent, w, false);
+    }
+}
+
+unsafe fn scroll(child: P) -> P {
+    unsafe {
+        let sw = gtk_scrolled_window_new(nil(), nil());
+        gtk_scrolled_window_set_policy(sw, 2, 1);
+        gtk_container_add(sw, child);
+        sw
+    }
+}
+
+#[derive(Drop)]
+pub struct Ui {
+    pub win: P,
+    pub back: P,
+    pub forward: P,
+    pub up: P,
+    pub crumbs: P,
+    pub location: P,
+    pub lookup: P,
+    pub find: P,
+    pub more: P,
+    pub title: P,
+    pub count: P,
+    pub new_folder: P,
+    pub list: P,
+    pub grid: P,
+    pub tools: P,
+    pub cut: P,
+    pub rename: P,
+    pub trash: P,
+    pub info: P,
+    pub paste: P,
+    pub pages: P,
+    pub rows: P,
+    pub columns: Vec<P>,
+    pub tiles: P,
+    pub row_page: P,
+    pub tile_page: P,
+    pub empty: P,
+    pub empty_text: P,
+    pub selection: P,
+    pub places: Vec<(PathBuf, P)>,
+    pub trail: Vec<PathBuf>,
+    pub status: P,
+    pub notice: P,
+    pub spinner: P,
+    pub stop: P,
+    pub usage: P,
+    pub capacity: P,
+}
+
+unsafe fn sidebar(root: P, data: P, home: &Path) -> (Vec<(PathBuf, P)>, P, P) {
+    unsafe {
+        let side = gtk_box_new(1, 0);
+        gtk_widget_set_size_request(side, 204, -1);
+        class(side, "side", true);
+        pack(root, side, false);
+        let brand = gtk_box_new(0, 11);
+        margin(brand, 22, 16);
+        pack(brand, symbol("rattle-files", 33), false);
+        pack(brand, label("Rattle Files", "brand"), false);
+        pack(side, brand, false);
+        let links = gtk_box_new(1, 3);
+        margin(links, 12, 0);
+        pack(side, scroll(links), true);
+        section(links, "PLACES");
+        let mut places = Vec::new();
+        let shortcuts = [
+            (-1, "Home", "user-home-symbolic"),
+            (0, "Desktop", "user-desktop-symbolic"),
+            (2, "Downloads", "folder-download-symbolic"),
+            (1, "Documents", "folder-documents-symbolic"),
+            (4, "Pictures", "folder-pictures-symbolic"),
+            (3, "Music", "folder-music-symbolic"),
+            (7, "Videos", "folder-videos-symbolic"),
+            (-2, "File System", "drive-harddisk-symbolic"),
+        ];
+        for &(index, name, icon) in &shortcuts {
+            let path = if index == -1 { home.to_path_buf() }
+                else if index == -2 { PathBuf::from("/") }
+                else {
+                    let custom = g_get_user_special_dir(index);
+                    if custom.is_null() { home.join(name) } else { PathBuf::from(text(custom)) }
+                };
+            if index >= 0 && (path == home || !path.is_dir()) { continue; }
+            if index == -2 { section(links, "COMPUTER"); }
+            let w = button(icon, name, &display(&path), "place", PLACE + places.len(), data);
+            pack(links, w, false);
+            places.push((path, w));
+        }
+        let trash = button("user-trash-symbolic", "Trash", "Open the desktop Trash", "place", SHOW_TRASH, data);
+        pack(links, trash, false);
+        let disk = gtk_box_new(1, 10);
+        margin(disk, 23, 22);
+        let drive = gtk_box_new(0, 9);
+        pack(drive, glyph("drive-harddisk-symbolic", 16), false);
+        pack(drive, label("Storage", "strong"), false);
+        pack(disk, drive, false);
+        let usage = gtk_progress_bar_new();
+        pack(disk, usage, false);
+        let capacity = short_label("", "muted", 23);
+        class(capacity, "sub", true);
+        pack(disk, capacity, false);
+        pack(side, disk, false);
+        (places, usage, capacity)
+    }
+}
+
+unsafe fn table(data: P) -> (P, P, Vec<P>) {
+    unsafe {
+        let rows = gtk_tree_view_new();
+        gtk_tree_view_set_enable_search(rows, 0);
+        gtk_tree_view_set_rubber_banding(rows, 1);
+        gtk_tree_view_set_tooltip_column(rows, 5);
+        let selection = gtk_tree_view_get_selection(rows);
+        gtk_tree_selection_set_mode(selection, 3);
+        connect(selection, "changed", SELECTION, data);
+        let mut columns = Vec::new();
+        for &(title, width) in &[("Name", 146), ("Size", 104), ("Type", 129), ("Modified", 184)] {
+            let index = columns.len();
+            let col = gtk_tree_view_column_new();
+            gtk_tree_view_column_set_title(col, z(title).as_ptr());
+            gtk_tree_view_column_set_expand(col, if index == 0 { 1 } else { 0 });
+            gtk_tree_view_column_set_min_width(col, width);
+            gtk_tree_view_column_set_resizable(col, 1);
+            gtk_tree_view_column_set_clickable(col, 1);
+            connect(col, "clicked", SORT + index, data);
+            if index == 0 {
+                let pic = gtk_cell_renderer_pixbuf_new();
+                gtk_cell_renderer_set_padding(pic, 11, 7);
+                gtk_tree_view_column_pack_start(col, pic, 0);
+                gtk_tree_view_column_add_attribute(col, pic, c"pixbuf".as_ptr(), 0);
+            }
+            let cell = gtk_cell_renderer_text_new();
+            gtk_cell_renderer_set_padding(cell, if index == 0 { 0 } else { 7 }, 6);
+            set_int(cell, c"ellipsize".as_ptr(), 3, nil());
+            gtk_tree_view_column_pack_start(col, cell, 1);
+            gtk_tree_view_column_add_attribute(col, cell, c"text".as_ptr(), index as i32 + 1);
+            gtk_tree_view_append_column(rows, col);
+            columns.push(col);
+        }
+        hook_row(rows, c"row-activated".as_ptr(), crate::row_open, data, nil(), 0);
+        hook_event(rows, c"button-press-event".as_ptr(), crate::mouse, data, nil(), 0);
+        (rows, selection, columns)
+    }
+}
+
+pub unsafe fn build(data: P, home: &Path) -> Ui {
+    unsafe {
+        let win = gtk_window_new(0);
+        theme::apply(win);
+        class(win, "rf", true);
+        let mark = theme::icon("rattle-files", 64);
+        if !mark.is_null() { gtk_window_set_icon(win, mark); g_object_unref(mark); }
+        gtk_window_set_default_size(win, 1120, 710);
+        gtk_widget_set_size_request(win, 810, 460);
+        gtk_window_set_position(win, 1);
+        let root = gtk_box_new(0, 0);
+        gtk_container_add(win, root);
+        let (places, usage, capacity) = sidebar(root, data, home);
+        let main = gtk_box_new(1, 0);
+        pack(root, main, true);
+        let bar = gtk_box_new(0, 3);
+        margin(bar, 14, 13);
+        pack(main, bar, false);
+        pack(main, gtk_separator_new(0), false);
+        let back = tool(bar, "go-previous-symbolic", "Back  ·  Alt+Left", BACK, data);
+        let forward = tool(bar, "go-next-symbolic", "Forward  ·  Alt+Right", FORWARD, data);
+        let up = tool(bar, "go-up-symbolic", "Parent folder  ·  Alt+Up", UP, data);
+        let divider = gtk_separator_new(1);
+        margin(divider, 6, 7);
+        pack(bar, divider, false);
+        let crumbs = gtk_box_new(0, 1);
+        pack(bar, crumbs, true);
+        let location = gtk_entry_new();
+        gtk_entry_set_placeholder_text(location, c"Enter a folder path".as_ptr());
+        connect(location, "activate", GO, data);
+        pack(bar, location, true);
+        let lookup = gtk_search_entry_new();
+        gtk_entry_set_placeholder_text(lookup, c"Filter this folder".as_ptr());
+        connect(lookup, "search-changed", FILTER, data);
+        pack(bar, lookup, true);
+        let find = tool(bar, "edit-find-symbolic", "Search this folder  ·  Ctrl+F", FIND, data);
+        tool(bar, "view-refresh-symbolic", "Refresh  ·  F5", REFRESH, data);
+        let more = tool(bar, "open-menu-symbolic", "More actions", MORE, data);
+
+        let commands = gtk_box_new(0, 6);
+        margin(commands, 21, 16);
+        pack(main, commands, false);
+        let title = short_label("", "headline", 30);
+        pack(commands, title, false);
+        let count = label("", "count");
+        margin(count, 4, 0);
+        pack(commands, count, false);
+        pack(commands, gtk_box_new(0, 0), true);
+        let tools = gtk_box_new(0, 2);
+        pack(commands, tools, false);
+        let cut = tool(tools, "edit-cut-symbolic", "Cut  ·  Ctrl+X", CUT, data);
+        tool(tools, "edit-copy-symbolic", "Copy  ·  Ctrl+C", COPY, data);
+        let rename = tool(tools, "document-edit-symbolic", "Rename  ·  F2", RENAME, data);
+        let info = tool(tools, "dialog-information-symbolic", "Properties  ·  Space", INFO, data);
+        let trash = tool(tools, "user-trash-symbolic", "Move to Trash  ·  Delete", TRASH, data);
+        class(trash, "danger", true);
+        let paste = button("edit-paste-symbolic", "", "Paste  ·  Ctrl+V", "tool", PASTE, data);
+        class(paste, "active", true);
+        pack(commands, paste, false);
+        let new_folder = button("folder-new-symbolic", "New folder", "Ctrl+Shift+N", "action", NEW_FOLDER, data);
+        pack(commands, new_folder, false);
+        let line = gtk_separator_new(1);
+        margin(line, 5, 6);
+        pack(commands, line, false);
+        let list = tool(commands, "view-list-symbolic", "List view  ·  Ctrl+1", LIST, data);
+        let grid = tool(commands, "view-grid-symbolic", "Grid view  ·  Ctrl+2", GRID, data);
+        let pages = gtk_stack_new();
+        gtk_stack_set_homogeneous(pages, 0);
+        pack(main, pages, true);
+        let (rows, selection, columns) = table(data);
+        let row_page = scroll(rows);
+        gtk_stack_add_named(pages, row_page, c"list".as_ptr());
+        let tiles = gtk_icon_view_new();
+        gtk_icon_view_set_selection_mode(tiles, 3);
+        gtk_icon_view_set_pixbuf_column(tiles, 0);
+        gtk_icon_view_set_text_column(tiles, 1);
+        gtk_icon_view_set_tooltip_column(tiles, 5);
+        gtk_icon_view_set_item_width(tiles, 116);
+        gtk_icon_view_set_item_padding(tiles, 10);
+        gtk_icon_view_set_margin(tiles, 14);
+        connect(tiles, "selection-changed", SELECTION, data);
+        hook_tile(tiles, c"item-activated".as_ptr(), crate::tile_open, data, nil(), 0);
+        hook_event(tiles, c"button-press-event".as_ptr(), crate::mouse, data, nil(), 0);
+        let tile_page = scroll(tiles);
+        gtk_stack_add_named(pages, tile_page, c"grid".as_ptr());
+        let empty = gtk_box_new(1, 14);
+        gtk_widget_set_halign(empty, 3);
+        gtk_widget_set_valign(empty, 3);
+        pack(empty, symbol("folder", 64), false);
+        let empty_text = label("This folder is empty", "empty");
+        pack(empty, empty_text, false);
+        gtk_stack_add_named(pages, empty, c"empty".as_ptr());
+        let footer = gtk_box_new(0, 0);
+        class(footer, "status", true);
+        pack(main, footer, false);
+        let line = gtk_box_new(0, 9);
+        margin(line, 19, 9);
+        pack(footer, line, true);
+        let status = short_label("", "sub", 44);
+        pack(line, status, false);
+        let spinner = gtk_spinner_new();
+        pack(line, spinner, false);
+        let notice = short_label("", "notice", 48);
+        gtk_label_set_xalign(notice, 1.0);
+        pack(line, notice, true);
+        let stop = tool(line, "process-stop-symbolic", "Cancel", CANCEL, data);
+        hook_event(win, c"key-press-event".as_ptr(), crate::key, data, nil(), 0);
+        hook_event(win, c"delete-event".as_ptr(), crate::close, data, nil(), 0);
+        Ui { win, back, forward, up, crumbs, location, lookup, find, more, title, count,
+            new_folder, list, grid, tools, cut, rename, trash, info, paste, pages, rows,
+            columns, tiles, row_page, tile_page, empty, empty_text, selection, places,
+            trail: Vec::new(), status, notice, spinner, stop, usage, capacity }
+    }
+}
+
+impl Ui {
+    pub unsafe fn path_bar(&mut self, folder: &Path, home: &Path, data: P) {
+        unsafe {
+            let list = gtk_container_get_children(self.crumbs);
+            let mut node = list;
+            while !node.is_null() {
+                gtk_widget_destroy((*node).data);
+                node = (*node).next;
+            }
+            g_list_free(list);
+            self.trail.clear();
+            let mut cursor = folder.to_path_buf();
+            loop {
+                self.trail.push(cursor.clone());
+                if cursor == home || !cursor.pop() { break; }
+            }
+            self.trail.reverse();
+            let len = self.trail.len();
+            for i in 0..len {
+                if i > 0 && i + 2 < len { continue; }
+                if i > 0 { pack(self.crumbs, glyph("go-next-symbolic", 13), false); }
+                let dir = &self.trail[i];
+                let title = if dir == home { "Home".to_string() } else { clean(&basename(dir)) };
+                let icon = if i == 0 {
+                    if dir == home { "user-home-symbolic" } else { "drive-harddisk-symbolic" }
+                } else { "" };
+                let w = button(icon, &title, &display(dir), "crumb", CRUMB + i, data);
+                class(w, "tail", i + 1 == len);
+                pack(self.crumbs, w, false);
+                if i == 0 && len > 3 { pack(self.crumbs, label("  …", "muted"), false); }
+            }
+            pack(self.crumbs, gtk_box_new(0, 0), true);
+            let edit = button("document-edit-symbolic", "", "Edit location  ·  Ctrl+L", "tool", LOCATION, data);
+            pack(self.crumbs, edit, false);
+            gtk_widget_show_all(self.crumbs);
+            let title = if folder == home { "Home".to_string() } else { clean(&basename(folder)) };
+            set_label(self.title, &title);
+            tip(self.title, &display(folder));
+            gtk_window_set_title(self.win, z(&format!("{} — Rattle Files", title)).as_ptr());
+            for (path, btn) in &self.places { class(*btn, "active", path == folder); }
+        }
+    }
+
+    pub unsafe fn storage(&self, folder: &Path) {
+        unsafe {
+            let file = g_file_new_for_path(path_z(folder).as_ptr());
+            let fs = g_file_query_filesystem_info(file, c"filesystem::size,filesystem::free".as_ptr(), nil(), nil());
+            g_object_unref(file);
+            let mut total = 0;
+            let mut free = 0;
+            if !fs.is_null() {
+                total = g_file_info_get_attribute_uint64(fs, c"filesystem::size".as_ptr());
+                free = g_file_info_get_attribute_uint64(fs, c"filesystem::free".as_ptr());
+                g_object_unref(fs);
+            }
+            if total == 0 {
+                gtk_progress_bar_set_fraction(self.usage, 0.0);
+                set_label(self.capacity, "Unavailable");
+            } else {
+                let fraction = if free > total { 0.0 } else { (total - free) as f64 / total as f64 };
+                gtk_progress_bar_set_fraction(self.usage, fraction);
+                set_label(self.capacity, &format!("{} free", bytes(free)));
+                tip(self.usage, &format!("{} free of {}", bytes(free), bytes(total)));
+            }
+        }
+    }
+
+    pub unsafe fn selected(&self, grid: bool) -> Vec<usize> {
+        unsafe {
+            let list = if grid { gtk_icon_view_get_selected_items(self.tiles) }
+                else { gtk_tree_selection_get_selected_rows(self.selection, nil()) };
+            let mut node = list;
+            let mut result = Vec::new();
+            while !node.is_null() {
+                let path = (*node).data;
+                let index = gtk_tree_path_get_indices(path);
+                if !index.is_null() && *index >= 0 { result.push(*index as usize); }
+                gtk_tree_path_free(path);
+                node = (*node).next;
+            }
+            g_list_free(list);
+            result
+        }
+    }
+
+    pub unsafe fn select(&self, grid: bool, row: usize, reveal: bool) {
+        unsafe {
+            let path = gtk_tree_path_new_from_string(z(&row.to_string()).as_ptr());
+            if grid {
+                gtk_icon_view_select_path(self.tiles, path);
+                if reveal { gtk_icon_view_scroll_to_path(self.tiles, path, 0, 0.0, 0.0); }
+            } else {
+                gtk_tree_selection_select_path(self.selection, path);
+                if reveal { gtk_tree_view_scroll_to_cell(self.rows, path, nil(), 0, 0.0, 0.0); }
+            }
+            gtk_tree_path_free(path);
+        }
+    }
+
+    pub unsafe fn clear(&self) {
+        unsafe {
+            gtk_tree_selection_unselect_all(self.selection);
+            gtk_icon_view_unselect_all(self.tiles);
+        }
+    }
+}

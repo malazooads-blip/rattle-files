@@ -1,0 +1,111 @@
+//! Exchange local file URLs with the desktop. GTK owns a separate snapshot
+//! for asynchronous clipboard requests, never a pointer into the App model.
+use crate::{disk, Item, App};
+use crate::ffi::*;
+use crate::ui::nil;
+use std::path::PathBuf;
+use std::ffi::{CStr, OsStr};
+
+#[derive(Drop)]
+struct Payload {
+    uris: String,
+    names: String,
+    cut: bool,
+}
+
+pub fn board() -> P {
+    unsafe { gtk_clipboard_get(gdk_atom_intern_static_string(c"CLIPBOARD".as_ptr())) }
+}
+
+extern "C" fn clear(_clip: P, owner: P) {
+    unsafe {
+        let p = g_object_get_data(owner, c"rf-payload".as_ptr());
+        g_object_set_data(owner, c"rf-payload".as_ptr(), nil());
+        if !p.is_null() { drop(Box::from_raw(p as *mut Payload)); }
+    }
+}
+
+extern "C" fn provide(_clip: P, selection: P, info: u32, owner: P) {
+    unsafe {
+        let p = g_object_get_data(owner, c"rf-payload".as_ptr());
+        if p.is_null() { return; }
+        let payload = &*(p as *const Payload);
+        if info == 3 {
+            gtk_selection_data_set_text(selection, disk::z(&payload.names).as_ptr(), -1);
+            return;
+        }
+        let bytes = match info {
+            0 => format!("{}\r\n", payload.uris.replace("\n", "\r\n")),
+            1 => format!("{}\n{}", if payload.cut { "cut" } else { "copy" }, payload.uris),
+            _ => if payload.cut { "1".to_string() } else { "0".to_string() },
+        };
+        gtk_selection_data_set(selection, gtk_selection_data_get_target(selection), 8, bytes.as_ptr(), bytes.len() as i32);
+    }
+}
+
+impl App {
+    pub fn owns_clipboard(&self) -> bool {
+        unsafe { gtk_clipboard_get_owner(board()) == self.ui.win }
+    }
+
+    pub fn release_clipboard(&self) {
+        if self.owns_clipboard() { unsafe { gtk_clipboard_clear(board()); } }
+    }
+
+    pub fn publish(&self) {
+        self.release_clipboard();
+        if self.clip.is_empty() { return; }
+        let mut uris = Vec::new();
+        let mut names = Vec::new();
+        unsafe {
+            for item in &self.clip {
+                let file = g_file_new_for_path(disk::path_z(&item.path).as_ptr());
+                let uri = g_file_get_uri(file);
+                uris.push(disk::text(uri as S));
+                names.push(disk::display(&item.path));
+                g_free(uri);
+                g_object_unref(file);
+            }
+            let payload = Box::new(Payload { uris: uris.join("\n"), names: names.join("\n"), cut: self.cut });
+            let targets = [
+                Target { name: c"text/uri-list".as_ptr(), flags: 0, info: 0 },
+                Target { name: c"x-special/gnome-copied-files".as_ptr(), flags: 0, info: 1 },
+                Target { name: c"application/x-kde-cutselection".as_ptr(), flags: 0, info: 2 },
+                Target { name: c"UTF8_STRING".as_ptr(), flags: 0, info: 3 },
+            ];
+            let win = self.ui.win;
+            g_object_set_data(win, c"rf-payload".as_ptr(), Box::into_raw(payload) as P);
+            if gtk_clipboard_set_with_owner(board(), targets.as_ptr(), 4, provide, clear, win) == 0 {
+                clear(board(), win);
+            }
+        }
+    }
+}
+
+// A clipboard from another application may advertise a cut. Import it as
+// a copy only, so that a foreign clipboard can never request deletion.
+pub fn incoming() -> Vec<Item> {
+    let mut files = Vec::new();
+    unsafe {
+        let uris = gtk_clipboard_wait_for_uris(board());
+        if uris.is_null() { return files; }
+        let mut i = 0;
+        while !(*uris.add(i)).is_null() {
+            let uri = *uris.add(i);
+            i += 1;
+            let string = disk::text(uri);
+            if !string.starts_with("file:///") && !string.starts_with("file://localhost/") { continue; }
+            let file = g_file_new_for_uri(uri);
+            let ptr = g_file_get_path(file);
+            if !ptr.is_null() {
+                let raw = CStr::from_ptr(ptr as S).to_bytes();
+                let path = PathBuf::from(OsStr::from_bytes(raw));
+                if path.is_absolute() && path.file_name().is_some() { files.push(disk::inspect(path)); }
+                g_free(ptr);
+            }
+            g_object_unref(file);
+        }
+        g_strfreev(uris);
+    }
+    files
+}
