@@ -21,6 +21,7 @@ pub struct Item {
     pub link: bool,
     pub size: u64,
     pub modified: i64,
+    pub modified_ns: i64,
     pub valid: bool,
     pub identity: (u64, u64),
 }
@@ -125,16 +126,16 @@ pub fn inspect(path: PathBuf) -> Item {
     let name = basename(&path);
     let folded = name.to_lowercase();
     let sort_key = key_for(&folded);
-    let (dir, link, regular, size, modified, valid, identity) = match fs::symlink_metadata(&path) {
+    let (dir, link, regular, size, modified, modified_ns, valid, identity) = match fs::symlink_metadata(&path) {
         Ok(meta) => {
             let link = meta.file_type().is_symlink();
             let dir = meta.is_dir() || (link && path.is_dir());
-            (dir, link, meta.is_file(), meta.len(), meta.mtime(), true, (meta.dev(), meta.ino()))
+            (dir, link, meta.is_file(), meta.len(), meta.mtime(), meta.mtime_nsec(), true, (meta.dev(), meta.ino()))
         }
-        Err(_) => (false, false, false, 0, 0, false, (0, 0)),
+        Err(_) => (false, false, false, 0, 0, 0, false, (0, 0)),
     };
     let (kind, icon) = category(&path, dir, link, regular);
-    Item { path, name, folded, sort_key, kind, icon, dir, link, size, modified, valid, identity }
+    Item { path, name, folded, sort_key, kind, icon, dir, link, size, modified, modified_ns, valid, identity }
 }
 
 pub fn read(folder: &Path, hidden: bool) -> Result<Vec<Item>, String> {

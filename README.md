@@ -10,11 +10,13 @@ A native Linux file manager with a built-in photo and video viewer. The applicat
 
 مدير ملفات لنظام لينكس يفتح الصور والفيديو داخل التطبيق. نزّل حزمة لينكس من [صفحة الإصدارات](https://github.com/malazooads-blip/rattle-files/releases/latest)، وفكّ الضغط ثم شغّل `RattleFiles` مباشرة، أو شغّل `./install.sh` لإضافته إلى قائمة التطبيقات. الواجهة بالإنجليزية وتدعم أسماء الملفات العربية.
 
+تظهر معاينات الصور ولقطات الفيديو في القائمة والشبكة تلقائيًا. اضغط باستمرار على **Ctrl** وحرّك عجلة الفأرة إلى الأعلى للتكبير أو الأسفل للتصغير. لإعادة الحجم الأصلي اضغط **Ctrl+0** أو انقر على النسبة المئوية أسفل النافذة.
+
 انقر مرتين لفتح الملف. استخدم **Page Up** و**Page Down** للتنقّل، و**Space** لتشغيل الفيديو أو إيقافه مؤقتًا، و**F** لملء الشاشة، و**Esc** للعودة. تدوير الصورة يغيّر العرض فقط. لرؤية الاختصارات اضغط **F1** في مدير الملفات.
 
 ## Run or install
 
-The release targets Linux x86-64 with AVX2. It was tested on Fedora 44 with KDE Plasma. It needs the desktop libraries above. Video requires the GStreamer [playbin](https://gstreamer.freedesktop.org/documentation/playback/playbin.html) and [gtksink](https://gstreamer.freedesktop.org/documentation/gtk/gtksink.html) plug-ins, plus decoders for your files. On Fedora the plug-ins are in `gstreamer1-plugins-base` and `gstreamer1-plugins-good-gtk`. Install the appropriate codecs for your distribution if playback fails.
+The release targets Linux x86-64 with AVX2. It was tested on Fedora 44 with KDE Plasma. It needs the desktop libraries above. Video requires the GStreamer [playbin](https://gstreamer.freedesktop.org/documentation/playback/playbin.html) and [gtksink](https://gstreamer.freedesktop.org/documentation/gtk/gtksink.html) plug-ins, plus decoders for your files. On Fedora the plug-ins are in `gstreamer1-plugins-base` and `gstreamer1-plugins-good-gtk`. Video thumbnails also use [gdkpixbufsink](https://gstreamer.freedesktop.org/documentation/gdkpixbuf/gdkpixbufsink.html), available in Fedora’s `gstreamer1-plugins-good`. Install the appropriate codecs for your distribution if playback fails.
 
 Download the archive and `SHA256SUMS` from the same release. From the download directory, run
 
@@ -26,6 +28,14 @@ cd rattle-files-linux-x86_64
 ```
 
 Run `./install.sh` to install for the current user. This places the executable in `~/.local/bin` and the launcher, icon and notices in your XDG data directory. It leaves the default file manager unchanged. The launcher can be pinned from the desktop application menu.
+
+## Thumbnails and icon size
+
+![Thumbnails for photos and videos in the file list](thumbnails.png)
+
+Hold **Ctrl** and turn the mouse wheel up or down over your files. The footer buttons and **Ctrl +** / **Ctrl −** do the same thing. Click the percentage or press **Ctrl+0** to reset the current view. The list and grid have independent sizes in each window.
+
+Two background workers load previews for the visible files and a small margin. Videos show a frame with a play badge without playing any audio. The app keeps up to 96 decoded originals at a maximum of 320 pixels per side in memory. It writes no thumbnail files. A file that cannot be decoded keeps its normal icon.
 
 ## Browse and organize
 
@@ -82,5 +92,7 @@ export RATTLE=/path/to/rattle-compiler
 ```
 
 The default build uses whole-program `-O3`. Use `OPTIMIZE=0 ./build.sh` for a baseline build. Set `BUILD_DIR` to a new directory when switching compiler revisions. The tests use a temporary home and Trash and cover Unicode, name collisions, stale selections, transfers, links, cancellation and media classification.
+
+To exercise the GUI, run `./test-previews.sh` after building. It uses Xvfb, xdotool, FFmpeg and ImageMagick 7 to generate a WebM clip and a portrait, verify their thumbnails and check Ctrl+wheel in both views. The test only uses synthetic media and a temporary home.
 
 See the [Rattle FFI documentation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/backend/abi/ffi/README.md) and [third-party notices](NOTICES.txt).

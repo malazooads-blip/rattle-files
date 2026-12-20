@@ -1,6 +1,6 @@
 //! Keep original filesystem entries in the model. The view is an index into
 //! those entries. Filtering never changes the identity of a selected file.
-use crate::{App, Item, theme, disk};
+use crate::{App, Item, disk};
 use crate::disk::{z, text, display, clean};
 use crate::ffi::*;
 use crate::ui::*;
@@ -115,23 +115,13 @@ impl App {
 
     pub fn render(&mut self, selected: &[PathBuf]) {
         unsafe {
-            let ui = &self.ui;
-            let mut types = [gdk_pixbuf_get_type(), 64, 64, 64, 64, 64];
+            let mut types = [24usize, 64, 64, 64, 64, 64];
             let store = gtk_list_store_newv(6, types.as_mut_ptr());
             self.visible.clear();
-            let px = if self.grid { 62 } else { 28 };
+            self.zoom.anchor = None;
             for (idx, item) in self.files.iter().enumerate() {
                 if !self.filter.is_empty() && !item.folded.contains(self.filter.as_str()) { continue; }
                 self.visible.push(idx);
-                let key = format!("{}:{}", px, item.icon);
-                let pix = match self.icons.get(&key) {
-                    Some(&value) => value,
-                    None => {
-                        let icon = theme::icon(&item.icon, px);
-                        self.icons.insert(key, icon);
-                        icon
-                    }
-                };
                 let size = if item.dir || !item.valid { "—".to_string() } else { disk::bytes(item.size) };
                 let modified = if item.valid { disk::date(item.modified) } else { "—".to_string() };
                 let full = clean(&item.name);
@@ -143,10 +133,12 @@ impl App {
                 let escaped = g_markup_escape_text(z(&full).as_ptr(), -1);
                 let mut iter = Iter { stamp: 0, a: nil(), b: nil(), c: nil() };
                 gtk_list_store_append(store, &mut iter);
-                fill(store, &mut iter, 0, pix, 1, name.as_ptr(), 2, z(&size).as_ptr(),
+                fill(store, &mut iter, 0, (self.visible.len() - 1) as i32, 1, name.as_ptr(), 2, z(&size).as_ptr(),
                     3, z(&item.kind).as_ptr(), 4, z(&modified).as_ptr(), 5, escaped as S, -1);
                 g_free(escaped);
             }
+            self.configure_icons();
+            let ui = &self.ui;
             let total = self.visible.len();
             let count = if self.filter.is_empty() {
                 format!("{} {}", total, if total == 1 { "item" } else { "items" })

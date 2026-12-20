@@ -14,6 +14,7 @@ impl App {
         }
         match id {
             SELECTION => self.status(),
+            SMALLER | LARGER | NORMAL => self.resize_icons(id),
             BACK | FORWARD | UP => {
                 let path = if id == UP { self.cwd.parent().map(|p| p.to_path_buf()) }
                     else if id == BACK { self.past.last().cloned() } else { self.future.last().cloned() };
@@ -335,6 +336,9 @@ impl App {
             }
             let command = if ctrl {
                 match code {
+                    43 | 61 | 0xffab => LARGER,
+                    45 | 0xffad => SMALLER,
+                    48 | 0xffb0 => NORMAL,
                     97 => ALL,
                     99 => if shift { COPY_PATH } else { COPY },
                     120 => CUT,

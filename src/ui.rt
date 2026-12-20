@@ -33,6 +33,9 @@ pub const FILTER: usize = 24;
 pub const SELECTION: usize = 25;
 pub const CANCEL: usize = 26;
 pub const SHOW_TRASH: usize = 27;
+pub const SMALLER: usize = 60;
+pub const LARGER: usize = 61;
+pub const NORMAL: usize = 62;
 pub const SORT: usize = 30;
 pub const PLACE: usize = 100;
 pub const CRUMB: usize = 10000;
@@ -180,6 +183,11 @@ pub struct Ui {
     pub paste: P,
     pub pages: P,
     pub rows: P,
+    pub row_picture: P,
+    pub tile_picture: P,
+    pub smaller: P,
+    pub larger: P,
+    pub scale: P,
     pub columns: Vec<P>,
     pub tiles: P,
     pub row_page: P,
@@ -254,7 +262,7 @@ unsafe fn sidebar(root: P, data: P, home: &Path) -> (Vec<(PathBuf, P)>, P, P) {
     }
 }
 
-unsafe fn table(data: P) -> (P, P, Vec<P>) {
+unsafe fn table(data: P, art: P) -> (P, P, Vec<P>, P) {
     unsafe {
         let rows = gtk_tree_view_new();
         gtk_tree_view_set_enable_search(rows, 0);
@@ -263,6 +271,7 @@ unsafe fn table(data: P) -> (P, P, Vec<P>) {
         let selection = gtk_tree_view_get_selection(rows);
         gtk_tree_selection_set_mode(selection, 3);
         connect(selection, "changed", SELECTION, data);
+        let pic = gtk_cell_renderer_pixbuf_new();
         let mut columns = Vec::new();
         for &(title, width) in &[("Name", 146), ("Size", 104), ("Type", 129), ("Modified", 184)] {
             let index = columns.len();
@@ -274,10 +283,10 @@ unsafe fn table(data: P) -> (P, P, Vec<P>) {
             gtk_tree_view_column_set_clickable(col, 1);
             connect(col, "clicked", SORT + index, data);
             if index == 0 {
-                let pic = gtk_cell_renderer_pixbuf_new();
-                gtk_cell_renderer_set_padding(pic, 11, 7);
+                gtk_cell_renderer_set_padding(pic, 11, 6);
+                gtk_cell_renderer_set_alignment(pic, 0.5, 0.5);
                 gtk_tree_view_column_pack_start(col, pic, 0);
-                gtk_tree_view_column_add_attribute(col, pic, c"pixbuf".as_ptr(), 0);
+                gtk_cell_layout_set_cell_data_func(col, pic, crate::thumbnails::display, art, nil());
             }
             let cell = gtk_cell_renderer_text_new();
             gtk_cell_renderer_set_padding(cell, if index == 0 { 0 } else { 7 }, 6);
@@ -289,11 +298,11 @@ unsafe fn table(data: P) -> (P, P, Vec<P>) {
         }
         hook_row(rows, c"row-activated".as_ptr(), crate::row_open, data, nil(), 0);
         hook_event(rows, c"button-press-event".as_ptr(), crate::mouse, data, nil(), 0);
-        (rows, selection, columns)
+        (rows, selection, columns, pic)
     }
 }
 
-pub unsafe fn build(data: P, home: &Path) -> Ui {
+pub unsafe fn build(data: P, home: &Path, art: P) -> Ui {
     unsafe {
         let win = gtk_window_new(0);
         theme::apply(win);
@@ -362,15 +371,18 @@ pub unsafe fn build(data: P, home: &Path) -> Ui {
         let pages = gtk_stack_new();
         gtk_stack_set_homogeneous(pages, 0);
         pack(main, pages, true);
-        let (rows, selection, columns) = table(data);
+        let (rows, selection, columns, row_picture) = table(data, art);
         let row_page = scroll(rows);
         gtk_stack_add_named(pages, row_page, c"list".as_ptr());
         let tiles = gtk_icon_view_new();
         gtk_icon_view_set_selection_mode(tiles, 3);
-        gtk_icon_view_set_pixbuf_column(tiles, 0);
+        let tile_picture = gtk_cell_renderer_pixbuf_new();
+        gtk_cell_renderer_set_alignment(tile_picture, 0.5, 0.5);
+        gtk_cell_layout_pack_start(tiles, tile_picture, 0);
+        gtk_cell_layout_set_cell_data_func(tiles, tile_picture, crate::thumbnails::display, art, nil());
         gtk_icon_view_set_text_column(tiles, 1);
         gtk_icon_view_set_tooltip_column(tiles, 5);
-        gtk_icon_view_set_item_width(tiles, 116);
+        gtk_icon_view_set_item_width(tiles, 128);
         gtk_icon_view_set_item_padding(tiles, 10);
         gtk_icon_view_set_margin(tiles, 14);
         connect(tiles, "selection-changed", SELECTION, data);
@@ -385,11 +397,15 @@ pub unsafe fn build(data: P, home: &Path) -> Ui {
         let empty_text = label("This folder is empty", "empty");
         pack(empty, empty_text, false);
         gtk_stack_add_named(pages, empty, c"empty".as_ptr());
+        for target in [rows, tiles, row_page, tile_page, pages] {
+            gtk_widget_add_events(target, 2097152 | 8388608);
+            hook_event(target, c"scroll-event".as_ptr(), crate::zoom::wheel, data, nil(), 0);
+        }
         let footer = gtk_box_new(0, 0);
         class(footer, "status", true);
         pack(main, footer, false);
         let line = gtk_box_new(0, 9);
-        margin(line, 19, 9);
+        margin(line, 17, 5);
         pack(footer, line, true);
         let status = short_label("", "sub", 44);
         pack(line, status, false);
@@ -399,10 +415,23 @@ pub unsafe fn build(data: P, home: &Path) -> Ui {
         gtk_label_set_xalign(notice, 1.0);
         pack(line, notice, true);
         let stop = tool(line, "process-stop-symbolic", "Cancel", CANCEL, data);
+        let zoom = gtk_box_new(0, 1);
+        class(zoom, "zoom", true);
+        pack(line, zoom, false);
+        let smaller = tool(zoom, "zoom-out-symbolic", "Smaller icons  ·  Ctrl+scroll down", SMALLER, data);
+        let scale = gtk_button_new_with_label(c"100%".as_ptr());
+        class(scale, "tool", true);
+        class(scale, "scale", true);
+        gtk_widget_set_size_request(scale, 50, -1);
+        connect(scale, "clicked", NORMAL, data);
+        tip(scale, "Reset icon size  ·  Ctrl+0");
+        pack(zoom, scale, false);
+        let larger = tool(zoom, "zoom-in-symbolic", "Larger icons  ·  Ctrl+scroll up", LARGER, data);
         hook_event(win, c"key-press-event".as_ptr(), crate::key, data, nil(), 0);
         hook_event(win, c"delete-event".as_ptr(), crate::close, data, nil(), 0);
         Ui { win, back, forward, up, crumbs, location, lookup, find, more, title, count,
             new_folder, list, grid, tools, cut, rename, trash, info, paste, pages, rows,
+            row_picture, tile_picture, smaller, larger, scale,
             columns, tiles, row_page, tile_page, empty, empty_text, selection, places,
             trail: Vec::new(), status, notice, spinner, stop, usage, capacity }
     }

@@ -204,6 +204,8 @@ impl App {
                 ("Ctrl+F", "Find in folder"),
                 ("Ctrl+H", "Show hidden files"),
                 ("Ctrl+1 / 2", "List / grid"),
+                ("Ctrl+wheel", "Resize file icons"),
+                ("Ctrl+0", "Reset icon size"),
                 ("F5", "Refresh"),
             ]);
             shortcut_group(left, "WINDOW", &[

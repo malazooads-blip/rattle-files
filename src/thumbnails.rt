@@ -1,0 +1,343 @@
+//! Local previews. Decoders run off the GTK thread and never touch a widget.
+//! A thumbnail is identified by its source, never by a transient row number.
+use crate::{App, Item, disk, media};
+use crate::disk::path_z;
+use crate::ffi::*;
+use crate::ui::{nil, Ui};
+use std::os::unix::fs::MetadataExt;
+use std::sync::{Arc, Mutex};
+use std::ptr;
+
+const EDGE: i32 = 320;
+const CACHE_LIMIT: usize = 96;
+const WORKERS: usize = 2;
+
+fn same(a: &Item, b: &Item) -> bool {
+    a.identity == b.identity && a.modified == b.modified && a.modified_ns == b.modified_ns
+        && a.size == b.size && a.path == b.path
+}
+
+fn current(item: &Item) -> bool {
+    match std::fs::symlink_metadata(&item.path) {
+        Ok(m) => m.is_file() && (m.dev(), m.ino()) == item.identity && m.len() == item.size
+            && m.mtime() == item.modified && m.mtime_nsec() == item.modified_ns,
+        Err(_) => false,
+    }
+}
+
+unsafe fn fit(pix: P, w: i32, h: i32) -> (i32, i32) {
+    unsafe {
+        let x = gdk_pixbuf_get_width(pix) as f64;
+        let y = gdk_pixbuf_get_height(pix) as f64;
+        let scale = (w as f64 / x).min(h as f64 / y);
+        (((scale * x + 0.5) as i32).max(1), ((scale * y + 0.5) as i32).max(1))
+    }
+}
+
+unsafe fn photo(item: &Item) -> P {
+    unsafe {
+        let path = path_z(&item.path);
+        let source = gdk_pixbuf_new_from_file_at_scale(path.as_ptr(), EDGE, EDGE, 1, nil());
+        if source.is_null() { return nil(); }
+        let oriented = gdk_pixbuf_apply_embedded_orientation(source);
+        g_object_unref(source);
+        oriented
+    }
+}
+
+// Read the paused video stream only. The filename is a property of filesrc,
+// so quotes and other special characters cannot change the pipeline.
+unsafe fn movie(item: &Item) -> P {
+    unsafe {
+        if gst_init_check(nil(), nil(), nil()) == 0 { return nil(); }
+        let mut err = ptr::null_mut::<GError>();
+        let pipeline = gst_parse_launch(
+            c"filesrc name=input ! decodebin ! videoconvert ! videoflip video-direction=auto ! videoscale ! video/x-raw,pixel-aspect-ratio=1/1 ! gdkpixbufsink name=frame post-messages=false sync=false".as_ptr(),
+            &mut err);
+        if !err.is_null() {
+            g_error_free(err);
+            if !pipeline.is_null() { gst_object_unref(pipeline); }
+            return nil();
+        }
+        if pipeline.is_null() { return nil(); }
+        let source = gst_bin_get_by_name(pipeline, c"input".as_ptr());
+        let sink = gst_bin_get_by_name(pipeline, c"frame".as_ptr());
+        let mut result = nil();
+        if !source.is_null() && !sink.is_null() {
+            set_string(source, c"location".as_ptr(), path_z(&item.path).as_ptr(), nil());
+            // PAUSED prerolls a real frame without playing sound. Prefer a
+            // later frame to skip opening fades, retaining the first as backup.
+            if gst_element_set_state(pipeline, 3) != 0 &&
+                gst_element_get_state(pipeline, nil(), nil(), 2500000000) == 1 {
+                let mut first = nil();
+                get_object(sink, c"last-pixbuf".as_ptr(), &mut first, nil());
+                let mut duration = 0i64;
+                let mut later = nil();
+                if gst_element_query_duration(pipeline, 3, &mut duration) != 0 && duration > 150000000 {
+                    let target = (duration / 5).min(5000000000);
+                    if gst_element_seek_simple(pipeline, 3, 1 | 2, target) != 0 &&
+                        gst_element_get_state(pipeline, nil(), nil(), 1500000000) == 1 {
+                        get_object(sink, c"last-pixbuf".as_ptr(), &mut later, nil());
+                    }
+                }
+                let sample = if later.is_null() { first } else { later };
+                if !sample.is_null() {
+                    let (w, h) = fit(sample, EDGE, EDGE);
+                    result = gdk_pixbuf_scale_simple(sample, w, h, 2);
+                }
+                if !first.is_null() { g_object_unref(first); }
+                if !later.is_null() { g_object_unref(later); }
+            }
+        }
+        gst_element_set_state(pipeline, 1);
+        if !sink.is_null() { gst_object_unref(sink); }
+        if !source.is_null() { gst_object_unref(source); }
+        gst_object_unref(pipeline);
+        result
+    }
+}
+
+// Each ready entry owns one GdkPixbuf reference. The worker hands it to GTK
+// under the mutex and never reads it again. No media is written to disk.
+#[derive(Drop)]
+struct Jobs {
+    pending: Vec<Item>,
+    active: Vec<Item>,
+    ready: Vec<(Item, usize)>,
+    threads: usize,
+    stopped: bool,
+}
+
+type Shared = Arc<Mutex<Jobs>>;
+
+fn worker(shared: Shared) {
+    loop {
+        let item = {
+            let mut queue = shared.lock();
+            let Some(item) = queue.pending.pop() else { queue.threads -= 1; return; };
+            queue.active.push(item.clone());
+            item
+        };
+        let mut pix = nil();
+        unsafe {
+            if current(&item) {
+                pix = if item.kind == "Video" { movie(&item) } else { photo(&item) };
+                if !pix.is_null() && !current(&item) { g_object_unref(pix); pix = nil(); }
+            }
+            let mut queue = shared.lock();
+            queue.active.retain(|other| !same(other, &item));
+            if queue.stopped {
+                if !pix.is_null() { g_object_unref(pix); }
+            } else { queue.ready.push((item, pix as usize)); }
+        }
+    }
+}
+
+unsafe fn rounded(cr: P, w: f64, h: f64, r: f64) {
+    unsafe {
+        let q = 1.5707963267948966;
+        cairo_arc(cr, w - r, r, r, -q, 0.0);
+        cairo_arc(cr, w - r, h - r, r, 0.0, q);
+        cairo_arc(cr, r, h - r, r, q, 2.0 * q);
+        cairo_arc(cr, r, r, r, 2.0 * q, 3.0 * q);
+        cairo_close_path(cr);
+    }
+}
+
+// Preserve the full frame. Mark movies with a small play badge.
+unsafe fn frame(pix: P, width: i32, height: i32, video: bool) -> P {
+    unsafe {
+        let (w, h) = fit(pix, width, height);
+        let scaled = gdk_pixbuf_scale_simple(pix, w, h, 2);
+        if scaled.is_null() || w < 12 || h < 12 { return scaled; }
+        let surface = cairo_image_surface_create(0, w, h);
+        let cr = cairo_create(surface);
+        let (x, y) = (w as f64, h as f64);
+        let radius = (x.min(y) / 8.0).min(8.0);
+        rounded(cr, x, y, radius);
+        cairo_clip(cr);
+        gdk_cairo_set_source_pixbuf(cr, scaled, 0.0, 0.0);
+        cairo_paint(cr);
+        if video || gdk_pixbuf_get_has_alpha(pix) == 0 {
+            rounded(cr, x, y, radius);
+            cairo_set_line_width(cr, 1.5);
+            cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.16);
+            cairo_stroke(cr);
+        }
+        if video {
+            let r = (x.min(y) * 0.205).min(13.0);
+            let cx = x - r * 1.4;
+            let cy = y - r * 1.4;
+            cairo_arc(cr, cx, cy, r, 0.0, 6.283185307179586);
+            cairo_set_source_rgba(cr, 0.02, 0.05, 0.065, 0.79);
+            cairo_fill(cr);
+            cairo_move_to(cr, cx - 0.28 * r, cy - 0.53 * r);
+            cairo_line_to(cr, cx + 0.57 * r, cy);
+            cairo_line_to(cr, cx - 0.28 * r, cy + 0.53 * r);
+            cairo_close_path(cr);
+            cairo_set_source_rgb(cr, 1.0, 1.0, 1.0);
+            cairo_fill(cr);
+        }
+        let result = gdk_pixbuf_get_from_surface(surface, 0, 0, w, h);
+        cairo_destroy(cr);
+        cairo_surface_destroy(surface);
+        g_object_unref(scaled);
+        result
+    }
+}
+
+// Both views retain row numbers, not pixbufs. GTK reads this stable table
+// when drawing a cell. Zooming never has to replace the selection or model.
+#[derive(Drop)]
+pub struct Cells { pub icons: Vec<P> }
+
+pub extern "C" fn display(_layout: P, cell: P, model: P, iter: P, data: P) {
+    unsafe {
+        let table = &*(data as *const Cells);
+        let mut row = -1;
+        model_row(model, iter, 0, &mut row, -1);
+        let pix = if row >= 0 { table.icons.get(row as usize).copied().unwrap_or(nil()) } else { nil() };
+        set_object(cell, c"pixbuf".as_ptr(), pix, nil());
+    }
+}
+
+#[derive(Drop)]
+pub struct Thumbnails {
+    pub cells: Box<Cells>,
+    pub wide: bool,
+    queue: Shared,
+    cache: Vec<(Item, P)>,
+    painted: Vec<(usize, P, P)>,
+    last_view: (i32, i32, i32),
+}
+
+impl Thumbnails {
+    pub fn new() -> Self {
+        Self {
+            cells: Box::new(Cells { icons: Vec::new() }), wide: false,
+            queue: Arc::new(Mutex::new(Jobs {
+                pending: Vec::new(), active: Vec::new(), ready: Vec::new(),
+                threads: 0, stopped: false,
+            })),
+            cache: Vec::new(), painted: Vec::new(),
+            last_view: (-1, -1, -1),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.queue.lock().pending.clear();
+        self.cells.icons.clear();
+        self.wide = false;
+        while let Some((_, _, pix)) = self.painted.pop() {
+            if !pix.is_null() { unsafe { g_object_unref(pix); } }
+        }
+        self.last_view = (-1, -1, -1);
+    }
+
+    pub fn shutdown(&mut self) {
+        self.reset();
+        let mut queue = self.queue.lock();
+        queue.stopped = true;
+        unsafe {
+            while let Some((_, pix)) = queue.ready.pop() {
+                if pix != 0 { g_object_unref(pix as P); }
+            }
+            while let Some((_, pix)) = self.cache.pop() {
+                if !pix.is_null() { g_object_unref(pix); }
+            }
+        }
+    }
+
+    // Only the visible range and a small margin have scaled pixbufs. Cap
+    // decoded originals separately so changing size rarely needs a new decode.
+    fn apply(&mut self, files: &[Item], visible: &[usize], start: usize, end: usize, w: i32, h: i32) {
+        let icons = &mut self.cells.icons;
+        self.painted.retain(|&(row, original, pix)| {
+            if row >= start && row < end { return true; }
+            icons[row] = original;
+            if !pix.is_null() { unsafe { g_object_unref(pix); } }
+            false
+        });
+        let mut todo = Vec::new();
+        for row in start..end {
+            let item = &files[visible[row]];
+            if !media::supported(item) || self.painted.iter().any(|entry| entry.0 == row) { continue; }
+            if let Some((_, source)) = self.cache.iter().find(|pair| same(&pair.0, item)) {
+                let pix = if source.is_null() { nil() }
+                    else { unsafe { frame(*source, w, h, item.kind == "Video") } };
+                self.painted.push((row, icons[row], pix));
+                if !pix.is_null() { icons[row] = pix; }
+            } else { todo.push(item.clone()); }
+        }
+        let mut queue = self.queue.lock();
+        queue.pending.clear();
+        for item in todo.into_iter().rev() {
+            if !queue.active.iter().any(|other| same(other, &item))
+                && !queue.ready.iter().any(|pair| same(&pair.0, &item)) {
+                queue.pending.push(item);
+            }
+        }
+        let count = (WORKERS - queue.threads).min(queue.pending.len());
+        queue.threads += count;
+        drop(queue);
+        for _ in 0..count {
+            let shared = self.queue.clone();
+            std::thread::spawn_detached(move || worker(shared));
+        }
+    }
+
+    fn collect(&mut self) -> bool {
+        let mut queue = self.queue.lock();
+        if queue.ready.is_empty() { return false; }
+        while let Some((item, address)) = queue.ready.pop() {
+            if self.cache.len() >= CACHE_LIMIT {
+                let (_, old) = self.cache.remove(0);
+                if !old.is_null() { unsafe { g_object_unref(old); } }
+            }
+            self.cache.push((item, address as P));
+        }
+        true
+    }
+}
+
+impl Ui {
+    pub fn viewport(&self, grid: bool) -> Option<(usize, usize)> {
+        unsafe {
+            let (mut first, mut last) = (nil(), nil());
+            let ok = if grid { gtk_icon_view_get_visible_range(self.tiles, &mut first, &mut last) }
+                else { gtk_tree_view_get_visible_range(self.rows, &mut first, &mut last) };
+            let mut range = None;
+            if ok != 0 && !first.is_null() && !last.is_null() {
+                let from = gtk_tree_path_get_indices(first);
+                let to = gtk_tree_path_get_indices(last);
+                if !from.is_null() && !to.is_null() && *from >= 0 && *to >= *from {
+                    range = Some((*from as usize, *to as usize + 1));
+                }
+            }
+            if !first.is_null() { gtk_tree_path_free(first); }
+            if !last.is_null() { gtk_tree_path_free(last); }
+            range
+        }
+    }
+}
+
+impl App {
+    pub fn thumbnails(&mut self) {
+        if self.thumbs.collect() { self.thumbs.last_view = (-1, -1, -1); }
+        if !self.thumbs.wide || self.visible.is_empty() || self.viewer.is_some() { return; }
+        unsafe {
+            let page = if self.grid { self.ui.tile_page } else { self.ui.row_page };
+            let view = if self.grid { self.ui.tiles } else { self.ui.rows };
+            let scroll = gtk_adjustment_get_value(gtk_scrolled_window_get_vadjustment(page));
+            let bounds = (scroll as i32, gtk_widget_get_allocated_width(page), gtk_widget_get_allocated_height(page));
+            if self.thumbs.last_view == bounds { return; }
+            let Some((first, last)) = self.ui.viewport(self.grid) else { return; };
+            self.thumbs.last_view = bounds;
+            let (width, height) = self.icon_bounds();
+            let start = first.saturating_sub(2);
+            let end = (last + 4).min(self.visible.len());
+            self.thumbs.apply(&self.files, &self.visible, start, end, width, height);
+            gtk_widget_queue_draw(view);
+        }
+    }
+}

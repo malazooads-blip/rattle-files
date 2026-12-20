@@ -132,6 +132,8 @@ const STYLE: &str = r#"
 .rf progressbar trough, .rf progressbar progress { min-height: 5px; border: none; border-radius: 10px; background: @line; }
 .rf progressbar progress { background: #20a18d; }
 .rf .count { font-size: 10pt; color: @soft; }
+.rf .zoom button.tool { min-width: 20px; min-height: 26px; padding: 0 4px; border-radius: 6px; }
+.rf .zoom button.scale { font-size: 9.5pt; font-weight: 600; }
 .rf .notice { color: @teal; font-weight: 600; }
 .rf.viewer, .rf.viewer .canvas, .rf.viewer .canvas viewport {
     background: #101518; color: #eef4f3;

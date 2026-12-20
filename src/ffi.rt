@@ -133,6 +133,7 @@ unsafe extern "C" {
     pub fn gtk_box_new(vertical: i32, spacing: i32) -> P;
     pub fn gtk_box_pack_start(container: P, widget: P, expand: i32, fill: i32, padding: u32);
     pub fn gtk_button_new() -> P;
+    pub fn gtk_button_set_label(button: P, text: S);
     pub fn gtk_button_new_with_label(label: S) -> P;
     pub fn gtk_button_set_relief(btn: P, kind: i32);
     pub fn gtk_label_new(value: S) -> P;
@@ -186,7 +187,7 @@ unsafe extern "C" {
     pub fn gtk_list_store_newv(n: i32, types: *mut usize) -> P;
     pub fn gtk_list_store_append(model: P, iter: *mut Iter);
     #[link_name = "gtk_list_store_set"]
-    pub fn fill(model: P, iter: *mut Iter, c0: i32, pix: P, c1: i32, name: S, c2: i32, size: S, c3: i32, kind: S, c4: i32, modified: S, c5: i32, tip: S, end: i32);
+    pub fn fill(model: P, iter: *mut Iter, c0: i32, row: i32, c1: i32, name: S, c2: i32, size: S, c3: i32, kind: S, c4: i32, modified: S, c5: i32, tip: S, end: i32);
     pub fn gtk_tree_view_new() -> P;
     pub fn gtk_tree_view_set_model(view: P, model: P);
     pub fn gtk_tree_view_set_enable_search(view: P, value: i32);
@@ -282,6 +283,7 @@ unsafe extern "C" {
     pub fn gtk_image_set_from_icon_name(img: P, name: S, size: i32);
     pub fn gtk_bin_get_child(bin: P) -> P;
     pub fn gdk_pixbuf_get_file_info(path: S, width: *mut i32, height: *mut i32) -> P;
+    pub fn gdk_pixbuf_get_has_alpha(pix: P) -> i32;
     pub fn gdk_pixbuf_get_width(pix: P) -> i32;
     pub fn gdk_pixbuf_get_height(pix: P) -> i32;
     pub fn gdk_pixbuf_apply_embedded_orientation(pix: P) -> P;
@@ -316,4 +318,37 @@ unsafe extern "C" {
     pub fn gst_element_seek_simple(element: P, format: i32, flags: i32, position: i64) -> i32;
     pub fn gst_stream_volume_set_volume(element: P, format: i32, value: f64);
     pub fn gst_stream_volume_set_mute(element: P, mute: i32);
+}
+
+// File view sizing, visible rows and asynchronous thumbnails.
+pub type CellData = extern "C" fn(P, P, P, P, P);
+unsafe extern "C" {
+    pub fn gtk_cell_layout_set_cell_data_func(layout: P, cell: P, function: CellData, data: P, free: P);
+    pub fn gtk_cell_layout_pack_start(layout: P, cell: P, expand: i32);
+    pub fn gtk_cell_renderer_set_fixed_size(cell: P, width: i32, height: i32);
+    pub fn gtk_cell_renderer_set_alignment(cell: P, x: f32, y: f32);
+    pub fn gtk_tree_view_column_queue_resize(column: P);
+    pub fn gtk_widget_queue_resize(widget: P);
+    pub fn gtk_tree_view_get_visible_range(tree: P, start: *mut P, end: *mut P) -> i32;
+    pub fn gtk_icon_view_get_visible_range(tiles: P, start: *mut P, end: *mut P) -> i32;
+    #[link_name = "gtk_tree_model_get"]
+    pub fn model_row(model: P, iter: P, col: i32, index: *mut i32, end: i32);
+    pub fn gdk_pixbuf_scale_simple(pix: P, width: i32, height: i32, filter: i32) -> P;
+    pub fn gdk_pixbuf_get_from_surface(surface: P, x: i32, y: i32, width: i32, height: i32) -> P;
+    pub fn cairo_image_surface_create(kind: i32, width: i32, height: i32) -> P;
+    pub fn cairo_surface_destroy(surface: P);
+    pub fn cairo_create(surface: P) -> P;
+    pub fn cairo_destroy(ctx: P);
+    pub fn cairo_set_source_rgba(ctx: P, r: f64, g: f64, b: f64, a: f64);
+    pub fn cairo_arc(ctx: P, x: f64, y: f64, r: f64, start: f64, end: f64);
+    pub fn cairo_move_to(ctx: P, x: f64, y: f64);
+    pub fn cairo_line_to(ctx: P, x: f64, y: f64);
+    pub fn cairo_close_path(ctx: P);
+    pub fn cairo_clip(ctx: P);
+    pub fn cairo_fill(ctx: P);
+    pub fn cairo_stroke(ctx: P);
+    pub fn cairo_set_line_width(ctx: P, value: f64);
+    pub fn gst_parse_launch(description: S, error: *mut *mut GError) -> P;
+    pub fn gst_bin_get_by_name(bin: P, name: S) -> P;
+    pub fn gst_element_get_state(obj: P, current: P, pending: P, timeout: u64) -> i32;
 }

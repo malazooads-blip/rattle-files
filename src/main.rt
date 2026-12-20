@@ -9,6 +9,8 @@ mod clipboard;
 mod actions;
 mod dialogs;
 mod media;
+mod thumbnails;
+mod zoom;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,6 +23,8 @@ use ui::*;
 struct App {
     ui: Ui,
     viewer: Option<media::Viewer>,
+    thumbs: thumbnails::Thumbnails,
+    zoom: zoom::Zoom,
     data: P,
     home: PathBuf,
     cwd: PathBuf,
@@ -82,6 +86,10 @@ extern "C" fn close(_w: P, _e: P, data: P) -> i32 {
 extern "C" fn key(_w: P, e: P, data: P) -> i32 {
     dispatch(data, |app| app.key(e))
 }
+extern "C" fn previews(data: P) -> i32 {
+    dispatch(data, |app| { app.restore_anchor(); app.thumbnails(); 1 });
+    1
+}
 extern "C" fn tick(data: P) -> i32 {
     dispatch(data, |app| { app.tick(); 1 });
     1
@@ -107,10 +115,12 @@ fn main() -> u8 {
         }
         let mut bridge = Box::new(Bridge { busy: true, app: None });
         let data = ptr::from_mut(&mut *bridge) as P;
-        let widgets = build(data, &home);
+        let mut thumbs = thumbnails::Thumbnails::new();
+        let art = ptr::from_mut(&mut *thumbs.cells) as P;
+        let widgets = build(data, &home, art);
         let win = widgets.win;
         let mut app = App {
-            ui: widgets, viewer: None, data, home: home.clone(), cwd: home, past: Vec::new(), future: Vec::new(),
+            ui: widgets, viewer: None, thumbs, zoom: zoom::Zoom::new(), data, home: home.clone(), cwd: home, past: Vec::new(), future: Vec::new(),
             files: Vec::new(), visible: Vec::new(), icons: HashMap::new(), filter: String::new(),
             grid: false, hidden: false, sort: 0, descending: false, clip: Vec::new(), cut: false,
             job: None, operation: Operation::Copy, notice_until: 0, last_change: (0, 0), ticks: 0,
@@ -121,12 +131,15 @@ fn main() -> u8 {
         bridge.app = Some(app);
         bridge.busy = false;
         let timer = g_timeout_add(150, tick, data);
+        let loader = g_timeout_add(50, previews, data);
         gtk_main();
         bridge.busy = true;
         g_source_remove(timer);
+        g_source_remove(loader);
         if let Some(app) = &mut bridge.app { app.close_viewer(); app.release_clipboard(); }
         gtk_widget_destroy(win);
-        if let Some(app) = bridge.app.take() {
+        if let Some(mut app) = bridge.app.take() {
+            app.thumbs.shutdown();
             for (_, pix) in app.icons { if !pix.is_null() { g_object_unref(pix); } }
         }
         0
