@@ -1,0 +1,55 @@
+#![targets("x86_64-linux")]
+mod disk;
+mod ffi;
+mod network;
+mod packages;
+mod search;
+mod trash;
+use std::path::PathBuf;
+use std::time::Duration;
+use std::fs;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
+fn now() -> i64 { unsafe { ffi::g_get_monotonic_time() } }
+
+#[unconfined]
+fn main() {
+    let dir = PathBuf::from(std::env::var("RATTLE_TEST_DIR").unwrap());
+    fs::create_dir(&dir).unwrap();
+    let dst = dir.join("dest");
+    fs::create_dir(&dst).unwrap();
+    for i in 0..100 {
+        let folder = dir.join(format!("group-{}", i));
+        fs::create_dir(&folder).unwrap();
+        for j in 0..100 { fs::File::create_new(folder.join(format!("name-{}-{}.txt", i, j))).unwrap(); }
+    }
+    for _ in 0..3 {
+        let worker = search::start(dir.clone(), "name-37-29.txt".to_string(), false);
+        while !worker.lock().finished { std::thread::sleep(Duration::from_millis(1)); }
+        let result = worker.lock();
+        assert_eq!(result.found.len(), 1);
+        println!("Search {} nested entries, {} matches in {} us", result.seen, result.found.len(), result.elapsed);
+    }
+    let source = dir.join("sample.bin");
+    {
+        let mut f = fs::File::create_new(&source).unwrap();
+        let data = vec![47u8; 1048576];
+        for i in 0..128 { f.write_all(&data).unwrap(); }
+        f.sync_all().unwrap();
+    }
+    let job = Arc::new(Mutex::new(disk::Progress {
+        completed: 0, total: 1, bytes: 0, name: String::new(), cancel: false,
+        finished: false, errors: Vec::new(), written: Vec::new(),
+    }));
+    let item = disk::inspect(source.clone());
+    let before = now();
+    disk::perform(&item, &dst, disk::Operation::Copy, &job).unwrap();
+    println!("128 MiB copy in {} us", now() - before);
+    let cloned = dst.join("sample.bin");
+    let next = dst.join("moved.bin");
+    let before = now();
+    disk::move_to(&cloned, &next).unwrap();
+    println!("128 MiB same-volume rename in {} us", now() - before);
+    assert_eq!(fs::metadata(&next).unwrap().len(), 134217728);
+}

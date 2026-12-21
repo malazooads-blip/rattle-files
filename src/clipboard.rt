@@ -55,18 +55,9 @@ impl App {
     pub fn publish(&self) {
         self.release_clipboard();
         if self.clip.is_empty() { return; }
-        let mut uris = Vec::new();
-        let mut names = Vec::new();
+        let names: Vec<String> = self.clip.iter().map(|item| disk::display(&item.path)).collect();
         unsafe {
-            for item in &self.clip {
-                let file = g_file_new_for_path(disk::path_z(&item.path).as_ptr());
-                let uri = g_file_get_uri(file);
-                uris.push(disk::text(uri as S));
-                names.push(disk::display(&item.path));
-                g_free(uri);
-                g_object_unref(file);
-            }
-            let payload = Box::new(Payload { uris: uris.join("\n"), names: names.join("\n"), cut: self.cut });
+            let payload = Box::new(Payload { uris: file_urls(&self.clip), names: names.join("\n"), cut: self.cut });
             let targets = [
                 Target { name: c"text/uri-list".as_ptr(), flags: 0, info: 0 },
                 Target { name: c"x-special/gnome-copied-files".as_ptr(), flags: 0, info: 1 },
@@ -85,9 +76,29 @@ impl App {
 // A clipboard from another application may advertise a cut. Import it as
 // a copy only, so that a foreign clipboard can never request deletion.
 pub fn incoming() -> Vec<Item> {
+    unsafe { local_files(gtk_clipboard_wait_for_uris(board())) }
+}
+
+pub fn file_urls(items: &[Item]) -> String {
+    let mut uris = Vec::new();
+    unsafe {
+        for item in items {
+            if crate::network::remote(&item.path) { uris.push(disk::display(&item.path)); continue; }
+            let file = g_file_new_for_path(disk::path_z(&item.path).as_ptr());
+            let uri = g_file_get_uri(file);
+            uris.push(disk::text(uri as S));
+            g_free(uri);
+            g_object_unref(file);
+        }
+    }
+    uris.join("\n")
+}
+
+// Consume an owned GStrv from the clipboard or drag selection. GIO decodes
+// percent escapes to the original path bytes, including non-UTF-8 names.
+pub unsafe fn local_files(uris: *mut S) -> Vec<Item> {
     let mut files = Vec::new();
     unsafe {
-        let uris = gtk_clipboard_wait_for_uris(board());
         if uris.is_null() { return files; }
         let mut i = 0;
         while !(*uris.add(i)).is_null() {

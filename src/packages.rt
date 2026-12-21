@@ -1,0 +1,121 @@
+//! Package actions use explicit argument vectors, never shell commands.
+//! Extract AppImages as archives without executing their embedded runtimes.
+use crate::disk::{self, Item, Job, path_z, z};
+use crate::ffi::*;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+fn run(args: &[S]) -> Result<(), String> {
+    unsafe {
+        let mut err = std::ptr::null_mut::<GError>();
+        let child = g_subprocess_newv(args.as_ptr(), 8, &mut err);
+        if child.is_null() { return Err(disk::gio_error(err)); }
+        let ok = g_subprocess_wait_check(child, std::ptr::null_mut::<u8>(), &mut err);
+        g_object_unref(child);
+        if ok == 0 { Err(disk::gio_error(err)) } else { Ok(()) }
+    }
+}
+
+fn input(item: &Item) -> Result<fs::File, String> {
+    disk::unchanged(item)?;
+    if item.link || item.dir || !item.path.is_absolute() || !item.path.is_file() {
+        return Err("Choose a local package file.".to_string());
+    }
+    fs::OpenOptions::new().read(true).custom_flags(0x20800).open(&item.path).map_err(|e| e.to_string())
+}
+
+pub fn install_rpm(item: &Item) -> Result<(), String> {
+    let mut magic = [0u8; 4];
+    input(item)?.read_exact(&mut magic).map_err(|e| e.to_string())?;
+    if magic != [0xed, 0xab, 0xee, 0xdb] { return Err("Invalid RPM package.".to_string()); }
+    let file = path_z(&item.path);
+    run(&[c"/usr/bin/pkcon".as_ptr(), c"--noninteractive".as_ptr(), c"install-local".as_ptr(),
+        file.as_ptr(), std::ptr::null::<i8>()]).map_err(|e| format!("PackageKit could not install this RPM. Check the signature, permissions and dependencies.\n{}", e))
+}
+
+// AppImage type 2 contains a SquashFS 4 superblock after the ELF runtime.
+// Keep enough overlap for a superblock that spans two adjacent reads.
+fn offset(item: &Item) -> Result<usize, String> {
+    let mut file = input(item)?;
+    let mut window = vec![0u8; 65536 + 32];
+    let mut base = 0usize;
+    let mut keep = 0usize;
+    while base < 33554432 {
+        let n = file.read(&mut window[keep..]).map_err(|e| e.to_string())?;
+        let size = n + keep;
+        if base == 0 && (size < 32 || &window[..4] != b"\x7fELF" || &window[8..11] != b"AI\x02") {
+            return Err("Choose a type 2 AppImage with a SquashFS filesystem.".to_string());
+        }
+        if n == 0 || size < 32 { break; }
+        for i in 0..size-31 {
+            if window[i] == 104 && &window[i..i+4] == b"hsqs" && &window[i+28..i+32] == b"\x04\x00\x00\x00" {
+                return Ok(base + i);
+            }
+        }
+        base += size - 31;
+        keep = 31;
+        window.copy_within(size-31..size, 0);
+    }
+    Err("No supported SquashFS filesystem was found.".to_string())
+}
+
+pub fn extract(item: &Item, job: &Job) -> Result<PathBuf, String> {
+    let start = z(&offset(item)?.to_string());
+    let parent = item.path.parent().ok_or("Missing destination folder.".to_string())?;
+    let name = item.path.file_stem().unwrap().to_string_lossy();
+    let dest = parent.join(format!("{}.AppDir", name));
+    if fs::symlink_metadata(&dest).is_ok() { return Err("This AppDir already exists.".to_string()); }
+    let stage = parent.join(format!(".rattle-unpack-{}-{}", std::process::id(), unsafe { g_get_real_time() }));
+    fs::DirBuilder::new().mode(0o700).create(&stage).map_err(|e| e.to_string())?;
+    let payload = stage.join("app");
+    let file = path_z(&item.path);
+    let output = path_z(&payload);
+    let result = run(&[c"/usr/bin/unsquashfs".as_ptr(), c"-quiet".as_ptr(), c"-no-progress".as_ptr(),
+        c"-strict-errors".as_ptr(), c"-no-xattrs".as_ptr(), c"-processors".as_ptr(), c"4".as_ptr(),
+        c"-offset".as_ptr(), start.as_ptr(), c"-dest".as_ptr(), output.as_ptr(), file.as_ptr(), std::ptr::null::<i8>()])
+        .and_then(|_| if job.lock().cancel { Err("Extraction cancelled.".to_string()) } else { disk::move_to(&payload, &dest) });
+    if result.is_err() { let _ = fs::remove_dir_all(&payload); }
+    let _ = fs::remove_dir(&stage);
+    result?;
+    Ok(dest)
+}
+
+fn launcher(name: &str, path: &Path) -> Result<String, String> {
+    let path = path.to_str().ok_or("Application path must be UTF-8.".to_string())?;
+    if path.chars().any(|c| c.is_control()) { return Err("Invalid application path.".to_string()); }
+    let mut exec = String::new();
+    for c in path.chars() {
+        if matches!(c, '"' | '$' | '\u{60}' | '\\') { exec.push('\\'); }
+        if c == '%' { exec.push('%'); }
+        exec.push(c);
+    }
+    let caption = disk::clean(name).replace("\\", "\\\\");
+    Ok(format!("[Desktop Entry]\nType=Application\nName={}\nExec=\"{}\"\nIcon=application-x-executable\nTerminal=false\nCategories=Utility;\n", caption, exec.replace("\\", "\\\\")))
+}
+
+pub fn install(item: &Item, job: &Job) -> Result<PathBuf, String> {
+    offset(item)?;
+    let data = crate::trash::root().parent().unwrap().parent().unwrap().to_path_buf();
+    let apps = data.join("applications");
+    let images = data.join("rattle-files/AppImages");
+    let name = item.path.file_stem().unwrap().to_string_lossy();
+    let id: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).take(48).collect();
+    let shortcut = apps.join(format!("rattle-image-{}.desktop", id));
+    let executable = images.join(item.path.file_name().unwrap());
+    let contents = launcher(&name, &executable)?;
+    fs::create_dir_all(&apps).map_err(|e| e.to_string())?;
+    fs::DirBuilder::new().mode(0o700).recursive(true).create(&images).map_err(|e| e.to_string())?;
+    if fs::symlink_metadata(&shortcut).is_ok() || fs::symlink_metadata(&executable).is_ok() {
+        return Err("This AppImage is already installed. No files were replaced.".to_string());
+    }
+    let published = disk::copy_to(item, &images, job)?;
+    let result = fs::set_permissions(&published, fs::Permissions::from_mode(0o700)).and_then(|_| {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&shortcut)?;
+        if let Err(e) = file.write_all(contents.as_bytes()) { let _ = fs::remove_file(&shortcut); return Err(e); }
+        Ok(())
+    });
+    if let Err(e) = result { let _ = fs::remove_file(&published); return Err(e.to_string()); }
+    Ok(shortcut)
+}

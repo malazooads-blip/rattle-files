@@ -8,10 +8,17 @@ use std::path::{Path, PathBuf};
 use std::os::unix::fs::MetadataExt;
 
 pub fn stamp(path: &Path) -> (i64, i64) {
+    if in_trash(path) { return stamp(&crate::trash::root()); }
+    if special(path) { return (0, 0); }
     match std::fs::metadata(path) {
         Ok(m) => (m.mtime(), m.mtime_nsec()),
         Err(_) => (-1, -1),
     }
+}
+
+fn contents(path: &Path, hidden: bool) -> Result<Vec<Item>, String> {
+    if in_trash(path) { return crate::trash::list(); }
+    disk::read(path, hidden)
 }
 
 impl App {
@@ -41,9 +48,13 @@ impl App {
             gtk_widget_set_visible(self.ui.crumbs, if id == 0 { 1 } else { 0 });
             gtk_widget_set_visible(self.ui.location, if id == LOCATION { 1 } else { 0 });
             gtk_widget_set_visible(self.ui.lookup, if id == FIND { 1 } else { 0 });
+            gtk_widget_set_visible(self.ui.recursive, (id == FIND && !special(&self.cwd)) as i32);
+            class(self.ui.recursive, "active", self.search.deep);
             class(self.ui.find, "active", id == FIND);
             if id == LOCATION {
-                gtk_entry_set_text(self.ui.location, z(&display(&self.cwd)).as_ptr());
+                let mut address = display(&self.cwd);
+                if !special(&self.cwd) && !address.ends_with('/') { address.push('/'); }
+                gtk_entry_set_text(self.ui.location, z(&address).as_ptr());
                 gtk_widget_grab_focus(self.ui.location);
                 gtk_editable_select_region(self.ui.location, 0, -1);
             } else if id == FIND {
@@ -56,6 +67,12 @@ impl App {
     }
 
     pub fn clear_search(&mut self) {
+        if self.search.deep {
+            let folder = self.cwd.as_path();
+            self.files.retain(|i| i.path.parent() == Some(folder));
+        }
+        self.search.cancel();
+        self.search.deep = false;
         self.filter.clear();
         unsafe { gtk_entry_set_text(self.ui.lookup, c"".as_ptr()); }
         self.editing(0);
@@ -93,23 +110,33 @@ impl App {
         } else { format!("{} selected", n) };
         unsafe {
             let ui = &self.ui;
+            gtk_widget_set_visible(ui.side, self.settings.sidebar as i32);
+            gtk_widget_set_visible(ui.insights, self.settings.insights as i32);
+            self.insights(&rows);
             set_label(ui.status, &message);
             let selected = n != 0;
-            let running = self.job.is_some();
-            gtk_widget_set_visible(ui.tools, if selected { 1 } else { 0 });
+            let running = self.job.is_some() || self.connection.is_some() || self.scan.is_some();
+            let bin = in_trash(&self.cwd);
+            let network = in_network(&self.cwd);
+            let local = !special(&self.cwd);
+            gtk_widget_set_visible(ui.server, if network { 1 } else { 0 });
+            gtk_widget_set_visible(ui.restore, if bin && selected { 1 } else { 0 });
+            gtk_widget_set_visible(ui.purge, if bin && selected { 1 } else { 0 });
+            gtk_widget_set_visible(ui.empty_trash, if bin && !selected && !self.files.is_empty() && self.filter.is_empty() { 1 } else { 0 });
+            gtk_widget_set_visible(ui.tools, if local && selected { 1 } else { 0 });
             gtk_widget_set_visible(ui.rename, if n == 1 { 1 } else { 0 });
             gtk_widget_set_visible(ui.info, if n == 1 { 1 } else { 0 });
-            gtk_widget_set_visible(ui.paste, if !self.clip.is_empty() && !running { 1 } else { 0 });
-            gtk_widget_set_visible(ui.new_folder, if !selected { 1 } else { 0 });
-            for w in [ui.cut, ui.rename, ui.trash, ui.new_folder] {
+            gtk_widget_set_visible(ui.paste, if local && !self.clip.is_empty() && !running { 1 } else { 0 });
+            gtk_widget_set_visible(ui.new_folder, if local && !selected { 1 } else { 0 });
+            for w in [ui.cut, ui.rename, ui.trash, ui.new_folder, ui.restore, ui.purge, ui.server, ui.empty_trash] {
                 gtk_widget_set_sensitive(w, if running { 0 } else { 1 });
             }
             gtk_widget_set_visible(ui.spinner, if running { 1 } else { 0 });
-            gtk_widget_set_visible(ui.stop, if running { 1 } else { 0 });
+            gtk_widget_set_visible(ui.stop, if running && !(self.job.is_some() && self.operation == crate::Operation::Rpm) { 1 } else { 0 });
             if running { gtk_spinner_start(ui.spinner); } else { gtk_spinner_stop(ui.spinner); }
             gtk_widget_set_sensitive(ui.back, if self.past.is_empty() { 0 } else { 1 });
             gtk_widget_set_sensitive(ui.forward, if self.future.is_empty() { 0 } else { 1 });
-            gtk_widget_set_sensitive(ui.up, if self.cwd.parent().is_some() { 1 } else { 0 });
+            gtk_widget_set_sensitive(ui.up, if local && self.cwd.parent().is_some() { 1 } else { 0 });
         }
     }
 
@@ -117,20 +144,31 @@ impl App {
         unsafe {
             let mut types = [24usize, 64, 64, 64, 64, 64];
             let store = gtk_list_store_newv(6, types.as_mut_ptr());
+            self.drag.pressed = None;
             self.visible.clear();
             self.zoom.anchor = None;
             for (idx, item) in self.files.iter().enumerate() {
                 if !self.filter.is_empty() && !item.folded.contains(self.filter.as_str()) { continue; }
                 self.visible.push(idx);
                 let size = if item.dir || !item.valid { "—".to_string() } else { disk::bytes(item.size) };
-                let modified = if item.valid { disk::date(item.modified) } else { "—".to_string() };
-                let full = clean(&item.name);
+                let modified = if item.original.is_some() { disk::date(item.deleted) } else if item.valid { disk::date(item.modified) } else { "—".to_string() };
+                let mut full = clean(&item.name);
+                if self.search.deep && !self.grid {
+                    if let Some(parent) = item.path.parent() {
+                        if parent != self.cwd {
+                            let relative = parent.strip_prefix(&self.cwd).unwrap_or(parent);
+                            full.push_str(&format!("     ·     {}", clean(&display(relative))));
+                        }
+                    }
+                }
                 let name = if self.grid && full.chars().count() > 26 {
                     let start: String = full.chars().take(18).collect();
                     let suffix: String = full.chars().rev().take(6).collect::<Vec<char>>().into_iter().rev().collect();
                     z(&format!("{}…{}", start, suffix))
                 } else { z(&full) };
-                let escaped = g_markup_escape_text(z(&full).as_ptr(), -1);
+                let tooltip = if let Some(original) = &item.original { clean(&display(original)) }
+                    else if self.search.deep || in_network(&self.cwd) { clean(&display(&item.path)) } else { full.clone() };
+                let escaped = g_markup_escape_text(z(&tooltip).as_ptr(), -1);
                 let mut iter = Iter { stamp: 0, a: nil(), b: nil(), c: nil() };
                 gtk_list_store_append(store, &mut iter);
                 fill(store, &mut iter, 0, (self.visible.len() - 1) as i32, 1, name.as_ptr(), 2, z(&size).as_ptr(),
@@ -142,15 +180,25 @@ impl App {
             let total = self.visible.len();
             let count = if self.filter.is_empty() {
                 format!("{} {}", total, if total == 1 { "item" } else { "items" })
-            } else { format!("{} of {}", total, self.files.len()) };
+            } else if self.search.deep { format!("{} {}", total, if total == 1 { "match" } else { "matches" }) }
+            else { format!("{} of {}", total, self.files.len()) };
             set_label(ui.count, &count);
             class(ui.list, "active", !self.grid);
             class(ui.grid, "active", self.grid);
             gtk_tree_view_set_model(ui.rows, if self.grid { nil() } else { store });
             gtk_icon_view_set_model(ui.tiles, if self.grid { store } else { nil() });
             g_object_unref(store);
+            let bin = in_trash(&self.cwd);
+            let net = in_network(&self.cwd);
+            gtk_tree_view_column_set_title(ui.columns[3], if bin { c"Deleted".as_ptr() } else { c"Modified".as_ptr() });
             let page = if total == 0 {
-                set_label(ui.empty_text, if self.filter.is_empty() { "This folder is empty" } else { "No matching items" });
+                let icon = if bin { "user-trash-symbolic" } else if net { "network-workgroup-symbolic" } else { "folder" };
+                gtk_image_set_from_icon_name(ui.empty_icon, z(icon).as_ptr(), 6);
+                gtk_image_set_pixel_size(ui.empty_icon, 64);
+                set_label(ui.empty_text, if !self.filter.is_empty() { "No matching items" }
+                    else if bin { "Rattle Files Trash is empty" }
+                    else if net { "No connected shares. Choose Connect to server." }
+                    else { "This folder is empty" });
                 ui.empty
             } else if self.grid { ui.tile_page } else { ui.row_page };
             gtk_stack_set_visible_child(ui.pages, page);
@@ -173,8 +221,13 @@ impl App {
     }
 
     pub fn refresh(&mut self, selected: &[PathBuf]) {
+        if in_network(&self.cwd) || crate::network::remote(&self.cwd) {
+            let path = self.cwd.clone();
+            self.browse(&path, REFRESH);
+            return;
+        }
         let change = stamp(&self.cwd);
-        match disk::read(&self.cwd, self.hidden) {
+        match contents(&self.cwd, self.hidden) {
             Err(err) => {
                 self.last_change = change;
                 self.error("Could not refresh this folder", &err);
@@ -183,19 +236,31 @@ impl App {
                 disk::sort(&mut files, self.sort, self.descending);
                 self.files = files;
                 self.last_change = change;
-                self.render(selected);
-                unsafe { self.ui.storage(&self.cwd); }
+                if self.search.deep { self.change_search(); } else { self.render(selected); }
+                unsafe { self.ui.storage(if special(&self.cwd) { &self.home } else { &self.cwd }); }
             }
         }
     }
 
     // Navigation only commits its history after the new location can be read.
     pub fn browse(&mut self, requested: &Path, how: usize) {
-        let load = std::fs::canonicalize(requested).map_err(|e| e.to_string()).and_then(|path| {
-            let change = stamp(&path);
-            disk::read(&path, self.hidden).map(|entries| (path, change, entries))
+        self.stop_connecting();
+        if in_network(requested) || crate::network::remote(requested) {
+            self.scan = Some(crate::network::scan(requested.to_path_buf(), how, self.hidden));
+            self.notify("Loading network folders…");
+            self.status();
+            return;
+        }
+        let resolved = if special(requested) { Ok(requested.to_path_buf()) }
+            else { std::fs::canonicalize(requested).map_err(|e| e.to_string()) };
+        let load = resolved.and_then(|path| {
+            let folder = if !special(&path) && crate::trash::contains(&path) {
+                PathBuf::from(crate::trash::URI)
+            } else { path };
+            let change = stamp(&folder);
+            contents(&folder, self.hidden).map(|entries| (folder, change, entries))
         });
-        let (folder, change, mut files) = match load {
+        let (folder, change, files) = match load {
             Ok(all) => all,
             Err(err) => {
                 if how == 0 && requested != self.home {
@@ -209,6 +274,10 @@ impl App {
                 return;
             }
         };
+        self.show_folder(folder, how, change, files);
+    }
+
+    pub fn show_folder(&mut self, folder: PathBuf, how: usize, change: (i64, i64), mut files: Vec<Item>) {
         let mut highlight = Vec::new();
         if folder != self.cwd {
             if self.cwd.parent() == Some(folder.as_path()) { highlight.push(self.cwd.clone()); }
@@ -223,13 +292,15 @@ impl App {
                 self.past.push(self.cwd.clone());
             }
         }
+        self.search.deep = false;
         self.cwd = folder;
+        if self.job.is_none() { self.notify(""); }
         self.last_change = change;
         disk::sort(&mut files, self.sort, self.descending);
         self.files = files;
         unsafe {
             self.ui.path_bar(&self.cwd, &self.home, self.data);
-            self.ui.storage(&self.cwd);
+            self.ui.storage(if special(&self.cwd) { &self.home } else { &self.cwd });
             for scroll in [self.ui.row_page, self.ui.tile_page] {
                 gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(scroll), 0.0);
             }
@@ -273,9 +344,87 @@ impl App {
     }
 
     pub fn open(&mut self, item: &Item) {
+        if crate::network::remote(&item.path) {
+            if item.dir { self.browse(&item.path, OPEN); }
+            else if item.valid {
+                unsafe {
+                    let mut err = std::ptr::null_mut::<GError>();
+                    if g_app_info_launch_default_for_uri(disk::path_z(&item.path).as_ptr(), nil(), &mut err) == 0 {
+                        self.error("Could not open remote file", &disk::gio_error(err));
+                    }
+                }
+            }
+            return;
+        }
+        if in_trash(&self.cwd) && !crate::media::supported(item) { self.properties(item); return; }
         if let Err(err) = disk::unchanged(item) { self.error("Unable to open", &err); return; }
         if item.dir { self.browse(&item.path, OPEN); }
         else if crate::media::supported(item) { self.preview(item); }
         else if let Err(err) = disk::launch(&item.path) { self.error("Unable to open", &err); }
+    }
+}
+
+impl App {
+    pub fn change_search(&mut self) {
+        self.search.cancel();
+        if self.search.deep {
+            let folder = self.cwd.as_path();
+            self.files.retain(|i| i.path.parent() == Some(folder));
+        }
+        let now = unsafe { g_get_monotonic_time() };
+        if self.search.deep && !self.filter.is_empty() { self.search.due = now + 90000; }
+        if self.files.len() > 1600 { self.search.render_at = now + 35000; }
+        else { self.render(&[]); }
+    }
+
+    pub fn poll_search(&mut self) {
+        if self.search.render_at == 0 && self.search.due == 0 && self.search.job.is_none() { return; }
+        if self.drag.active() || self.job.is_some() { return; }
+        let now = unsafe { g_get_monotonic_time() };
+        if self.search.render_at != 0 && now >= self.search.render_at {
+            self.search.render_at = 0;
+            self.render(&[]);
+        }
+        if self.search.due != 0 && now >= self.search.due {
+            self.search.due = 0;
+            self.search.job = Some(crate::search::start(self.cwd.clone(), self.filter.clone(), self.hidden));
+            self.notify("Searching subfolders…");
+        }
+        let Some(job) = self.search.job.clone() else { return; };
+        let mut result = job.lock();
+        let seen = result.seen;
+        let done = result.finished;
+        let limit = result.limited;
+        let skipped = result.skipped;
+        let elapsed = result.elapsed;
+        let mut batch = std::mem::take(&mut result.found);
+        drop(result);
+        if done { self.search.job = None; }
+        if !batch.is_empty() || done {
+            let paths = self.paths();
+            self.files.append(&mut batch);
+            disk::sort(&mut self.files, self.sort, self.descending);
+            self.render(&paths);
+        }
+        if done {
+            let mut line = format!("{} {}   ·   {} checked   ·   {} ms", self.visible.len(), if self.visible.len() == 1 { "hit" } else { "hits" }, seen, (elapsed / 1000).max(1));
+            if limit { line.push_str("   ·   Refine search for more"); }
+            if skipped > 0 { line.push_str(&format!("   ·   {} skipped", skipped)); }
+            self.activity.record(line.clone());
+            self.notify(&line);
+        } else if seen != self.search.scanned {
+            self.search.scanned = seen;
+            self.notify(&format!("Searching…   ·   {} checked", seen));
+        }
+    }
+
+    pub fn reveal(&mut self) {
+        let items = self.chosen();
+        if items.len() != 1 || special(&self.cwd) { return; }
+        let path = &items[0].path;
+        if let Some(parent) = path.parent() {
+            self.browse(parent, OPEN);
+            if self.cwd == parent { self.render(&[path.clone()]); self.focus(); }
+        }
     }
 }

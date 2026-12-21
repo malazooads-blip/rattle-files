@@ -19,7 +19,9 @@ unsafe extern "C" {
     pub fn g_error_free(err: *mut GError);
     pub fn g_file_new_for_path(path: S) -> P;
     pub fn g_file_get_uri(file: P) -> P;
-    pub fn g_file_trash(file: P, cancel: P, error: *mut *mut GError) -> i32;
+    pub fn g_get_user_data_dir() -> S;
+    pub fn getuid() -> u32;
+    pub fn g_get_real_time() -> i64;
     pub fn g_app_info_launch_default_for_uri(uri: S, context: P, error: *mut *mut GError) -> i32;
 }
 
@@ -261,9 +263,6 @@ unsafe extern "C" {
     pub fn g_file_new_for_uri(uri: S) -> P;
     pub fn g_file_get_path(file: P) -> P;
     pub fn g_strfreev(strings: *mut S);
-    pub fn g_list_append(list: *mut Link, data: P) -> *mut Link;
-    pub fn g_app_info_get_default_for_type(kind: S, uri: i32) -> P;
-    pub fn g_app_info_launch_uris(app: P, uris: *mut Link, ctx: P, error: *mut *mut GError) -> i32;
 }
 
 // Image drawing, video controls and the GStreamer playback pipeline.
@@ -351,4 +350,117 @@ unsafe extern "C" {
     pub fn gst_parse_launch(description: S, error: *mut *mut GError) -> P;
     pub fn gst_bin_get_by_name(bin: P, name: S) -> P;
     pub fn gst_element_get_state(obj: P, current: P, pending: P, timeout: u64) -> i32;
+}
+
+// Native desktop file drag and drop. GTK passes widget coordinates to drop
+// handlers, and bin-window coordinates to file-view pointer handlers.
+pub type DragPosition = extern "C" fn(P, P, i32, i32, u32, P) -> i32;
+pub type DragGive = extern "C" fn(P, P, P, u32, u32, P);
+pub type DragTake = extern "C" fn(P, P, i32, i32, P, u32, u32, P);
+pub type DragLeave = extern "C" fn(P, P, u32, P);
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Rect { pub x: i32, pub y: i32, pub width: i32, pub height: i32 }
+unsafe extern "C" {
+    #[link_name = "g_signal_connect_data"]
+    pub fn hook_drag_position(obj: P, signal: S, call: DragPosition, data: P, free: P, flags: i32) -> usize;
+    #[link_name = "g_signal_connect_data"]
+    pub fn hook_drag_give(obj: P, signal: S, call: DragGive, data: P, free: P, flags: i32) -> usize;
+    #[link_name = "g_signal_connect_data"]
+    pub fn hook_drag_take(obj: P, signal: S, call: DragTake, data: P, free: P, flags: i32) -> usize;
+    #[link_name = "g_signal_connect_data"]
+    pub fn hook_drag_leave(obj: P, signal: S, call: DragLeave, data: P, free: P, flags: i32) -> usize;
+    pub fn gtk_target_list_new(targets: *const Target, length: u32) -> P;
+    pub fn gtk_target_list_unref(list: P);
+    pub fn gtk_drag_begin_with_coordinates(widget: P, targets: P, actions: u32, button: i32, event: P, x: i32, y: i32) -> P;
+    pub fn gtk_drag_check_threshold(widget: P, start_x: i32, start_y: i32, x: i32, y: i32) -> i32;
+    pub fn gtk_drag_set_icon_pixbuf(context: P, pixbuf: P, hot_x: i32, hot_y: i32);
+    pub fn gtk_drag_dest_set(widget: P, flags: u32, targets: *const Target, n: i32, actions: u32);
+    pub fn gtk_drag_dest_find_target(widget: P, context: P, targets: P) -> P;
+    pub fn gtk_drag_get_source_widget(context: P) -> P;
+    pub fn gtk_drag_get_data(widget: P, context: P, target: P, time: u32);
+    pub fn gtk_drag_finish(context: P, success: i32, delete: i32, time: u32);
+    pub fn gtk_selection_data_get_uris(selection: P) -> *mut S;
+    pub fn gdk_drag_status(context: P, action: u32, time: u32);
+    pub fn gdk_drag_context_get_actions(context: P) -> u32;
+    pub fn gdk_keymap_get_for_display(display: P) -> P;
+    pub fn gdk_keymap_get_modifier_state(keymap: P) -> u32;
+    pub fn gdk_event_get_event_type(event: P) -> i32;
+    pub fn gtk_widget_get_display(widget: P) -> P;
+    pub fn gtk_widget_translate_coordinates(source: P, destination: P, x: i32, y: i32, dx: *mut i32, dy: *mut i32) -> i32;
+    pub fn gtk_tree_view_get_dest_row_at_pos(view: P, x: i32, y: i32, path: *mut P, pos: *mut i32) -> i32;
+    pub fn gtk_tree_view_get_background_area(view: P, path: P, column: P, rect: *mut Rect);
+    pub fn gtk_tree_view_convert_bin_window_to_widget_coords(view: P, bx: i32, by: i32, wx: *mut i32, wy: *mut i32);
+    pub fn gtk_icon_view_get_dest_item_at_pos(view: P, x: i32, y: i32, path: *mut P, pos: *mut i32) -> i32;
+    pub fn gtk_icon_view_get_cell_rect(view: P, path: P, cell: P, rect: *mut Rect) -> i32;
+    pub fn cairo_new_path(ctx: P);
+    pub fn cairo_fill_preserve(ctx: P);
+}
+
+// Mount servers through the user's desktop session and its login dialog.
+pub type Ready = extern "C" fn(P, P, P);
+unsafe extern "C" {
+    pub fn g_get_user_runtime_dir() -> S;
+    pub fn g_uri_parse(uri: S, flags: u32, err: P) -> P;
+    pub fn g_uri_get_host(uri: P) -> S;
+    pub fn g_uri_get_password(uri: P) -> S;
+    pub fn g_uri_get_scheme(uri: P) -> S;
+    pub fn g_uri_unref(uri: P);
+    pub fn g_cancellable_new() -> P;
+    pub fn g_cancellable_cancel(cancel: P);
+    pub fn g_io_error_quark() -> u32;
+    pub fn g_error_matches(err: *mut GError, domain: u32, code: i32) -> i32;
+    pub fn gtk_mount_operation_new(parent: P) -> P;
+    pub fn g_file_mount_enclosing_volume(file: P, flags: u32, op: P, cancel: P, callback: Ready, data: P);
+    pub fn g_file_mount_enclosing_volume_finish(file: P, result: P, err: *mut *mut GError) -> i32;
+}
+unsafe extern "C" {
+    pub fn g_file_enumerate_children(file: P, attrs: S, flags: i32, cancel: P, err: *mut *mut GError) -> P;
+    pub fn g_file_enumerator_next_file(iterator: P, cancel: P, err: *mut *mut GError) -> P;
+    pub fn g_file_enumerator_get_child(iterator: P, info: P) -> P;
+    pub fn g_file_info_get_file_type(info: P) -> i32;
+    pub fn g_file_info_get_display_name(info: P) -> S;
+    pub fn g_file_info_get_size(info: P) -> i64;
+    pub fn g_file_info_has_attribute(info: P, key: S) -> i32;
+    pub fn g_file_info_get_is_hidden(info: P) -> i32;
+    pub fn g_file_copy(from: P, to: P, flags: u32, cancel: P, progress: P, data: P, err: *mut *mut GError) -> i32;
+}
+
+unsafe extern "C" {
+    pub fn gtk_entry_completion_new() -> P;
+    pub fn gtk_entry_set_completion(entry: P, completion: P);
+    pub fn gtk_entry_get_completion(entry: P) -> P;
+    pub fn gtk_entry_completion_set_text_column(completion: P, column: i32);
+    pub fn gtk_entry_completion_set_model(completion: P, model: P);
+    pub fn gtk_entry_completion_set_inline_completion(completion: P, enable: i32);
+    pub fn gtk_entry_completion_set_inline_selection(completion: P, enable: i32);
+    pub fn gtk_entry_completion_set_popup_single_match(completion: P, enable: i32);
+    pub fn gtk_entry_completion_get_model(completion: P) -> P;
+    pub fn gtk_list_store_clear(model: P);
+    pub fn gtk_editable_set_position(entry: P, position: i32);
+    pub fn gtk_editable_get_selection_bounds(entry: P, start: *mut i32, end: *mut i32) -> i32;
+    #[link_name = "gtk_list_store_set"]
+    pub fn set_choice(model: P, iter: *mut Iter, column: i32, name: S, end: i32);
+}
+
+unsafe extern "C" {
+    pub fn g_subprocess_newv(argv: *const S, flags: i32, error: *mut *mut GError) -> P;
+    pub fn g_subprocess_wait_check(child: P, cancel: P, error: *mut *mut GError) -> i32;
+}
+unsafe extern "C" {
+    pub fn g_get_user_config_dir() -> S;
+    pub fn g_file_set_contents(path: S, contents: S, length: isize, err: *mut *mut GError) -> i32;
+    pub fn gtk_combo_box_text_new() -> P;
+    pub fn gtk_combo_box_text_append_text(combo: P, value: S);
+    pub fn gtk_combo_box_set_active(combo: P, index: i32);
+    pub fn gtk_combo_box_get_active(combo: P) -> i32;
+    pub fn gtk_check_button_new_with_label(label: S) -> P;
+    pub fn gtk_toggle_button_set_active(button: P, value: i32);
+    pub fn gtk_toggle_button_get_active(button: P) -> i32;
+    pub fn gtk_progress_bar_pulse(bar: P);
+}
+unsafe extern "C" {
+    pub fn gtk_file_chooser_widget_new(action: i32) -> P;
+    pub fn gtk_file_chooser_set_current_folder(chooser: P, path: S) -> i32;
+    pub fn gtk_file_chooser_get_filename(chooser: P) -> P;
 }

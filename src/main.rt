@@ -1,6 +1,10 @@
 //! Rattle Files, a native Linux file manager.
 #![targets("x86_64-linux")]
 mod disk;
+mod trash;
+mod network;
+mod search;
+mod packages;
 mod ffi;
 mod theme;
 mod ui;
@@ -11,6 +15,10 @@ mod dialogs;
 mod media;
 mod thumbnails;
 mod zoom;
+mod drag;
+mod complete;
+mod settings;
+mod activity;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,9 +30,16 @@ use ui::*;
 #[derive(Drop)]
 struct App {
     ui: Ui,
+    settings: settings::Settings,
+    activity: activity::Activity,
     viewer: Option<media::Viewer>,
     thumbs: thumbnails::Thumbnails,
     zoom: zoom::Zoom,
+    drag: drag::Drag,
+    choices: complete::Choices,
+    connection: Option<network::Connection>,
+    scan: Option<network::Scan>,
+    search: search::Search,
     data: P,
     home: PathBuf,
     cwd: PathBuf,
@@ -87,7 +102,7 @@ extern "C" fn key(_w: P, e: P, data: P) -> i32 {
     dispatch(data, |app| app.key(e))
 }
 extern "C" fn previews(data: P) -> i32 {
-    dispatch(data, |app| { app.restore_anchor(); app.thumbnails(); 1 });
+    dispatch(data, |app| { app.drag_scroll(); app.poll_search(); app.restore_anchor(); app.thumbnails(); 1 });
     1
 }
 extern "C" fn tick(data: P) -> i32 {
@@ -117,12 +132,13 @@ fn main() -> u8 {
         let data = ptr::from_mut(&mut *bridge) as P;
         let mut thumbs = thumbnails::Thumbnails::new();
         let art = ptr::from_mut(&mut *thumbs.cells) as P;
-        let widgets = build(data, &home, art);
+        let settings = settings::Settings::load();
+        let widgets = build(data, &home, art, &settings);
         let win = widgets.win;
         let mut app = App {
-            ui: widgets, viewer: None, thumbs, zoom: zoom::Zoom::new(), data, home: home.clone(), cwd: home, past: Vec::new(), future: Vec::new(),
+            ui: widgets, settings, activity: activity::Activity::new(), viewer: None, thumbs, zoom: zoom::Zoom::new(), drag: drag::Drag::new(), choices: complete::Choices::new(), connection: None, scan: None, search: search::Search::new(), data, home: home.clone(), cwd: home, past: Vec::new(), future: Vec::new(),
             files: Vec::new(), visible: Vec::new(), icons: HashMap::new(), filter: String::new(),
-            grid: false, hidden: false, sort: 0, descending: false, clip: Vec::new(), cut: false,
+            grid: settings.grid, hidden: false, sort: 0, descending: false, clip: Vec::new(), cut: false,
             job: None, operation: Operation::Copy, notice_until: 0, last_change: (0, 0), ticks: 0,
         };
         gtk_widget_show_all(win);

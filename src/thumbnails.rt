@@ -133,7 +133,7 @@ fn worker(shared: Shared) {
     }
 }
 
-unsafe fn rounded(cr: P, w: f64, h: f64, r: f64) {
+pub unsafe fn rounded(cr: P, w: f64, h: f64, r: f64) {
     unsafe {
         let q = 1.5707963267948966;
         cairo_arc(cr, w - r, r, r, -q, 0.0);
@@ -324,7 +324,7 @@ impl Ui {
 impl App {
     pub fn thumbnails(&mut self) {
         if self.thumbs.collect() { self.thumbs.last_view = (-1, -1, -1); }
-        if !self.thumbs.wide || self.visible.is_empty() || self.viewer.is_some() { return; }
+        if crate::network::remote(&self.cwd) || !self.thumbs.wide || self.visible.is_empty() || self.viewer.is_some() { return; }
         unsafe {
             let page = if self.grid { self.ui.tile_page } else { self.ui.row_page };
             let view = if self.grid { self.ui.tiles } else { self.ui.rows };

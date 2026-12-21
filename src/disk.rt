@@ -23,6 +23,8 @@ pub struct Item {
     pub modified: i64,
     pub modified_ns: i64,
     pub valid: bool,
+    pub original: Option<PathBuf>,
+    pub deleted: i64,
     pub identity: (u64, u64),
 }
 
@@ -105,6 +107,7 @@ fn category(path: &Path, dir: bool, link: bool, regular: bool) -> (String, Strin
         "rs" | "py" | "sh" | "c" | "cpp" | "h" | "go" | "java" | "js" | "ts" | "tsx" | "css" | "jsx" | "rb" | "php" => ("Source code", "text-x-script"),
         "json" | "yml" | "yaml" | "toml" | "xml" | "ini" | "conf" => ("Data file", "text-x-generic"),
         "ttf" | "otf" | "woff" | "woff2" => ("Font", "font-x-generic"),
+        "appimage" => ("AppImage", "application-x-executable"),
         "rpm" | "deb" | "appimage" => ("Package", "package-x-generic"),
         "iso" | "img" => ("Disk image", "media-optical"),
         _ => ("File", "text-x-generic"),
@@ -135,7 +138,17 @@ pub fn inspect(path: PathBuf) -> Item {
         Err(_) => (false, false, false, 0, 0, 0, false, (0, 0)),
     };
     let (kind, icon) = category(&path, dir, link, regular);
-    Item { path, name, folded, sort_key, kind, icon, dir, link, size, modified, modified_ns, valid, identity }
+    Item { original: None, deleted: 0, path, name, folded, sort_key, kind, icon, dir, link, size, modified, modified_ns, valid, identity }
+}
+
+pub fn remote_item(path: PathBuf, name: String, ty: i32, size: u64, modified: i64) -> Item {
+    let dir = ty == 2;
+    let link = ty == 3;
+    let (kind, icon) = category(&PathBuf::from(&name), dir, link, ty == 1);
+    let folded = name.to_lowercase();
+    let sort_key = key_for(&folded);
+    Item { path, name, folded, sort_key, kind, icon, dir, link, size, modified, modified_ns: 0,
+        original: None, deleted: 0, valid: ty == 1 || dir, identity: (0, 0) }
 }
 
 pub fn read(folder: &Path, hidden: bool) -> Result<Vec<Item>, String> {
@@ -155,6 +168,7 @@ pub fn sort(entries: &mut Vec<Item>, field: i32, reverse: bool) {
         let order = match field {
             1 => a.size.cmp(&b.size),
             2 => a.kind.cmp(&b.kind),
+            3 if a.original.is_some() => a.deleted.cmp(&b.deleted),
             3 => a.modified.cmp(&b.modified),
             _ => a.sort_key.cmp(&b.sort_key),
         };
@@ -211,22 +225,12 @@ pub fn rename(item: &Item, name: &str) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
-unsafe fn gio_error(error: *mut GError) -> String {
+pub unsafe fn gio_error(error: *mut GError) -> String {
     if error.is_null() { return "The desktop could not complete this operation.".to_string(); }
     unsafe {
         let message = text((*error).message);
         g_error_free(error);
         message
-    }
-}
-
-pub fn trash(path: &Path) -> Result<(), String> {
-    unsafe {
-        let file = g_file_new_for_path(path_z(path).as_ptr());
-        let mut error = std::ptr::null_mut::<GError>();
-        let ok = g_file_trash(file, std::ptr::null_mut::<u8>(), &mut error);
-        g_object_unref(file);
-        if ok == 0 { Err(gio_error(error)) } else { Ok(()) }
     }
 }
 
@@ -245,7 +249,7 @@ pub fn launch(path: &Path) -> Result<(), String> {
 
 // Work on a separate thread so the window stays usable during large transfers.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Operation { Copy, Move, Trash }
+pub enum Operation { Copy, Move, Trash, Restore, Purge, Extract, Install, Rpm }
 
 #[derive(Drop)]
 pub struct Progress {
@@ -290,9 +294,10 @@ fn next_copy(source: &Path, base: &Path, folder: bool) -> Result<PathBuf, String
 
 fn copy_data(source: &Path, dest: &Path, progress: &Job) -> io::Result<()> {
     use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{OpenOptionsExt, DirBuilderExt, PermissionsExt};
     let mut queue = vec![(source.to_path_buf(), dest.to_path_buf())];
-    let mut buffer = vec![0u8; 262144];
+    let mut buffer = Vec::new();
     let mut directories = Vec::new();
     while let Some((input, output)) = queue.pop() {
         if progress.lock().cancel { return Err(io::Error::other("Copy cancelled.")); }
@@ -314,8 +319,25 @@ fn copy_data(source: &Path, dest: &Path, progress: &Job) -> io::Result<()> {
                 return Err(io::Error::other("The source file changed during the copy."));
             }
             let mut to = fs::OpenOptions::new().write(true).create_new(true).mode(m.mode() & 0o777).open(&output)?;
+            let input_fd = from.as_raw_fd() as u32;
+            let output_fd = to.as_raw_fd() as u32;
             let mut copied = 0u64;
-            loop {
+            // Linux FICLONE creates an independent copy-on-write file. Fall
+            // back to bounded kernel transfers, then ordinary reads/writes.
+            if opened.len() > 0 && linux::ioctl_ficlone(output_fd, 0x40049409, input_fd) == 0 {
+                copied = opened.len();
+                progress.lock().bytes += copied;
+            }
+            while copied < opened.len() {
+                if progress.lock().cancel { return Err(io::Error::other("Copy cancelled.")); }
+                let chunk = (opened.len() - copied).min(8388608) as usize;
+                let n = linux::copy_file_range(input_fd, None, output_fd, None, chunk, 0);
+                if n <= 0 { break; }
+                copied += n as u64;
+                progress.lock().bytes += n as u64;
+            }
+            if copied < opened.len() && buffer.is_empty() { buffer = vec![0u8; 524288]; }
+            while copied < opened.len() {
                 if progress.lock().cancel { return Err(io::Error::other("Copy cancelled.")); }
                 let n = from.read(&mut buffer)?;
                 if n == 0 { break; }
@@ -325,7 +347,7 @@ fn copy_data(source: &Path, dest: &Path, progress: &Job) -> io::Result<()> {
             }
             to.flush()?;
             let end = from.metadata()?;
-            if end.len() != copied || opened.len() != copied || opened.mtime() != end.mtime() || opened.mtime_nsec() != end.mtime_nsec() {
+            if to.metadata()?.len() != copied || end.len() != copied || opened.len() != copied || opened.mtime() != end.mtime() || opened.mtime_nsec() != end.mtime_nsec() {
                 return Err(io::Error::other("The source changed during the copy. Try again."));
             }
             if let Ok(time) = opened.modified() { let _ = to.set_modified(time); }
@@ -342,17 +364,19 @@ fn copy_data(source: &Path, dest: &Path, progress: &Job) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_to(item: &Item, base: &Path, job: &Job) -> Result<PathBuf, String> {
+pub fn copy_to(item: &Item, base: &Path, job: &Job) -> Result<PathBuf, String> {
     use std::os::unix::fs::DirBuilderExt;
     let src = &item.path;
-    if item.dir && !item.link {
+    let remote = crate::network::remote(src);
+    if remote { check_name(&item.name)?; }
+    if !remote && item.dir && !item.link {
         let parent = fs::canonicalize(base).map_err(|e| e.to_string())?;
         let original = fs::canonicalize(src).map_err(|e| e.to_string())?;
         if parent.starts_with(&original) {
             return Err("Choose a destination outside the source folder.".to_string());
         }
     }
-    let dest = next_copy(src, base, item.dir)?;
+    let dest = if remote { base.join(&item.name) } else { next_copy(src, base, item.dir)? };
     if fs::symlink_metadata(&dest).is_ok() {
         return Err("An item with this name already exists. Nothing was replaced.".to_string());
     }
@@ -361,7 +385,9 @@ fn copy_to(item: &Item, base: &Path, job: &Job) -> Result<PathBuf, String> {
     fs::DirBuilder::new().mode(0o700).create(&staging).map_err(|e| e.to_string())?;
     let payload = staging.join("contents");
     let created = fs::symlink_metadata(&staging).map_err(|e| e.to_string())?;
-    let result = copy_data(src, &payload, job).map_err(|e| e.to_string())
+    let copied = if remote { crate::network::download(item, &payload) }
+        else { copy_data(src, &payload, job).map_err(|e| e.to_string()) };
+    let result = copied
         .and_then(|_| if job.lock().cancel { Err("Copy cancelled.".to_string()) } else { Ok(()) })
         .and_then(|_| move_to(&payload, &dest));
     // Only this operation's private staging area can ever be removed.
@@ -376,12 +402,19 @@ fn copy_to(item: &Item, base: &Path, job: &Job) -> Result<PathBuf, String> {
 }
 
 pub fn perform(item: &Item, base: &Path, op: Operation, progress: &Job) -> Result<Option<PathBuf>, String> {
-    unchanged(item)?;
+    if crate::network::remote(&item.path) {
+        if op != Operation::Copy || !item.valid { return Err("This server item cannot be modified.".to_string()); }
+    } else { unchanged(item)?; }
     match op {
         Operation::Trash => {
-            trash(&item.path)?;
+            crate::trash::put(item)?;
             Ok(None)
         }
+        Operation::Extract => Ok(Some(crate::packages::extract(item, progress)?)),
+        Operation::Install => Ok(Some(crate::packages::install(item, progress)?)),
+        Operation::Rpm => { crate::packages::install_rpm(item)?; Ok(None) }
+        Operation::Restore => crate::trash::finish(item, true),
+        Operation::Purge => crate::trash::finish(item, false),
         Operation::Move => {
             let name = item.path.file_name().ok_or("This location cannot be moved.".to_string())?;
             let dest = base.join(name);

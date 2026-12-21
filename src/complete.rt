@@ -1,0 +1,122 @@
+//! Native path suggestions. Reuse the current directory and cache other
+//! directory listings until the parent changes or the location bar reopens.
+use crate::{App, dispatch, disk};
+use crate::ffi::*;
+use crate::ui::{nil, special};
+use std::path::PathBuf;
+
+#[derive(Drop)]
+pub struct Choices {
+    pub parent: Option<String>,
+    names: Vec<String>,
+}
+
+impl Choices {
+    pub fn new() -> Self { Self { parent: None, names: Vec::new() } }
+}
+
+pub unsafe fn install(entry: P, data: P) {
+    unsafe {
+        let c = gtk_entry_completion_new();
+        let mut types = [64usize];
+        let store = gtk_list_store_newv(1, types.as_mut_ptr());
+        gtk_entry_completion_set_model(c, store);
+        g_object_unref(store);
+        gtk_entry_completion_set_text_column(c, 0);
+        gtk_entry_completion_set_inline_completion(c, 1);
+        gtk_entry_completion_set_inline_selection(c, 0);
+        gtk_entry_completion_set_popup_single_match(c, 1);
+        hook_event(entry, c"key-press-event".as_ptr(), tab, data, nil(), 0);
+        gtk_entry_set_completion(entry, c);
+        g_object_unref(c);
+        hook(entry, c"changed".as_ptr(), changed, data, nil(), 0);
+    }
+}
+
+extern "C" fn tab(_w: P, event: P, data: P) -> i32 {
+    let mut key = 0;
+    unsafe { gdk_event_get_keyval(event, &mut key); }
+    if key == 0xff09 { dispatch(data, |app| { app.complete_path(); 1 }) } else { 0 }
+}
+
+extern "C" fn changed(entry: P, data: P) {
+    dispatch(data, |app| {
+        let input = unsafe { disk::text(gtk_entry_get_text(entry)) };
+        app.suggest(&input);
+        0
+    });
+}
+
+impl App {
+    pub fn resolve_path(&self, input: &str) -> PathBuf {
+        if input == "~" { self.home.clone() }
+        else if input.starts_with("~/") { self.home.join(&input[2..]) }
+        else if special(&self.cwd) { self.home.join(input) }
+        else { self.cwd.join(input) }
+    }
+
+    pub fn suggest(&mut self, input: &str) {
+        let prefix = match input.rfind('/') { Some(i) => &input[..i+1], None => "" };
+        let hidden = self.hidden || input[prefix.len()..].starts_with('.');
+        let cache_key = format!("{}{}", if hidden { "." } else { "" }, prefix);
+        if self.choices.parent.as_deref() == Some(cache_key.as_str()) { return; }
+        self.choices.parent = Some(cache_key);
+        self.choices.names.clear();
+        let base = self.resolve_path(prefix);
+        if !input.contains("://") && !crate::trash::contains(&base) {
+            if base == self.cwd && hidden == self.hidden {
+                for file in &self.files {
+                    if file.dir && file.path.to_str().is_some() && file.path.parent() == Some(self.cwd.as_path()) {
+                        self.choices.names.push(format!("{}{}/", prefix, file.name));
+                    }
+                }
+            } else if let Ok(stream) = std::fs::read_dir(&base) {
+                for entry in stream.flatten() {
+                    if !hidden && entry.file_name().as_bytes().starts_with(b".") { continue; }
+                    let Ok(kind) = entry.file_type() else { continue; };
+                    let path = entry.path();
+                    if (kind.is_dir() || (kind.is_symlink() && path.is_dir())) && path.to_str().is_some() {
+                        self.choices.names.push(format!("{}{}/", prefix, disk::basename(&path)));
+                    }
+                }
+            }
+        }
+        self.choices.names.sort_unstable_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        unsafe {
+            let completion = gtk_entry_get_completion(self.ui.location);
+            let model = gtk_entry_completion_get_model(completion);
+            gtk_list_store_clear(model);
+            for name in &self.choices.names {
+                let mut iter = Iter { stamp: 0, a: nil(), b: nil(), c: nil() };
+                gtk_list_store_append(model, &mut iter);
+                set_choice(model, &mut iter, 0, disk::z(name).as_ptr(), -1);
+            }
+        }
+    }
+
+    pub fn complete_path(&mut self) {
+        let entry = self.ui.location;
+        let input = unsafe { disk::text(gtk_entry_get_text(entry)) };
+        // A unique inline match already includes its trailing slash.
+        // Accept the selected suffix before looking for a child folder.
+        unsafe {
+            let (mut start, mut end) = (0, 0);
+            if gtk_editable_get_selection_bounds(entry, &mut start, &mut end) != 0
+                && start > 0 && end == input.chars().count() as i32 && input.ends_with('/') {
+                gtk_editable_set_position(entry, -1);
+                gtk_editable_select_region(entry, -1, -1);
+                return;
+            }
+        }
+        self.suggest(&input);
+        let folded = input.to_lowercase();
+        let found = self.choices.names.iter().find(|i| i.to_lowercase().starts_with(&folded)).cloned();
+        if let Some(name) = found {
+            unsafe {
+                gtk_entry_set_text(entry, disk::z(&name).as_ptr());
+                gtk_editable_set_position(entry, -1);
+            }
+            self.suggest(&name);
+        }
+    }
+}

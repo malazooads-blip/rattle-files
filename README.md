@@ -14,6 +14,10 @@ A native Linux file manager with a built-in photo and video viewer. The applicat
 
 انقر مرتين لفتح الملف. استخدم **Page Up** و**Page Down** للتنقّل، و**Space** لتشغيل الفيديو أو إيقافه مؤقتًا، و**F** لملء الشاشة، و**Esc** للعودة. تدوير الصورة يغيّر العرض فقط. لرؤية الاختصارات اضغط **F1** في مدير الملفات.
 
+اسحب الملفات إلى مجلد أو إلى سطح المكتب أو إلى منطقة رفع الملفات في المتصفح. اضغط **Ctrl** أثناء السحب للنسخ. افتح **Network** للوصول إلى المجلدات المشتركة. تعرض **Trash** فقط ما حذفته من Rattle Files منذ الإصدار 1.2، ويمكن استعادته بزر **Restore**.
+
+استخدم **Ctrl+L** ثم ابدأ كتابة المسار لرؤية الاقتراحات، و**Tab** للإكمال. يبحث **Ctrl+F** في المجلد الحالي و**Ctrl+Shift+F** داخل المجلدات الفرعية. افتح **Appearance** من الشريط العلوي لتخصيص الألوان وكثافة العرض. اضغط بزر الفأرة الأيمن على ملف AppImage أو RPM لإظهار الخيارات المتاحة.
+
 ## Run or install
 
 The release targets Linux x86-64 with AVX2. It was tested on Fedora 44 with KDE Plasma. It needs the desktop libraries above. Video requires the GStreamer [playbin](https://gstreamer.freedesktop.org/documentation/playback/playbin.html) and [gtksink](https://gstreamer.freedesktop.org/documentation/gtk/gtksink.html) plug-ins, plus decoders for your files. On Fedora the plug-ins are in `gstreamer1-plugins-base` and `gstreamer1-plugins-good-gtk`. Video thumbnails also use [gdkpixbufsink](https://gstreamer.freedesktop.org/documentation/gdkpixbuf/gdkpixbufsink.html), available in Fedora’s `gstreamer1-plugins-good`. Install the appropriate codecs for your distribution if playback fails.
@@ -28,6 +32,29 @@ cd rattle-files-linux-x86_64
 ```
 
 Run `./install.sh` to install for the current user. This places the executable in `~/.local/bin` and the launcher, icon and notices in your XDG data directory. It leaves the default file manager unchanged. The launcher can be pinned from the desktop application menu.
+
+Network connections use the desktop GIO backends. GVfs FUSE makes a connected share available as a regular folder. AppImage extraction uses `/usr/bin/unsquashfs` from squashfs-tools. The RPM action needs `/usr/bin/pkcon` and a working PackageKit service. All three features are optional.
+
+## Drag and drop
+
+Drag a selection from the list or grid. A border highlights the destination and the footer shows the action. Drop onto a folder, the parent arrow, an address breadcrumb or a sidebar place. The edges of the view scroll during a drag. Inside one window, dropping onto another folder on the same filesystem moves files. Hold **Ctrl** to copy, or press **Esc** to cancel. Transfers from other windows and transfers across drives use copies. Rattle Files never requests that a different source application delete the originals.
+
+The desktop or destination application controls drops outside Rattle Files. Drag files onto a supporting browser upload area to attach them. The application uses [GTK drag and drop](https://docs.gtk.org/gtk3/signal.Widget.drag-data-received.html) and local file URLs.
+
+## Search, appearance and activity
+
+Press **Ctrl+L** and type a path. Matching folders appear as you type. **Tab** completes a name and **Enter** opens the path. Both absolute paths and `~/` work. Type **Ctrl+F** to filter names in memory. **Ctrl+Shift+F** toggles background search in subfolders. The worker skips symbolic links to directories and stops after 2,000 additional matches. Narrow the query to see more relevant results. The list shows the containing folder for nested results. **Ctrl+Enter** reveals the selected file in its folder.
+
+The insights bar summarizes visible files or the selection. Directory contents are excluded from the byte total. Use **Largest file** to select the largest regular file. Copies show progress and throughput, with an estimated time remaining when the total size is known. The history button shows up to 12 recent operations for the current window, kept in memory.
+
+Open **Appearance** from the toolbar to select a light, dark or system theme, five accents, three spacing levels, the startup view, thumbnails, the sidebar and the insights bar. Preferences stay in `$XDG_CONFIG_HOME/rattle-files/appearance.conf` (normally `~/.config/rattle-files/appearance.conf`).
+
+## Network, private Trash and packages
+
+- **Network** lists mounted SMB, NFS, SSHFS, WebDAV and other supported shares. Choose **Connect to server** or enter an address such as `smb://server/share`, `sftp://user@server` or `davs://server/folder` in the location bar. The [desktop mount operation](https://docs.gtk.org/gio/method.File.mount_enclosing_volume.html) handles authentication. Omit passwords from addresses. If GIO cannot provide a local path, browse folders and copy regular files to a local folder. This fallback does not edit the remote server.
+- **Trash** is separate from the desktop Trash. It stores items and original paths in `$XDG_DATA_HOME/rattle-files/Trash` (normally `~/.local/share/rattle-files/Trash`). Restore refuses to overwrite existing files. If a parent folder is missing, recreate it before restoring. **Delete forever** and **Empty Trash** require confirmation. Files on other filesystems remain in place when they cannot be moved into the private Trash. Earlier desktop Trash items remain available through your system file manager.
+- **AppImage** actions work with [type 2 images](https://docs.appimage.org/reference/architecture.html). Right-click and choose **Extract AppImage here** to create a sibling `.AppDir` without running the image. **Install AppImage for me** creates an executable copy under the user's data directory in `rattle-files/AppImages` and a menu launcher in `applications`. Neither action launches the program.
+- **Install RPM via PackageKit** requests a system installation with [pkcon install-local](https://manpages.debian.org/testing/packagekit-tools/pkcon.1.en.html). The system may require authorization. Only install software from sources you trust.
 
 ## Thumbnails and icon size
 
@@ -44,12 +71,16 @@ Pass a folder or a media file on the command line, or double-click to open it. C
 | Shortcut | Action |
 | --- | --- |
 | Alt+Left, Alt+Right, Alt+Up, Alt+Home | Back, forward, parent, home |
-| Ctrl+L, Ctrl+F | Enter a path or filter names in this folder |
+| Ctrl+L, Tab | Enter a path and complete a folder name |
+| Ctrl+F, Ctrl+Shift+F | Filter this folder or search subfolders |
+| Ctrl+Enter | Reveal a result in its containing folder |
+| F6, F7 | Move or copy to a folder using a destination picker |
+| Ctrl+comma, F9 | Appearance, toggle sidebar |
 | Ctrl+H, Ctrl+1, Ctrl+2 | Show hidden files, list, grid |
 | Ctrl+Shift+N, Ctrl+N | Create a folder or file |
 | Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V | Select all, copy, cut, paste |
 | Ctrl+Shift+C, F2, Space | Copy path, rename, properties |
-| Delete | Confirm a move to the desktop Trash |
+| Delete | Confirm a move to the private Trash, or permanent deletion inside it |
 | F1, F5, Escape, Ctrl+Q | Help, refresh, clear, quit |
 
 ## Image and video viewer
@@ -74,7 +105,7 @@ Use the timeline and volume sliders for finer control. The folder button at the 
 - A copy is prepared in a private directory before publication. Linux `renameat2` with `RENAME_NOREPLACE` protects moves and renames against replacing existing destinations.
 - Cut and paste moves work on one filesystem within the same window. For another drive, copy, verify the result, then send the original to Trash. External clipboard file URLs are imported as copies. Progress and cancellation are available during transfers. Cancelling leaves completed items in place.
 - Regular files, directories and symbolic links can be copied. Links themselves are copied. The app does not preserve every ACL, extended attribute or hard-link relationship.
-- Trash recovery opens your desktop file manager. Failed Trash operations never fall back to permanent deletion.
+- Local copies try filesystem cloning, then bounded kernel transfers and buffered I/O. Failed Trash operations leave originals in place.
 - This is experimental software. Native GTK callbacks require Rattle's unproved FFI mode. The executable has no formal safety proof. Keep backups of important files.
 
 ## Build and test
@@ -94,5 +125,7 @@ export RATTLE=/path/to/rattle-compiler
 The default build uses whole-program `-O3`. Use `OPTIMIZE=0 ./build.sh` for a baseline build. Set `BUILD_DIR` to a new directory when switching compiler revisions. The tests use a temporary home and Trash and cover Unicode, name collisions, stale selections, transfers, links, cancellation and media classification.
 
 To exercise the GUI, run `./test-previews.sh` after building. It uses Xvfb, xdotool, FFmpeg and ImageMagick 7 to generate a WebM clip and a portrait, verify their thumbnails and check Ctrl+wheel in both views. The test only uses synthetic media and a temporary home.
+
+Run `./test-desktop.sh` to exercise drag and drop, private Trash, a simulated mounted share, path completion and search in a temporary Xvfb session. Run `./benchmark.sh` to time nested name search and the copy and rename of a 128 MiB synthetic file. The benchmark compares the copies and cleans up its temporary folder. Set `TMPDIR` to test a particular filesystem.
 
 See the [Rattle FFI documentation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/backend/abi/ffi/README.md) and [third-party notices](NOTICES.txt).

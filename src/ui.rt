@@ -32,13 +32,36 @@ pub const GO: usize = 23;
 pub const FILTER: usize = 24;
 pub const SELECTION: usize = 25;
 pub const CANCEL: usize = 26;
-pub const SHOW_TRASH: usize = 27;
+pub const CONNECT: usize = 27;
+pub const RESTORE: usize = 28;
+pub const EMPTY_TRASH: usize = 29;
+pub const PURGE: usize = 35;
+pub const EXTRACT: usize = 36;
+pub const INSTALL: usize = 37;
+pub const RPM: usize = 38;
+pub const APPEARANCE: usize = 39;
+pub const SIDEBAR: usize = 70;
+pub const HISTORY: usize = 71;
+pub const LARGEST: usize = 72;
+pub const RECURSIVE: usize = 73;
+pub const REVEAL: usize = 74;
+pub const MOVE_TO: usize = 75;
+pub const COPY_TO: usize = 76;
 pub const SMALLER: usize = 60;
 pub const LARGER: usize = 61;
 pub const NORMAL: usize = 62;
 pub const SORT: usize = 30;
 pub const PLACE: usize = 100;
 pub const CRUMB: usize = 10000;
+
+pub fn in_trash(folder: &Path) -> bool { folder.to_str() == Some(crate::trash::URI) }
+pub fn in_network(folder: &Path) -> bool { folder.to_str() == Some(crate::network::URI) }
+pub fn special(folder: &Path) -> bool { in_trash(folder) || in_network(folder) || crate::network::remote(folder) }
+fn title_for(folder: &Path, home: &Path) -> String {
+    if in_trash(folder) { "Trash".to_string() }
+    else if in_network(folder) { "Network".to_string() }
+    else if folder == home { "Home".to_string() } else { clean(&basename(folder)) }
+}
 
 pub fn nil() -> P { ptr::null_mut::<u8>() }
 
@@ -161,6 +184,13 @@ unsafe fn scroll(child: P) -> P {
 
 #[derive(Drop)]
 pub struct Ui {
+    pub css: P,
+    pub dark: bool,
+    pub side: P,
+    pub insights: P,
+    pub details: P,
+    pub progress: P,
+    pub largest: P,
     pub win: P,
     pub back: P,
     pub forward: P,
@@ -168,11 +198,17 @@ pub struct Ui {
     pub crumbs: P,
     pub location: P,
     pub lookup: P,
+    pub recursive: P,
     pub find: P,
     pub more: P,
     pub title: P,
     pub count: P,
     pub new_folder: P,
+    pub server: P,
+    pub restore: P,
+    pub purge: P,
+    pub empty_trash: P,
+    pub empty_icon: P,
     pub list: P,
     pub grid: P,
     pub tools: P,
@@ -205,7 +241,7 @@ pub struct Ui {
     pub capacity: P,
 }
 
-unsafe fn sidebar(root: P, data: P, home: &Path) -> (Vec<(PathBuf, P)>, P, P) {
+unsafe fn sidebar(root: P, data: P, home: &Path) -> (Vec<(PathBuf, P)>, P, P, P) {
     unsafe {
         let side = gtk_box_new(1, 0);
         gtk_widget_set_size_request(side, 204, -1);
@@ -241,11 +277,19 @@ unsafe fn sidebar(root: P, data: P, home: &Path) -> (Vec<(PathBuf, P)>, P, P) {
             if index >= 0 && (path == home || !path.is_dir()) { continue; }
             if index == -2 { section(links, "COMPUTER"); }
             let w = button(icon, name, &display(&path), "place", PLACE + places.len(), data);
+            crate::drag::destination(w, data);
             pack(links, w, false);
             places.push((path, w));
         }
-        let trash = button("user-trash-symbolic", "Trash", "Open the desktop Trash", "place", SHOW_TRASH, data);
-        pack(links, trash, false);
+        for &(uri, name, icon, hint) in &[
+            (crate::network::URI, "Network", "network-workgroup-symbolic", "Network shares and servers"),
+            (crate::trash::URI, "Trash", "user-trash-symbolic", "Files deleted in Rattle Files"),
+        ] {
+            let w = button(icon, name, hint, "place", PLACE + places.len(), data);
+            if uri == crate::trash::URI { crate::drag::destination(w, data); }
+            pack(links, w, false);
+            places.push((PathBuf::from(uri), w));
+        }
         let disk = gtk_box_new(1, 10);
         margin(disk, 23, 22);
         let drive = gtk_box_new(0, 9);
@@ -258,7 +302,7 @@ unsafe fn sidebar(root: P, data: P, home: &Path) -> (Vec<(PathBuf, P)>, P, P) {
         class(capacity, "sub", true);
         pack(disk, capacity, false);
         pack(side, disk, false);
-        (places, usage, capacity)
+        (places, usage, capacity, side)
     }
 }
 
@@ -302,10 +346,10 @@ unsafe fn table(data: P, art: P) -> (P, P, Vec<P>, P) {
     }
 }
 
-pub unsafe fn build(data: P, home: &Path, art: P) -> Ui {
+pub unsafe fn build(data: P, home: &Path, art: P, settings: &crate::settings::Settings) -> Ui {
     unsafe {
         let win = gtk_window_new(0);
-        theme::apply(win);
+        let (css, dark) = theme::apply(win, settings);
         class(win, "rf", true);
         let mark = theme::icon("rattle-files", 64);
         if !mark.is_null() { gtk_window_set_icon(win, mark); g_object_unref(mark); }
@@ -314,7 +358,7 @@ pub unsafe fn build(data: P, home: &Path, art: P) -> Ui {
         gtk_window_set_position(win, 1);
         let root = gtk_box_new(0, 0);
         gtk_container_add(win, root);
-        let (places, usage, capacity) = sidebar(root, data, home);
+        let (places, usage, capacity, side) = sidebar(root, data, home);
         let main = gtk_box_new(1, 0);
         pack(root, main, true);
         let bar = gtk_box_new(0, 3);
@@ -324,21 +368,26 @@ pub unsafe fn build(data: P, home: &Path, art: P) -> Ui {
         let back = tool(bar, "go-previous-symbolic", "Back  ·  Alt+Left", BACK, data);
         let forward = tool(bar, "go-next-symbolic", "Forward  ·  Alt+Right", FORWARD, data);
         let up = tool(bar, "go-up-symbolic", "Parent folder  ·  Alt+Up", UP, data);
+        crate::drag::destination(up, data);
         let divider = gtk_separator_new(1);
         margin(divider, 6, 7);
         pack(bar, divider, false);
         let crumbs = gtk_box_new(0, 1);
         pack(bar, crumbs, true);
         let location = gtk_entry_new();
-        gtk_entry_set_placeholder_text(location, c"Enter a folder path".as_ptr());
+        gtk_entry_set_placeholder_text(location, c"Folder path or server address".as_ptr());
         connect(location, "activate", GO, data);
+        crate::complete::install(location, data);
         pack(bar, location, true);
         let lookup = gtk_search_entry_new();
         gtk_entry_set_placeholder_text(lookup, c"Filter this folder".as_ptr());
-        connect(lookup, "search-changed", FILTER, data);
+        connect(lookup, "changed", FILTER, data);
         pack(bar, lookup, true);
+        let recursive = button("folder-saved-search-symbolic", "Subfolders", "Include subfolders  ·  Ctrl+Shift+F", "tool", RECURSIVE, data);
+        pack(bar, recursive, false);
         let find = tool(bar, "edit-find-symbolic", "Search this folder  ·  Ctrl+F", FIND, data);
         tool(bar, "view-refresh-symbolic", "Refresh  ·  F5", REFRESH, data);
+        tool(bar, "preferences-system-symbolic", "Appearance  ·  Ctrl+,", APPEARANCE, data);
         let more = tool(bar, "open-menu-symbolic", "More actions", MORE, data);
 
         let commands = gtk_box_new(0, 6);
@@ -363,6 +412,16 @@ pub unsafe fn build(data: P, home: &Path, art: P) -> Ui {
         pack(commands, paste, false);
         let new_folder = button("folder-new-symbolic", "New folder", "Ctrl+Shift+N", "action", NEW_FOLDER, data);
         pack(commands, new_folder, false);
+        let server = button("network-server-symbolic", "Connect to server", "SMB, SFTP, WebDAV or NFS", "action", CONNECT, data);
+        pack(commands, server, false);
+        let restore = button("edit-undo-symbolic", "Restore", "Restore to original location", "action", RESTORE, data);
+        pack(commands, restore, false);
+        let purge = button("edit-delete-symbolic", "Delete forever", "Delete selected items permanently", "tool", PURGE, data);
+        class(purge, "danger", true);
+        pack(commands, purge, false);
+        let empty_trash = button("user-trash-symbolic", "Empty Trash", "Permanently delete all items in the app Trash", "tool", EMPTY_TRASH, data);
+        class(empty_trash, "danger", true);
+        pack(commands, empty_trash, false);
         let line = gtk_separator_new(1);
         margin(line, 5, 6);
         pack(commands, line, false);
@@ -393,7 +452,8 @@ pub unsafe fn build(data: P, home: &Path, art: P) -> Ui {
         let empty = gtk_box_new(1, 14);
         gtk_widget_set_halign(empty, 3);
         gtk_widget_set_valign(empty, 3);
-        pack(empty, symbol("folder", 64), false);
+        let empty_icon = glyph("folder", 64);
+        pack(empty, empty_icon, false);
         let empty_text = label("This folder is empty", "empty");
         pack(empty, empty_text, false);
         gtk_stack_add_named(pages, empty, c"empty".as_ptr());
@@ -401,6 +461,26 @@ pub unsafe fn build(data: P, home: &Path, art: P) -> Ui {
             gtk_widget_add_events(target, 2097152 | 8388608);
             hook_event(target, c"scroll-event".as_ptr(), crate::zoom::wheel, data, nil(), 0);
         }
+        crate::drag::source(rows, data);
+        crate::drag::source(tiles, data);
+        crate::drag::destination(pages, data);
+        let insights = gtk_box_new(0, 0);
+        class(insights, "insights", true);
+        pack(main, insights, false);
+        let stats = gtk_box_new(0, 10);
+        margin(stats, 18, 5);
+        pack(insights, stats, true);
+        let chart = glyph("utilities-system-monitor-symbolic", 17);
+        class(chart, "notice", true);
+        pack(stats, chart, false);
+        let details = short_label("", "sub", 72);
+        pack(stats, details, true);
+        let progress = gtk_progress_bar_new();
+        gtk_widget_set_size_request(progress, 138, -1);
+        pack(stats, progress, false);
+        let largest = button("view-sort-descending-symbolic", "Largest file", "Select the largest visible file", "tool", LARGEST, data);
+        pack(stats, largest, false);
+        tool(stats, "document-open-recent-symbolic", "Recent operations", HISTORY, data);
         let footer = gtk_box_new(0, 0);
         class(footer, "status", true);
         pack(main, footer, false);
@@ -429,8 +509,8 @@ pub unsafe fn build(data: P, home: &Path, art: P) -> Ui {
         let larger = tool(zoom, "zoom-in-symbolic", "Larger icons  ·  Ctrl+scroll up", LARGER, data);
         hook_event(win, c"key-press-event".as_ptr(), crate::key, data, nil(), 0);
         hook_event(win, c"delete-event".as_ptr(), crate::close, data, nil(), 0);
-        Ui { win, back, forward, up, crumbs, location, lookup, find, more, title, count,
-            new_folder, list, grid, tools, cut, rename, trash, info, paste, pages, rows,
+        Ui { css, dark, side, insights, details, progress, largest, win, back, forward, up, crumbs, location, lookup, recursive, find, more, title, count,
+            new_folder, server, restore, purge, empty_trash, empty_icon, list, grid, tools, cut, rename, trash, info, paste, pages, rows,
             row_picture, tile_picture, smaller, larger, scale,
             columns, tiles, row_page, tile_page, empty, empty_text, selection, places,
             trail: Vec::new(), status, notice, spinner, stop, usage, capacity }
@@ -451,7 +531,7 @@ impl Ui {
             let mut cursor = folder.to_path_buf();
             loop {
                 self.trail.push(cursor.clone());
-                if cursor == home || !cursor.pop() { break; }
+                if special(folder) || cursor == home || !cursor.pop() { break; }
             }
             self.trail.reverse();
             let len = self.trail.len();
@@ -459,12 +539,15 @@ impl Ui {
                 if i > 0 && i + 2 < len { continue; }
                 if i > 0 { pack(self.crumbs, glyph("go-next-symbolic", 13), false); }
                 let dir = &self.trail[i];
-                let title = if dir == home { "Home".to_string() } else { clean(&basename(dir)) };
-                let icon = if i == 0 {
+                let title = title_for(dir, home);
+                let icon = if in_trash(folder) { "user-trash-symbolic" }
+                    else if in_network(folder) || crate::network::remote(folder) { "network-workgroup-symbolic" }
+                    else if i == 0 {
                     if dir == home { "user-home-symbolic" } else { "drive-harddisk-symbolic" }
                 } else { "" };
                 let w = button(icon, &title, &display(dir), "crumb", CRUMB + i, data);
                 class(w, "tail", i + 1 == len);
+                if !special(dir) { crate::drag::destination(w, data); }
                 pack(self.crumbs, w, false);
                 if i == 0 && len > 3 { pack(self.crumbs, label("  …", "muted"), false); }
             }
@@ -472,11 +555,11 @@ impl Ui {
             let edit = button("document-edit-symbolic", "", "Edit location  ·  Ctrl+L", "tool", LOCATION, data);
             pack(self.crumbs, edit, false);
             gtk_widget_show_all(self.crumbs);
-            let title = if folder == home { "Home".to_string() } else { clean(&basename(folder)) };
+            let title = title_for(folder, home);
             set_label(self.title, &title);
             tip(self.title, &display(folder));
             gtk_window_set_title(self.win, z(&format!("{} — Rattle Files", title)).as_ptr());
-            for (path, btn) in &self.places { class(*btn, "active", path == folder); }
+            for (path, btn) in &self.places { class(*btn, "active", path == folder || (in_network(path) && crate::network::remote(folder))); }
         }
     }
 

@@ -1,0 +1,99 @@
+//! Cancellable name search. The current directory is already in memory.
+//! Scan descendants only when requested and stat only matching files.
+use crate::{disk, trash};
+use crate::disk::Item;
+use crate::ffi::g_get_monotonic_time;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+const LIMIT: usize = 2000;
+
+#[derive(Drop)]
+pub struct Results {
+    pub found: Vec<Item>,
+    pub seen: usize,
+    pub skipped: usize,
+    pub finished: bool,
+    pub cancelled: bool,
+    pub limited: bool,
+    pub elapsed: i64,
+}
+
+pub type Job = Arc<Mutex<Results>>;
+
+pub fn start(base: PathBuf, query: String, hidden: bool) -> Job {
+    let job = Arc::new(Mutex::new(Results {
+        found: Vec::new(), seen: 0, skipped: 0, finished: false, cancelled: false, limited: false, elapsed: 0,
+    }));
+    let state = job.clone();
+    std::thread::spawn_detached(move || {
+        let start = unsafe { g_get_monotonic_time() };
+        let bin = trash::root();
+        let mut dirs = vec![base.clone()];
+        let (mut seen, mut count, mut skipped) = (0usize, 0usize, 0usize);
+        let mut batch = Vec::new();
+        let mut last = start;
+        'folders: while let Some(dir) = dirs.pop() {
+            if state.lock().cancelled { return; }
+            let Ok(entries) = fs::read_dir(&dir) else { skipped += 1; continue; };
+            let nested = dir != base;
+            for entry in entries {
+                let Ok(entry) = entry else { skipped += 1; continue; };
+                let name = entry.file_name();
+                if !hidden && name.as_bytes().starts_with(b".") { continue; }
+                seen += 1;
+                if seen % 256 == 0 {
+                    let now = unsafe { g_get_monotonic_time() };
+                    let mut out = state.lock();
+                    if out.cancelled { return; }
+                    out.seen = seen;
+                    if now - last >= 100000 {
+                        out.found.append(&mut batch);
+                        last = now;
+                    }
+                }
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    let path = entry.path();
+                    if path == bin || matches!(path.to_str(), Some("/dev") | Some("/proc") | Some("/sys")) { continue; }
+                    dirs.push(path);
+                }
+                if nested && name.to_string_lossy().to_lowercase().contains(query.as_str()) {
+                    batch.push(disk::inspect(entry.path()));
+                    count += 1;
+                    if count >= LIMIT { break 'folders; }
+                }
+            }
+        }
+        let mut out = state.lock();
+        out.found.append(&mut batch);
+        out.seen = seen;
+        out.skipped = skipped;
+        out.finished = true;
+        out.limited = count >= LIMIT;
+        out.elapsed = unsafe { g_get_monotonic_time() } - start;
+    });
+    job
+}
+
+#[derive(Drop)]
+pub struct Search {
+    pub deep: bool,
+    pub job: Option<Job>,
+    pub due: i64,
+    pub render_at: i64,
+    pub scanned: usize,
+}
+
+impl Search {
+    pub fn new() -> Self {
+        Self { deep: false, job: None, due: 0, render_at: 0, scanned: 0 }
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(job) = self.job.take() { job.lock().cancelled = true; }
+        self.due = 0;
+        self.render_at = 0;
+        self.scanned = 0;
+    }
+}

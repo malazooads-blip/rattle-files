@@ -1,0 +1,127 @@
+//! An app-only bin. Each record has private metadata and a single payload.
+//! Store the original path as bytes so even non-UTF-8 names round-trip.
+use crate::disk::{self, Item};
+use crate::ffi::*;
+use std::ffi::{CStr, OsStr};
+use std::path::{Path, PathBuf};
+use std::fs;
+use std::os::unix::fs::{MetadataExt, DirBuilderExt, OpenOptionsExt};
+use std::io::Write;
+
+pub const URI: &str = "trash:///";
+
+pub fn root() -> PathBuf {
+    unsafe {
+        let path = CStr::from_ptr(g_get_user_data_dir()).to_bytes();
+        PathBuf::from(OsStr::from_bytes(path)).join("rattle-files/Trash")
+    }
+}
+
+fn private(p: &Path) -> bool {
+    match fs::symlink_metadata(p) {
+        Ok(m) => m.is_dir() && m.uid() == unsafe { getuid() } && m.mode() & 0o077 == 0,
+        Err(_) => false,
+    }
+}
+
+fn folder() -> Result<PathBuf, String> {
+    let path = root();
+    if !path.is_absolute() { return Err("Invalid application data directory.".to_string()); }
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(&path).map_err(|e| e.to_string())?;
+    if !private(&path) { return Err("The app Trash directory is not private.".to_string()); }
+    fs::canonicalize(path).map_err(|e| e.to_string())
+}
+
+pub fn contains(path: &Path) -> bool {
+    let bin = root();
+    path.starts_with(&bin) || fs::canonicalize(bin).map(|p| path.starts_with(p)).unwrap_or(false)
+}
+
+fn cleanup(record: &Path) {
+    // Never recursively delete a record or a directory whose contents changed.
+    if fs::remove_dir(record.join("files")).is_ok() {
+        let _ = fs::remove_file(record.join("origin"));
+        let _ = fs::remove_dir(record);
+    }
+}
+
+pub fn put(item: &Item) -> Result<(), String> {
+    let bin = folder()?;
+    let src = &item.path;
+    let Some(name) = src.file_name() else { return Err("Invalid file name.".to_string()); };
+    if !src.is_absolute() || src.starts_with(&bin) || bin.starts_with(src) {
+        return Err("Cannot move the app Trash into itself.".to_string());
+    }
+    let meta = fs::metadata(&bin).map_err(|e| e.to_string())?;
+    if item.identity.0 != meta.dev() {
+        return Err("The app Trash is on another drive. The original was left in place.".to_string());
+    }
+    let record = bin.join(format!("item-{}-{}", std::process::id(), unsafe { g_get_real_time() }));
+    fs::DirBuilder::new().mode(0o700).create(&record).map_err(|e| e.to_string())?;
+    let payload = record.join("files");
+    if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&payload) {
+        let _ = fs::remove_dir(&record);
+        return Err(e.to_string());
+    }
+    let result = fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
+        .open(record.join("origin")).and_then(|mut f| {
+            f.write_all(src.as_os_str().as_bytes())?;
+            f.sync_all()
+        }).map_err(|e| e.to_string())
+        .and_then(|_| disk::unchanged(item))
+        .and_then(|_| disk::move_to(src, &payload.join(name)));
+    if result.is_err() { cleanup(&record); }
+    result
+}
+
+fn read_record(record: &Path) -> Option<Item> {
+    if !record.file_name()?.as_bytes().starts_with(b"item-") || !private(record) { return None; }
+    let files = record.join("files");
+    if !private(&files) { return None; }
+    let info = record.join("origin");
+    let meta = fs::symlink_metadata(&info).ok()?;
+    if !meta.is_file() || meta.len() > 65536 || meta.uid() != unsafe { getuid() } { return None; }
+    let bytes = fs::read(&info).ok()?;
+    if bytes.contains(&0) { return None; }
+    let original = PathBuf::from(OsStr::from_bytes(&bytes));
+    if !original.is_absolute() { return None; }
+    let mut item = disk::inspect(files.join(original.file_name()?));
+    if !item.valid { return None; }
+    item.original = Some(original);
+    item.deleted = meta.mtime();
+    Some(item)
+}
+
+pub fn list() -> Result<Vec<Item>, String> {
+    let mut result = Vec::new();
+    for entry in fs::read_dir(folder()?).map_err(|e| e.to_string())? {
+        let record = entry.map_err(|e| e.to_string())?.path();
+        if let Some(item) = read_record(&record) { result.push(item); }
+    }
+    Ok(result)
+}
+
+pub fn finish(item: &Item, restore: bool) -> Result<Option<PathBuf>, String> {
+    let bin = folder()?;
+    let Some(record) = item.path.parent().and_then(|p| p.parent()) else { return Err("Invalid Trash record.".to_string()); };
+    if record.parent() != Some(bin.as_path()) { return Err("Outside this app's Trash.".to_string()); }
+    let Some(current) = read_record(record) else { return Err("Trash record unavailable.".to_string()); };
+    if current.identity != item.identity || current.path != item.path || item.original != current.original {
+        return Err("This item changed. Refresh Trash first.".to_string());
+    }
+    let Some(dest) = current.original else { return Err("Missing original location.".to_string()); };
+    disk::unchanged(item)?;
+    if restore {
+        let Some(parent) = dest.parent() else { return Err("Invalid original location.".to_string()); };
+        if fs::canonicalize(parent).ok().as_deref() != Some(parent) || dest.starts_with(&bin) {
+            return Err("The original folder is missing or changed. Recreate it first.".to_string());
+        }
+        disk::move_to(&item.path, &dest)?;
+    } else if item.dir && !item.link {
+        fs::remove_dir_all(&item.path).map_err(|e| e.to_string())?;
+    } else {
+        fs::remove_file(&item.path).map_err(|e| e.to_string())?;
+    }
+    cleanup(record);
+    Ok(if restore { Some(dest) } else { None })
+}

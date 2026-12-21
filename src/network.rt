@@ -1,0 +1,200 @@
+//! Present mounted shares as ordinary folders and let GIO handle logins.
+//! No passwords, shell commands or server history are stored by the app.
+use crate::disk::{self, Item, text, z};
+use crate::ffi::*;
+use std::ffi::{CStr, OsStr};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub const URI: &str = "network:///";
+
+fn add(result: &mut Vec<Item>, path: PathBuf, kind: &str) {
+    if !path.is_absolute() || result.iter().any(|i| i.path == path) { return; }
+    let mut item = disk::inspect(path);
+    if !item.dir { return; }
+    item.icon = "folder-remote".to_string();
+    item.kind = kind.to_string();
+    result.push(item);
+}
+
+fn protocol(name: &str) -> Option<&'static str> {
+    match name {
+        "smb" | "smb-share" | "cifs" | "smb3" => Some("SMB"),
+        "sftp" | "sshfs" | "fuse.sshfs" => Some("SFTP"),
+        "dav" | "davs" | "davfs" | "fuse.davfs" => Some("WebDAV"),
+        "nfs" | "nfs4" => Some("NFS"),
+        "ftp" | "ftps" | "fuse.curlftpfs" => Some("FTP"),
+        "afp" | "afp-volume" => Some("AFP"),
+        "fuse.rclone" => Some("Cloud"),
+        _ => None,
+    }
+}
+
+fn shares(result: &mut Vec<Item>, root: &Path, kde: bool) {
+    let Ok(stream) = fs::read_dir(root) else { return; };
+    for entry in stream.flatten() {
+        let path = entry.path();
+        let name = disk::basename(&path);
+        let Some(kind) = protocol(name.split(':').next().unwrap_or("")) else { continue; };
+        if kde {
+            if let Ok(servers) = fs::read_dir(&path) {
+                for server in servers.flatten() { add(result, server.path(), kind); }
+            }
+        } else { add(result, path, kind); }
+    }
+}
+
+pub fn list() -> Vec<Item> {
+    let mut result = Vec::new();
+    let runtime = unsafe { PathBuf::from(OsStr::from_bytes(CStr::from_ptr(g_get_user_runtime_dir()).to_bytes())) };
+    shares(&mut result, &runtime.join("gvfs"), false);
+    if let Ok(stream) = fs::read_dir(&runtime) {
+        for entry in stream.flatten() {
+            if entry.file_name().as_bytes().starts_with(b"kio-fuse-") { shares(&mut result, &entry.path(), true); }
+        }
+    }
+    if let Ok(mounts) = fs::read_to_string("/proc/self/mountinfo") {
+        for line in mounts.lines() {
+            let Some((fields, rest)) = line.split_once(" - ") else { continue; };
+            let Some(kind) = protocol(rest.split(' ').next().unwrap_or("")) else { continue; };
+            let Some(name) = fields.split(' ').nth(4) else { continue; };
+            let folder = name.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\");
+            add(&mut result, PathBuf::from(folder), kind);
+        }
+    }
+    result
+}
+
+pub fn valid(address: &str) -> bool {
+    unsafe {
+        let uri = g_uri_parse(z(address).as_ptr(), 2, std::ptr::null_mut::<u8>());
+        if uri.is_null() { return false; }
+        let scheme = text(g_uri_get_scheme(uri));
+        let yes = matches!(scheme.as_str(), "smb" | "sftp" | "ftp" | "ftps" | "dav" | "davs" | "nfs" | "afp")
+            && !text(g_uri_get_host(uri)).is_empty() && g_uri_get_password(uri).is_null();
+        g_uri_unref(uri);
+        yes
+    }
+}
+
+type Reply = Arc<Mutex<Option<Result<PathBuf, String>>>>;
+#[derive(Drop)]
+pub struct Connection { pub cancel: P, pub reply: Reply }
+
+pub fn connect(parent: P, address: &str) -> Connection {
+    unsafe {
+        let reply: Reply = Arc::new(Mutex::new(None));
+        let pending = Box::into_raw(Box::new(reply.clone())) as P;
+        let cancel = g_cancellable_new();
+        let file = g_file_new_for_uri(z(address).as_ptr());
+        let op = gtk_mount_operation_new(parent);
+        g_file_mount_enclosing_volume(file, 0, op, cancel, mounted, pending);
+        g_object_unref(op);
+        g_object_unref(file);
+        Connection { cancel, reply }
+    }
+}
+
+extern "C" fn mounted(file: P, result: P, data: P) {
+    unsafe {
+        let reply = Box::from_raw(data as *mut Reply);
+        let mut err = std::ptr::null_mut::<GError>();
+        let ok = g_file_mount_enclosing_volume_finish(file, result, &mut err);
+        // G_IO_ERROR_ALREADY_MOUNTED also gives us a usable folder.
+        let answer = if ok != 0 || (!err.is_null() && g_error_matches(err, g_io_error_quark(), 17) != 0) {
+            let raw = g_file_get_path(file);
+            if raw.is_null() {
+                Ok(take_uri(file))
+            } else {
+                let path = PathBuf::from(OsStr::from_bytes(CStr::from_ptr(raw as S).to_bytes()));
+                g_free(raw);
+                Ok(path)
+            }
+        } else if err.is_null() { Err("The server is unavailable.".to_string()) }
+        else { Err(text((*err).message)) };
+        if !err.is_null() { g_error_free(err); }
+        *reply.lock() = Some(answer);
+    }
+}
+
+// Some desktops provide GIO mounts without a local FUSE path.
+pub fn remote(path: &Path) -> bool {
+    if path.is_absolute() { return false; }
+    match path.to_str() {
+        Some(s) => s.contains("://") && s != URI && s != crate::trash::URI && valid(s),
+        None => false,
+    }
+}
+
+unsafe fn take_uri(file: P) -> PathBuf {
+    unsafe {
+        let address = g_file_get_uri(file);
+        let path = PathBuf::from(text(address as S));
+        g_free(address);
+        path
+    }
+}
+
+fn enumerate(path: &Path, hidden: bool, cancel: P) -> Result<Vec<Item>, String> {
+    unsafe {
+        let file = g_file_new_for_uri(disk::path_z(path).as_ptr());
+        let mut err = std::ptr::null_mut::<GError>();
+        let attrs = c"standard::name,standard::display-name,standard::is-hidden,standard::type,standard::size,time::modified";
+        let stream = g_file_enumerate_children(file, attrs.as_ptr(), 1, cancel, &mut err);
+        g_object_unref(file);
+        if stream.is_null() { return Err(disk::gio_error(err)); }
+        let mut items = Vec::new();
+        loop {
+            let info = g_file_enumerator_next_file(stream, cancel, &mut err);
+            if info.is_null() { break; }
+            if hidden || g_file_info_has_attribute(info, c"standard::is-hidden".as_ptr()) == 0 || g_file_info_get_is_hidden(info) == 0 {
+                let child = g_file_enumerator_get_child(stream, info);
+                let name = text(g_file_info_get_display_name(info));
+                let kind = g_file_info_get_file_type(info);
+                let size = if g_file_info_has_attribute(info, c"standard::size".as_ptr()) == 0 { 0 } else { g_file_info_get_size(info).max(0) as u64 };
+                let date = g_file_info_get_attribute_uint64(info, c"time::modified".as_ptr()) as i64;
+                items.push(disk::remote_item(take_uri(child), name, kind, size, date));
+                g_object_unref(child);
+            }
+            g_object_unref(info);
+        }
+        g_object_unref(stream);
+        if err.is_null() { Ok(items) } else { Err(disk::gio_error(err)) }
+    }
+}
+
+#[derive(Drop)]
+pub struct Scan {
+    pub folder: PathBuf, pub how: usize, pub cancel: P,
+    pub result: Arc<Mutex<Option<Result<Vec<Item>, String>>>>,
+}
+
+pub fn scan(folder: PathBuf, how: usize, hidden: bool) -> Scan {
+    let cancel = unsafe { g_cancellable_new() };
+    let flag = unsafe { g_object_ref(cancel) } as usize;
+    let result = Arc::new(Mutex::new(None));
+    let out = result.clone();
+    let target = folder.clone();
+    std::thread::spawn_detached(move || {
+        let answer = if target.to_str() == Some(URI) { Ok(list()) }
+            else { enumerate(&target, hidden, flag as P) };
+        unsafe { g_object_unref(flag as P); }
+        *out.lock() = Some(answer);
+    });
+    Scan { folder, how, cancel, result }
+}
+
+pub fn download(item: &Item, destination: &Path) -> Result<(), String> {
+    if item.dir || item.link { return Err("Select regular files to download from this server.".to_string()); }
+    unsafe {
+        let mut err = std::ptr::null_mut::<GError>();
+        let src = g_file_new_for_uri(disk::path_z(&item.path).as_ptr());
+        let dst = g_file_new_for_path(disk::path_z(destination).as_ptr());
+        let nil = std::ptr::null_mut::<u8>();
+        let ok = g_file_copy(src, dst, 4, nil, nil, nil, &mut err);
+        g_object_unref(src);
+        g_object_unref(dst);
+        if ok == 0 { Err(disk::gio_error(err)) } else { Ok(()) }
+    }
+}

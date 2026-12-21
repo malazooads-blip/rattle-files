@@ -1,5 +1,9 @@
 #![targets("x86_64-linux")]
 mod disk;
+mod trash;
+mod network;
+mod search;
+mod packages;
 mod ffi;
 use disk::*;
 use std::fs;
@@ -25,6 +29,12 @@ fn transfer(input: &Path, base: &Path, op: Operation, ok: bool) {
 
 #[unconfined]
 fn main() {
+    assert!(network::valid("smb://nas/share"));
+    assert!(network::valid("sftp://name@server/home"));
+    assert!(!network::valid("sftp://name:secret@server/home"));
+    assert!(!network::valid("file:///tmp"));
+    assert!(!network::valid("smb:///"));
+    let _ = network::list();
     let base = PathBuf::from(std::env::var("RATTLE_TEST_DIR").unwrap());
     fs::create_dir(&base).unwrap();
     let a = create(&base, "A", true).unwrap();
@@ -57,7 +67,35 @@ fn main() {
     transfer(&b.join("صور جميلة.txt"), &base, Operation::Trash, true);
     assert!(!b.join("صور جميلة.txt").exists());
     assert!(a.join("book 2.txt").exists());
-    println!("Copy, move, Trash and links passed");
+    let trashed = trash::list().unwrap();
+    assert_eq!(trashed.len(), 1);
+    let restored = b.join("صور جميلة.txt");
+    assert_eq!(trashed[0].original, Some(restored.clone()));
+    fs::write(&restored, b"new file").unwrap();
+    assert!(trash::finish(&trashed[0], true).is_err());
+    assert_eq!(fs::read_to_string(&restored).unwrap(), "new file");
+    transfer(&restored, &base, Operation::Trash, true);
+    assert_eq!(trash::list().unwrap().len(), 2);
+    trash::finish(&trashed[0], true).unwrap();
+    assert_eq!(fs::read_to_string(&restored).unwrap(), "original bytes");
+    assert!(trash::finish(&trashed[0], false).is_err());
+    let other_bin = trash::list().unwrap();
+    assert_eq!(other_bin.len(), 1);
+    trash::finish(&other_bin[0], false).unwrap();
+    assert!(trash::finish(&inspect(restored.clone()), false).is_err());
+    let test_link = b.join("test-link");
+    symlink(&restored, &test_link).unwrap();
+    transfer(&test_link, &base, Operation::Trash, true);
+    trash::finish(&trash::list().unwrap()[0], false).unwrap();
+    assert!(restored.is_file());
+    let test_dir = create(&b, "discard folder", true).unwrap();
+    fs::write(test_dir.join("file"), b"test").unwrap();
+    symlink(&a, test_dir.join("link")).unwrap();
+    transfer(&test_dir, &base, Operation::Trash, true);
+    trash::finish(&trash::list().unwrap()[0], false).unwrap();
+    assert!(a.join("book 2.txt").exists());
+    assert!(trash::list().unwrap().is_empty());
+    println!("Private Trash, duplicate names, restore, collisions, deletion and links passed");
 
     let media = create(&base, "Media", true).unwrap();
     for name in ["صورة جميلة.JpG", "sample.png", "photo.webp", "drawing.SVG"] {
@@ -102,5 +140,8 @@ fn main() {
     fs::write(&raw, b"native name").unwrap();
     transfer(&raw, &c, Operation::Copy, true);
     assert_eq!(fs::read(c.join(raw.file_name().unwrap())).unwrap(), b"native name".to_vec());
+    transfer(&raw, &base, Operation::Trash, true);
+    trash::finish(&trash::list().unwrap()[0], true).unwrap();
+    assert_eq!(fs::read(&raw).unwrap(), b"native name".to_vec());
     println!("Multi-buffer files, links, non-UTF-8 names, stale selections and cancellation passed");
 }

@@ -6,7 +6,7 @@ use crate::ui::*;
 use crate::disk::{z, text, clean, display};
 use std::os::unix::fs::MetadataExt;
 
-unsafe fn dialog(parent: P, title: &str) -> (P, P) {
+pub unsafe fn dialog(parent: P, title: &str) -> (P, P) {
     unsafe {
         let d = gtk_dialog_new();
         gtk_window_set_transient_for(d, parent);
@@ -38,7 +38,7 @@ unsafe fn paragraph(pane: P, message: &str) -> P {
     }
 }
 
-unsafe fn buttons(dialog: P, action: &str, danger: bool) {
+pub unsafe fn buttons(dialog: P, action: &str, danger: bool) {
     unsafe {
         gtk_dialog_add_button(dialog, c"Cancel".as_ptr(), -6);
         let ok = gtk_dialog_add_button(dialog, z(action).as_ptr(), -5);
@@ -120,6 +120,7 @@ impl App {
                         if name.starts_with('.') { self.hidden = true; }
                         self.clear_search();
                         self.refresh(&[path]);
+                        self.activity.record(format!("{}   ·   {}", if is_rename { "Renamed" } else { "Created" }, clean(&name)));
                         self.notify(if is_rename { "Renamed" } else { "Created" });
                         return;
                     }
@@ -138,13 +139,15 @@ impl App {
             tip(name, &clean(&item.name));
             pack(row, name, true);
             pack(pane, row, false);
-            let mut info = format!("{}\n\n{}", display(&item.path), item.kind);
+            let path = item.original.as_ref().unwrap_or(&item.path);
+            let mut info = format!("{}\n\n{}", display(path), item.kind);
+            if item.original.is_some() { info.push_str(&format!("\nDeleted   {}", disk::date(item.deleted))); }
             if !item.dir { info.push_str(&format!("   ·   {} ({} bytes)", disk::bytes(item.size), item.size)); }
             if item.valid { info.push_str(&format!("\nModified   {}", disk::date(item.modified))); }
-            if let Ok(m) = std::fs::symlink_metadata(&item.path) {
+            if item.path.is_absolute() { if let Ok(m) = std::fs::symlink_metadata(&item.path) {
                 info.push_str(&format!("\nPermissions   {:o}", m.mode() & 0o7777));
-            }
-            if item.link {
+            } }
+            if item.link && item.path.is_absolute() {
                 if let Ok(target) = std::fs::read_link(&item.path) {
                     info.push_str(&format!("\nLink target   {}", display(&target)));
                 }
@@ -156,7 +159,7 @@ impl App {
             gtk_widget_show_all(dialog);
             let result = gtk_dialog_run(dialog);
             gtk_widget_destroy(dialog);
-            if result == 1 { self.copy_text(&display(&item.path)); }
+            if result == 1 { self.copy_text(&display(path)); }
         }
     }
 
@@ -202,6 +205,9 @@ impl App {
                 ("Alt+Home", "Home folder"),
                 ("Ctrl+L", "Enter a path"),
                 ("Ctrl+F", "Find in folder"),
+                ("Ctrl+Shift+F", "Search subfolders"),
+                ("Ctrl+Enter", "Show in folder"),
+                ("Ctrl+, / F9", "Appearance / sidebar"),
                 ("Ctrl+H", "Show hidden files"),
                 ("Ctrl+1 / 2", "List / grid"),
                 ("Ctrl+wheel", "Resize file icons"),
@@ -218,6 +224,8 @@ impl App {
                 ("Ctrl+Shift+N", "New folder"),
                 ("Ctrl+A", "Select all"),
                 ("Ctrl+C / X / V", "Copy / cut / paste"),
+                ("Ctrl+drag", "Copy to a folder"),
+                ("F6 / F7", "Move / copy to folder"),
                 ("Ctrl+Shift+C", "Copy path"),
                 ("F2", "Rename"),
                 ("Space", "Properties"),
@@ -235,6 +243,79 @@ impl App {
             gtk_widget_show_all(dialog);
             gtk_dialog_run(dialog);
             gtk_widget_destroy(dialog);
+        }
+    }
+}
+
+impl App {
+    pub fn confirm_purge(&self, items: &[Item], all: bool) -> bool {
+        let prompt = if items.len() == 1 {
+            format!("Permanently delete “{}”? This cannot be undone.", clean(&items[0].name))
+        } else { format!("Permanently delete {} items from Rattle Files Trash? This cannot be undone.", items.len()) };
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, if all { "Empty Trash" } else { "Delete forever" });
+            paragraph(pane, &prompt);
+            buttons(dialog, "Delete forever", true);
+            gtk_widget_show_all(dialog);
+            let yes = gtk_dialog_run(dialog) == -5;
+            gtk_widget_destroy(dialog);
+            yes
+        }
+    }
+
+    pub fn server_dialog(&mut self) {
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, "Connect to server");
+            paragraph(pane, "Enter a network address such as smb://server/share or sftp://user@server. Use the sign-in prompt for passwords.");
+            let entry = gtk_entry_new();
+            gtk_entry_set_placeholder_text(entry, c"smb://server/share".as_ptr());
+            gtk_entry_set_activates_default(entry, 1);
+            pack(pane, entry, false);
+            let warning = paragraph(pane, "Check the server address and remove any password.");
+            class(warning, "danger", true);
+            buttons(dialog, "Connect", false);
+            gtk_widget_show_all(dialog);
+            gtk_widget_hide(warning);
+            gtk_widget_grab_focus(entry);
+            while gtk_dialog_run(dialog) == -5 {
+                let address = text(gtk_entry_get_text(entry));
+                if crate::network::valid(address.trim()) {
+                    gtk_widget_destroy(dialog);
+                    self.connect_server(address.trim());
+                    return;
+                }
+                gtk_widget_show(warning);
+            }
+            gtk_widget_destroy(dialog);
+        }
+    }
+}
+
+impl App {
+    pub fn send_to(&mut self, moving: bool) {
+        use std::ffi::{CStr, OsStr};
+        use std::path::PathBuf;
+        let items = self.chosen();
+        if items.is_empty() || self.job.is_some() || special(&self.cwd) { return; }
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, if moving { "Move to folder" } else { "Copy to folder" });
+            gtk_window_set_default_size(dialog, 725, 480);
+            let widget = gtk_file_chooser_widget_new(2);
+            gtk_file_chooser_set_current_folder(widget, disk::path_z(&self.cwd).as_ptr());
+            pack(pane, widget, true);
+            buttons(dialog, if moving { "Move here" } else { "Copy here" }, false);
+            gtk_widget_show_all(dialog);
+            let raw = if gtk_dialog_run(dialog) == -5 { gtk_file_chooser_get_filename(widget) } else { nil() };
+            gtk_widget_destroy(dialog);
+            if raw.is_null() { return; }
+            let target = PathBuf::from(OsStr::from_bytes(CStr::from_ptr(raw as S).to_bytes()));
+            g_free(raw);
+            let Ok(path) = std::fs::canonicalize(&target) else { self.notify("Folder unavailable"); return; };
+            if !path.is_dir() || crate::trash::contains(&path) || items.iter().any(|i| i.dir && !i.link && path.starts_with(&i.path)) {
+                self.notify("Choose another destination folder.");
+                return;
+            }
+            self.start_transfer(items, path, if moving { crate::Operation::Move } else { crate::Operation::Copy });
         }
     }
 }
