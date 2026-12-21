@@ -231,6 +231,7 @@ impl App {
                 ("F2", "Rename"),
                 ("Space", "Properties"),
                 ("Delete", "Move to Trash"),
+                ("Shift+Delete", "Delete permanently"),
             ]);
             shortcut_group(right, "MEDIA VIEWER", &[
                 ("Page Up / Down", "Previous / next"),
@@ -249,15 +250,26 @@ impl App {
 }
 
 impl App {
-    pub fn confirm_purge(&self, items: &[Item], all: bool) -> bool {
+    pub fn confirm_purge(&mut self, items: &[Item], all: bool) -> bool {
         let prompt = if items.len() == 1 {
             format!("Permanently delete “{}”? This cannot be undone.", clean(&items[0].name))
-        } else { format!("Permanently delete {} items from Rattle Files Trash? This cannot be undone.", items.len()) };
+        } else { format!("Permanently delete {} selected items? This cannot be undone.", items.len()) };
         unsafe {
             let (dialog, pane) = dialog(self.ui.win, if all { "Empty Trash" } else { "Delete forever" });
             paragraph(pane, &prompt);
-            buttons(dialog, "Delete forever", true);
+            gtk_dialog_add_button(dialog, c"Cancel".as_ptr(), -6);
+            let delete = gtk_dialog_add_button(dialog, c"Delete forever".as_ptr(), -5);
+            class(delete, "action", true);
+            class(delete, "destructive-action", true);
+            gtk_dialog_set_default_response(dialog, -5);
+            let held = std::ptr::from_mut(&mut self.delete_held) as P;
+            hook_event(dialog, c"key-release-event".as_ptr(), purge_key_release, held, nil(), 0);
             gtk_widget_show_all(dialog);
+            gtk_widget_grab_focus(delete);
+            let args = [c"/usr/bin/canberra-gtk-play".as_ptr(), c"--id=dialog-warning".as_ptr(), std::ptr::null::<i8>()];
+            let sound = g_subprocess_newv(args.as_ptr(), 40, std::ptr::null_mut::<*mut GError>());
+            if sound.is_null() { gtk_widget_error_bell(dialog); }
+            else { g_object_unref(sound); }
             let yes = gtk_dialog_run(dialog) == -5;
             gtk_widget_destroy(dialog);
             yes
@@ -319,4 +331,13 @@ impl App {
             self.start_transfer(items, path, if moving { crate::Operation::Move } else { crate::Operation::Copy });
         }
     }
+}
+
+extern "C" fn purge_key_release(_widget: P, event: P, held: P) -> i32 {
+    unsafe {
+        let mut code = 0;
+        gdk_event_get_keyval(event, &mut code);
+        if code == 0xffff || code == 0xff9f { *(held as *mut bool) = false; }
+    }
+    0
 }

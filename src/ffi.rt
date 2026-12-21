@@ -389,6 +389,7 @@ unsafe extern "C" {
     pub fn gdk_keymap_get_modifier_state(keymap: P) -> u32;
     pub fn gdk_event_get_event_type(event: P) -> i32;
     pub fn gtk_widget_get_display(widget: P) -> P;
+    pub fn gtk_widget_error_bell(widget: P);
     pub fn gtk_widget_translate_coordinates(source: P, destination: P, x: i32, y: i32, dx: *mut i32, dy: *mut i32) -> i32;
     pub fn gtk_tree_view_get_dest_row_at_pos(view: P, x: i32, y: i32, path: *mut P, pos: *mut i32) -> i32;
     pub fn gtk_tree_view_get_background_area(view: P, path: P, column: P, rect: *mut Rect);

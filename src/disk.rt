@@ -249,7 +249,7 @@ pub fn launch(path: &Path) -> Result<(), String> {
 
 // Work on a separate thread so the window stays usable during large transfers.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Operation { Copy, Move, Trash, Restore, Purge, Extract, Install, Rpm }
+pub enum Operation { Copy, Move, Trash, Restore, Purge, Delete, Extract, Install, Rpm }
 
 #[derive(Drop)]
 pub struct Progress {
@@ -415,6 +415,40 @@ pub fn perform(item: &Item, base: &Path, op: Operation, progress: &Job) -> Resul
         Operation::Rpm => { crate::packages::install_rpm(item)?; Ok(None) }
         Operation::Restore => crate::trash::finish(item, true),
         Operation::Purge => crate::trash::finish(item, false),
+        Operation::Delete => {
+            let path = &item.path;
+            let trash = crate::trash::root();
+            if !path.is_absolute() || path.file_name().is_none()
+                || base.starts_with(path) || trash.starts_with(path) || crate::trash::contains(path) {
+                return Err("This location cannot be permanently deleted.".to_string());
+            }
+            if item.dir && !item.link {
+                // Do not recurse into mounted filesystems, including bind mounts.
+                let mounts = fs::read_to_string("/proc/self/mountinfo").map_err(|e| e.to_string())?;
+                for line in mounts.lines() {
+                    if let Some(raw) = line.split(' ').nth(4) {
+                        let mut p = Vec::new();
+                        let mut i = 0;
+                        let bytes = raw.as_bytes();
+                        while i < bytes.len() {
+                            if bytes[i] == b'\\' && i + 3 < bytes.len()
+                                && bytes[i+1..i+4].iter().all(|b| *b >= b'0' && *b <= b'7') {
+                                p.push((bytes[i+1]-b'0')*64 + (bytes[i+2]-b'0')*8 + bytes[i+3]-b'0');
+                                i += 4;
+                            } else { p.push(bytes[i]); i += 1; }
+                        }
+                        if Path::new(std::ffi::OsStr::from_bytes(&p)).starts_with(path) {
+                            return Err("The folder contains a mount point. Unmount it before deleting.".to_string());
+                        }
+                    }
+                }
+                unchanged(item)?;
+                fs::remove_dir_all(path).map_err(|e| e.to_string())?;
+            } else {
+                fs::remove_file(path).map_err(|e| e.to_string())?;
+            }
+            Ok(None)
+        }
         Operation::Move => {
             let name = item.path.file_name().ok_or("This location cannot be moved.".to_string())?;
             let dest = base.join(name);

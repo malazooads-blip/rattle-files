@@ -11,7 +11,7 @@ impl App {
         let bin = in_trash(&self.cwd);
         if special(&self.cwd) && matches!(id, CUT | PASTE | RENAME | NEW_FOLDER | NEW_FILE | UP) { return; }
         if (bin || in_network(&self.cwd)) && id == COPY { return; }
-        if !bin && special(&self.cwd) && id == TRASH { return; }
+        if !bin && special(&self.cwd) && matches!(id, TRASH | PURGE) { return; }
         if (self.job.is_some() || self.connection.is_some()) && matches!(id, CUT | PASTE | RENAME | TRASH | NEW_FOLDER | NEW_FILE | RESTORE | PURGE | EMPTY_TRASH | CONNECT) {
             self.notify("Wait for the current operation to finish.");
             return;
@@ -134,6 +134,12 @@ impl App {
                     self.start_job(items, Operation::Purge);
                 }
             }
+            PURGE => {
+                let items = self.chosen();
+                if !items.is_empty() && self.confirm_purge(&items, false) {
+                    self.start_job(items, Operation::Delete);
+                }
+            }
             TRASH => {
                 let items = self.chosen();
                 if !items.is_empty() && self.confirm_trash(&items) { self.start_job(items, Operation::Trash); }
@@ -172,7 +178,10 @@ impl App {
             MORE => self.menu(nil(), false),
             _ => {
                 if id >= CRUMB {
-                    if let Some(path) = self.ui.trail.get(id - CRUMB).cloned() { self.browse(&path, id); }
+                    if let Some(path) = self.ui.trail.get(id - CRUMB).cloned() {
+                        if path == self.cwd { self.action(LOCATION); }
+                        else { self.browse(&path, id); }
+                    }
                 } else if id >= PLACE {
                     if let Some((path, _)) = self.ui.places.get(id - PLACE).cloned() {
                         if !special(&path) && path.is_file() {
@@ -226,7 +235,7 @@ impl App {
                 Operation::Rpm => "Installing RPM",
                 Operation::Trash => "Moving to Trash",
                 Operation::Restore => "Restoring",
-                Operation::Purge => "Deleting permanently",
+                Operation::Purge | Operation::Delete => "Deleting permanently",
             };
             if !state.finished {
                 let size = if state.bytes > 0 { format!("   ·   {}", disk::bytes(state.bytes)) } else { String::new() };
@@ -243,7 +252,7 @@ impl App {
                     Operation::Rpm => "RPM installed",
                     Operation::Trash => "Moved to Trash",
                     Operation::Restore => "Restored",
-                    Operation::Purge => "Deleted",
+                    Operation::Purge | Operation::Delete => "Deleted",
                 };
                 format!("{}   ·   {} {}", done, state.completed, if state.completed == 1 { "item" } else { "items" })
             };
@@ -255,7 +264,7 @@ impl App {
             self.job = None;
             let here = state.written.iter().any(|p| p.parent() == Some(self.cwd.as_path()));
             if here { self.clear_search(); }
-            if here || matches!(self.operation, Operation::Move | Operation::Trash | Operation::Restore | Operation::Purge) { self.refresh(&state.written); }
+            if here || matches!(self.operation, Operation::Move | Operation::Trash | Operation::Restore | Operation::Purge | Operation::Delete) { self.refresh(&state.written); }
             else { self.status(); }
             if !state.errors.is_empty() && !state.cancel {
                 let messages = &state.errors[..state.errors.len().min(5)];
@@ -459,6 +468,12 @@ impl App {
                     return 1;
                 }
                 return 0;
+            }
+            if self.delete_held && (code == 0xffff || code == 0xff9f) { return 1; }
+            if shift && !ctrl && !alt && (code == 0xffff || code == 0xff9f) {
+                self.delete_held = true;
+                self.action(PURGE);
+                return 1;
             }
             let command = if ctrl {
                 match code {
