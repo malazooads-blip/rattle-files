@@ -72,7 +72,7 @@ test -f "$HOME/Desktop/Archive/Two.txt"
 echo 'List, grid, multiple files, Ctrl, Escape and Desktop passed'
 drag 310 186 84 543
 dialog=$(xdotool search --onlyvisible --sync --name '^Move to Trash$' |head -1)
-xdotool windowfocus "$dialog" key Tab key Return
+xdotool windowfocus "$dialog" key Return
 sleep .68
 test ! -d Basket
 test -f "$XDG_DATA_HOME"/rattle-files/Trash/item-*/files/Basket/One.txt

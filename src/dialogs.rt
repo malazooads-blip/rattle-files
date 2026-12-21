@@ -38,13 +38,14 @@ unsafe fn paragraph(pane: P, message: &str) -> P {
     }
 }
 
-pub unsafe fn buttons(dialog: P, action: &str, danger: bool) {
+pub unsafe fn buttons(dialog: P, action: &str, danger: bool) -> P {
     unsafe {
         gtk_dialog_add_button(dialog, c"Cancel".as_ptr(), -6);
         let ok = gtk_dialog_add_button(dialog, z(action).as_ptr(), -5);
         class(ok, "action", true);
         if danger { class(ok, "destructive-action", true); }
-        gtk_dialog_set_default_response(dialog, if danger { -6 } else { -5 });
+        gtk_dialog_set_default_response(dialog, -5);
+        ok
     }
 }
 
@@ -70,8 +71,9 @@ impl App {
         unsafe {
             let (dialog, pane) = dialog(self.ui.win, "Move to Trash");
             paragraph(pane, &prompt);
-            buttons(dialog, "Move to Trash", true);
+            let move_to_trash = buttons(dialog, "Move to Trash", true);
             gtk_widget_show_all(dialog);
+            gtk_widget_grab_focus(move_to_trash);
             let yes = gtk_dialog_run(dialog) == -5;
             gtk_widget_destroy(dialog);
             yes
@@ -257,11 +259,7 @@ impl App {
         unsafe {
             let (dialog, pane) = dialog(self.ui.win, if all { "Empty Trash" } else { "Delete forever" });
             paragraph(pane, &prompt);
-            gtk_dialog_add_button(dialog, c"Cancel".as_ptr(), -6);
-            let delete = gtk_dialog_add_button(dialog, c"Delete forever".as_ptr(), -5);
-            class(delete, "action", true);
-            class(delete, "destructive-action", true);
-            gtk_dialog_set_default_response(dialog, -5);
+            let delete = buttons(dialog, "Delete forever", true);
             let held = std::ptr::from_mut(&mut self.delete_held) as P;
             hook_event(dialog, c"key-release-event".as_ptr(), purge_key_release, held, nil(), 0);
             gtk_widget_show_all(dialog);
