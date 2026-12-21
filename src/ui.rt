@@ -477,6 +477,7 @@ pub unsafe fn build(data: P, home: &Path, art: P, settings: &crate::settings::Se
         pack(zoom, scale, false);
         let larger = tool(zoom, "zoom-in-symbolic", "Larger icons  ·  Ctrl+scroll up", LARGER, data);
         hook_event(win, c"key-press-event".as_ptr(), crate::key, data, nil(), 0);
+        hook_event(win, c"key-release-event".as_ptr(), crate::delete_release, data, nil(), 0);
         hook_event(win, c"delete-event".as_ptr(), crate::close, data, nil(), 0);
         Ui { css, dark, side, insights, details, progress, largest, win, back, forward, up, crumbs, location, lookup, recursive, find, more, title, count,
             new_folder, server, restore, purge, empty_trash, empty_icon, list, grid, tools, cut, rename, trash, info, paste, pages, rows,
