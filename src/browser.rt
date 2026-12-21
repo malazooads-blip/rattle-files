@@ -50,6 +50,7 @@ impl App {
             gtk_widget_set_visible(self.ui.lookup, if id == FIND { 1 } else { 0 });
             gtk_widget_set_visible(self.ui.recursive, (id == FIND && !special(&self.cwd)) as i32);
             class(self.ui.recursive, "active", self.search.deep);
+            gtk_entry_set_placeholder_text(self.ui.lookup, if self.search.deep { c"Search files and folders, including hidden items".as_ptr() } else { c"Filter this folder".as_ptr() });
             class(self.ui.find, "active", id == FIND);
             if id == LOCATION {
                 let mut address = display(&self.cwd);
@@ -69,7 +70,8 @@ impl App {
     pub fn clear_search(&mut self) {
         if self.search.deep {
             let folder = self.cwd.as_path();
-            self.files.retain(|i| i.path.parent() == Some(folder));
+            let hidden = self.hidden;
+            self.files.retain(|i| i.path.parent() == Some(folder) && (hidden || !i.name.starts_with('.')));
         }
         self.search.cancel();
         self.search.deep = false;
@@ -369,7 +371,8 @@ impl App {
         self.search.cancel();
         if self.search.deep {
             let folder = self.cwd.as_path();
-            self.files.retain(|i| i.path.parent() == Some(folder));
+            let hidden = self.hidden;
+            self.files.retain(|i| i.path.parent() == Some(folder) && (hidden || !i.name.starts_with('.')));
         }
         let now = unsafe { g_get_monotonic_time() };
         if self.search.deep && !self.filter.is_empty() { self.search.due = now + 90000; }
@@ -423,6 +426,7 @@ impl App {
         if items.len() != 1 || special(&self.cwd) { return; }
         let path = &items[0].path;
         if let Some(parent) = path.parent() {
+            if disk::basename(path).starts_with('.') { self.hidden = true; }
             self.browse(parent, OPEN);
             if self.cwd == parent { self.render(&[path.clone()]); self.focus(); }
         }

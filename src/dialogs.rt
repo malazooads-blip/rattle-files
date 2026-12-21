@@ -204,8 +204,8 @@ impl App {
                 ("Alt+↑", "Parent folder"),
                 ("Alt+Home", "Home folder"),
                 ("Ctrl+L", "Enter a path"),
-                ("Ctrl+F", "Find in folder"),
-                ("Ctrl+Shift+F", "Search subfolders"),
+                ("Ctrl+F", "Search all names"),
+                ("Ctrl+Shift+F", "Toggle subfolders"),
                 ("Ctrl+Enter", "Show in folder"),
                 ("Ctrl+, / F9", "Appearance / sidebar"),
                 ("Ctrl+H", "Show hidden files"),
@@ -221,6 +221,7 @@ impl App {
             ]);
             shortcut_group(right, "FILES", &[
                 ("Ctrl+N", "New file"),
+                ("Ctrl+D", "Pin to Places"),
                 ("Ctrl+Shift+N", "New folder"),
                 ("Ctrl+A", "Select all"),
                 ("Ctrl+C / X / V", "Copy / cut / paste"),

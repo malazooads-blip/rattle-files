@@ -16,7 +16,7 @@ A native Linux file manager with a built-in photo and video viewer. The applicat
 
 اسحب الملفات إلى مجلد أو إلى سطح المكتب أو إلى منطقة رفع الملفات في المتصفح. اضغط **Ctrl** أثناء السحب للنسخ. افتح **Network** للوصول إلى المجلدات المشتركة. تعرض **Trash** فقط ما حذفته من Rattle Files منذ الإصدار 1.2، ويمكن استعادته بزر **Restore**.
 
-استخدم **Ctrl+L** ثم ابدأ كتابة المسار لرؤية الاقتراحات، و**Tab** للإكمال. يبحث **Ctrl+F** في المجلد الحالي و**Ctrl+Shift+F** داخل المجلدات الفرعية. افتح **Appearance** من الشريط العلوي لتخصيص الألوان وكثافة العرض. اضغط بزر الفأرة الأيمن على ملف AppImage أو RPM لإظهار الخيارات المتاحة.
+استخدم **Ctrl+L** ثم ابدأ كتابة المسار لرؤية الاقتراحات، و**Tab** للإكمال. يبحث **Ctrl+F** في أسماء الملفات والمجلدات، بما فيها المخفية والمتجاهلة داخل المجلدات الفرعية. اضغط **Ctrl+Shift+F** لتبديل نطاق البحث. ثبّت الملفات والمجلدات عبر **Ctrl+D** واضغط بزر الفأرة الأيمن على الاختصار لترتيبه أو إزالته. افتح **Appearance** من الشريط العلوي لتخصيص الألوان وكثافة العرض. اضغط بزر الفأرة الأيمن على ملف AppImage أو RPM لإظهار الخيارات المتاحة.
 
 ## Run or install
 
@@ -43,7 +43,9 @@ The desktop or destination application controls drops outside Rattle Files. Drag
 
 ## Search, appearance and activity
 
-Press **Ctrl+L** and type a path. Matching folders appear as you type. **Tab** completes a name and **Enter** opens the path. Both absolute paths and `~/` work. Type **Ctrl+F** to filter names in memory. **Ctrl+Shift+F** toggles background search in subfolders. The worker skips symbolic links to directories and stops after 2,000 additional matches. Narrow the query to see more relevant results. The list shows the containing folder for nested results. **Ctrl+Enter** reveals the selected file in its folder.
+Select files or folders and press **Ctrl+D** or choose **Pin to Places**. With no selection this pins the current folder. Right-click a shortcut to reorder or remove it without touching the original. The main menu can restore default places while keeping custom items. The ordered list lives in `$XDG_CONFIG_HOME/rattle-files/places`.
+
+Press **Ctrl+L** and type a path. Matching folders appear as you type. **Tab** completes a name and **Enter** opens the path. Both absolute paths and `~/` work. Press **Ctrl+F** to search names recursively, including dotfiles and ignored folders. The Rattle worker matches a case-insensitive literal substring without invoking fd or reading ignore rules. **Ctrl+Shift+F** toggles background search in subfolders. The worker skips symbolic links to directories and stops after 2,000 additional matches. Narrow the query to see more relevant results. The list shows the containing folder for nested results. **Ctrl+Enter** reveals the selected file in its folder.
 
 The insights bar summarizes visible files or the selection. Directory contents are excluded from the byte total. Use **Largest file** to select the largest regular file. Copies show progress and throughput, with an estimated time remaining when the total size is known. The history button shows up to 12 recent operations for the current window, kept in memory.
 
@@ -72,7 +74,7 @@ Pass a folder or a media file on the command line, or double-click to open it. C
 | --- | --- |
 | Alt+Left, Alt+Right, Alt+Up, Alt+Home | Back, forward, parent, home |
 | Ctrl+L, Tab | Enter a path and complete a folder name |
-| Ctrl+F, Ctrl+Shift+F | Filter this folder or search subfolders |
+| Ctrl+F, Ctrl+Shift+F | Search all names or toggle subfolders |
 | Ctrl+Enter | Reveal a result in its containing folder |
 | F6, F7 | Move or copy to a folder using a destination picker |
 | Ctrl+comma, F9 | Appearance, toggle sidebar |
@@ -126,6 +128,6 @@ The default build uses whole-program `-O3`. Use `OPTIMIZE=0 ./build.sh` for a ba
 
 To exercise the GUI, run `./test-previews.sh` after building. It uses Xvfb, xdotool, FFmpeg and ImageMagick 7 to generate a WebM clip and a portrait, verify their thumbnails and check Ctrl+wheel in both views. The test only uses synthetic media and a temporary home.
 
-Run `./test-desktop.sh` to exercise drag and drop, private Trash, a simulated mounted share, path completion and search in a temporary Xvfb session. Run `./benchmark.sh` to time nested name search and the copy and rename of a 128 MiB synthetic file. The benchmark compares the copies and cleans up its temporary folder. Set `TMPDIR` to test a particular filesystem.
+Run `./test-places.sh` to check pinning, reordering, removal and hidden results. Run `./test-desktop.sh` to exercise drag and drop, private Trash, a simulated mounted share, path completion and search in a temporary Xvfb session. Run `./benchmark.sh` to time nested name search and the copy and rename of a 128 MiB synthetic file. The benchmark compares the copies and cleans up its temporary folder. Set `TMPDIR` to test a particular filesystem.
 
 See the [Rattle FFI documentation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/backend/abi/ffi/README.md) and [third-party notices](NOTICES.txt).

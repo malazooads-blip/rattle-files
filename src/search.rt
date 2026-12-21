@@ -22,7 +22,7 @@ pub struct Results {
 
 pub type Job = Arc<Mutex<Results>>;
 
-pub fn start(base: PathBuf, query: String, hidden: bool) -> Job {
+pub fn start(base: PathBuf, query: String, root_shows_hidden: bool) -> Job {
     let job = Arc::new(Mutex::new(Results {
         found: Vec::new(), seen: 0, skipped: 0, finished: false, cancelled: false, limited: false, elapsed: 0,
     }));
@@ -41,7 +41,7 @@ pub fn start(base: PathBuf, query: String, hidden: bool) -> Job {
             for entry in entries {
                 let Ok(entry) = entry else { skipped += 1; continue; };
                 let name = entry.file_name();
-                if !hidden && name.as_bytes().starts_with(b".") { continue; }
+                let missing = !root_shows_hidden && name.as_bytes().starts_with(b".");
                 seen += 1;
                 if seen % 256 == 0 {
                     let now = unsafe { g_get_monotonic_time() };
@@ -58,7 +58,7 @@ pub fn start(base: PathBuf, query: String, hidden: bool) -> Job {
                     if path == bin || matches!(path.to_str(), Some("/dev") | Some("/proc") | Some("/sys")) { continue; }
                     dirs.push(path);
                 }
-                if nested && name.to_string_lossy().to_lowercase().contains(query.as_str()) {
+                if (nested || missing) && name.to_string_lossy().to_lowercase().contains(query.as_str()) {
                     batch.push(disk::inspect(entry.path()));
                     count += 1;
                     if count >= LIMIT { break 'folders; }

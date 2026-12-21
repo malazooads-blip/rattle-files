@@ -1,0 +1,152 @@
+//! User shortcuts. Paths are separated by NUL so any local filename works.
+use crate::{App, disk, dispatch, settings};
+use crate::ffi::*;
+use crate::ui::*;
+use crate::disk::{display, clean, text, z};
+use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::fs;
+
+fn defaults(home: &Path) -> Vec<(PathBuf, String, String)> {
+    let mut list = Vec::new();
+    unsafe {
+        let shortcuts = [
+            (-1, "Home", "user-home-symbolic"),
+            (0, "Desktop", "user-desktop-symbolic"),
+            (2, "Downloads", "folder-download-symbolic"),
+            (1, "Documents", "folder-documents-symbolic"),
+            (4, "Pictures", "folder-pictures-symbolic"),
+            (3, "Music", "folder-music-symbolic"),
+            (7, "Videos", "folder-videos-symbolic"),
+        ];
+        for &(index, name, icon) in &shortcuts {
+            let path = if index == -1 { home.to_path_buf() }
+                else {
+                    let custom = g_get_user_special_dir(index);
+                    if custom.is_null() { home.join(name) } else { PathBuf::from(text(custom)) }
+                };
+            if index >= 0 && (path == home || !path.is_dir()) { continue; }
+            list.push((path, name.to_string(), icon.to_string()));
+        }
+    }
+    list
+}
+
+fn load(home: &Path) -> Vec<PathBuf> {
+    match fs::read(settings::config_dir().join("places")) {
+        Ok(bytes) => bytes.split(|b| *b == 0).map(|b| PathBuf::from(OsStr::from_bytes(b)))
+            .filter(|p| p.is_absolute()).take(9800).collect(),
+        Err(_) => defaults(home).into_iter().map(|v| v.0).collect(),
+    }
+}
+
+fn save(paths: &[PathBuf]) -> Result<(), String> {
+    let folder = settings::config_dir();
+    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let mut bytes = vec![0u8];
+    for p in paths {
+        bytes.extend_from_slice(p.as_os_str().as_bytes());
+        bytes.push(0);
+    }
+    let file = disk::path_z(&folder.join("places"));
+    unsafe {
+        let mut err = std::ptr::null_mut::<GError>();
+        if g_file_set_contents(file.as_ptr(), bytes.as_ptr() as S, bytes.len() as isize, &mut err) == 0 {
+            return Err(disk::gio_error(err));
+        }
+    }
+    Ok(())
+}
+
+pub unsafe fn populate(links: P, data: P, home: &Path) -> Vec<(PathBuf, P)> {
+    unsafe {
+        section(links, "PLACES");
+        let mut places = Vec::new();
+        let standard = defaults(home);
+        for path in load(home) {
+            let dir = path.is_dir();
+            let mut caption = clean(&disk::basename(&path));
+            let mut icon = if dir { "folder-symbolic" } else { "text-x-generic-symbolic" };
+            for (p, name, glyph) in &standard {
+                if *p == path { caption = name.clone(); icon = glyph.as_str(); break; }
+            }
+            let w = button(icon, &caption, &display(&path), "place", PLACE + places.len(), data);
+            if dir { crate::drag::destination(w, data); }
+            hook_event(w, c"button-press-event".as_ptr(), context, data, nil(), 0);
+            pack(links, w, false);
+            places.push((path, w));
+        }
+        section(links, "COMPUTER");
+        for &(uri, name, icon, hint) in &[
+            ("/", "File System", "drive-harddisk-symbolic", "/"),
+            (crate::network::URI, "Network", "network-workgroup-symbolic", "Network shares and servers"),
+            (crate::trash::URI, "Trash", "user-trash-symbolic", "Files deleted in Rattle Files"),
+        ] {
+            let w = button(icon, name, hint, "place", PLACE + places.len(), data);
+            if uri != crate::network::URI { crate::drag::destination(w, data); }
+            pack(links, w, false);
+            places.push((PathBuf::from(uri), w));
+        }
+        places
+    }
+}
+
+extern "C" fn context(w: P, event: P, data: P) -> i32 {
+    unsafe {
+        let mut key = 0;
+        gdk_event_get_button(event, &mut key);
+        if key != 3 { return 0; }
+        dispatch(data, |app| {
+            let index = g_object_get_data(w, c"rattle-command".as_ptr()) as usize - PLACE;
+            let menu = gtk_menu_new();
+            gtk_menu_attach_to_widget(menu, app.ui.win, nil());
+            for (id, name) in [(20000, "Move up"), (30000, "Move down"), (40000, "Remove from Places")] {
+                if (id == 20000 && index == 0) || (id == 30000 && index + 4 >= app.ui.places.len()) { continue; }
+                let line = gtk_menu_item_new_with_label(z(name).as_ptr());
+                connect(line, "activate", id + index, data);
+                gtk_menu_shell_append(menu, line);
+            }
+            hook(menu, c"selection-done".as_ptr(), crate::actions::dispose_menu, nil(), nil(), 0);
+            gtk_widget_show_all(menu);
+            gtk_menu_popup_at_pointer(menu, event);
+            1
+        })
+    }
+}
+
+impl App {
+    pub fn edit_places(&mut self, id: usize) {
+        let mut paths = load(&self.home);
+        if id == PIN {
+            if special(&self.cwd) { return; }
+            let mut picks = self.paths();
+            if picks.is_empty() { picks.push(self.cwd.clone()); }
+            for p in picks {
+                if !paths.contains(&p) && paths.len() < 9800 { paths.push(p); }
+            }
+        } else if id == RESET_PLACES {
+            let mut standard: Vec<PathBuf> = defaults(&self.home).into_iter().map(|v| v.0).collect();
+            for p in paths { if !standard.contains(&p) { standard.push(p); } }
+            paths = standard;
+        } else {
+            let Some((target, _)) = self.ui.places.get(id % 10000) else { return; };
+            if let Some(i) = paths.iter().position(|p| p == target) {
+                if id < 30000 && i > 0 { paths.swap(i, i-1); }
+                else if id >= 30000 && id < 40000 && i+1 < paths.len() { paths.swap(i, i+1); }
+                else if id >= 40000 { paths.remove(i); }
+            }
+        }
+        if let Err(e) = save(&paths) { self.error("Cannot save Places", &e); return; }
+        unsafe {
+            let links = self.ui.links;
+            let list = gtk_container_get_children(links);
+            let mut node = list;
+            while !node.is_null() { gtk_widget_destroy((*node).data); node = (*node).next; }
+            g_list_free(list);
+            self.ui.places = populate(links, self.data, &self.home);
+            gtk_widget_show_all(links);
+            self.ui.path_bar(&self.cwd, &self.home, self.data);
+        }
+        self.notify("Places updated");
+    }
+}

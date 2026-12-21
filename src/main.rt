@@ -4,6 +4,7 @@ mod disk;
 mod trash;
 mod network;
 mod search;
+mod places;
 mod packages;
 mod ffi;
 mod theme;

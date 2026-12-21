@@ -18,14 +18,13 @@ impl App {
         }
         match id {
             SELECTION => self.status(),
+            PIN | RESET_PLACES => self.edit_places(id),
+            20000..=49999 => self.edit_places(id),
             APPEARANCE => self.appearance(),
             REVEAL => self.reveal(),
             MOVE_TO | COPY_TO => self.send_to(id == MOVE_TO),
             RECURSIVE if !special(&self.cwd) => {
-                if self.search.deep {
-                    let folder = self.cwd.as_path();
-                    self.files.retain(|i| i.path.parent() == Some(folder));
-                }
+                if self.search.deep { self.search.cancel(); self.search.deep = false; self.editing(FIND); self.refresh(&[]); return; }
                 self.search.deep = !self.search.deep;
                 self.editing(FIND);
                 self.change_search();
@@ -67,7 +66,7 @@ impl App {
                 if unsafe { gtk_widget_get_visible(self.ui.lookup) } != 0 {
                     self.clear_search();
                     self.render(&[]);
-                } else { self.editing(FIND); }
+                } else { self.search.deep = !special(&self.cwd); self.editing(FIND); self.change_search(); }
             }
             FILTER => {
                 let input = unsafe { text(gtk_entry_get_text(self.ui.lookup)) }.to_lowercase();
@@ -175,7 +174,13 @@ impl App {
                 if id >= CRUMB {
                     if let Some(path) = self.ui.trail.get(id - CRUMB).cloned() { self.browse(&path, id); }
                 } else if id >= PLACE {
-                    if let Some((path, _)) = self.ui.places.get(id - PLACE).cloned() { self.browse(&path, id); }
+                    if let Some((path, _)) = self.ui.places.get(id - PLACE).cloned() {
+                        if !special(&path) && path.is_file() {
+                            let item = disk::inspect(path);
+                            if crate::media::supported(&item) { self.locate(&item.path, id); }
+                            else if let Err(err) = disk::launch(&item.path) { self.error("Unable to open", &err); }
+                        } else { self.browse(&path, id); }
+                    }
                 } else if id >= SORT && id < SORT + 4 {
                     let selected = self.paths();
                     let field = (id - SORT) as i32;
@@ -318,6 +323,7 @@ impl App {
                             }
                         }
                     }
+                    actions.push((PIN, "Pin to Places"));
                     if self.search.deep && n == 1 { actions.push((REVEAL, "Show in folder")); }
                     actions.push((MOVE_TO, "Move to folder…"));
                     actions.push((COPY_TO, "Copy to folder…"));
@@ -332,7 +338,7 @@ impl App {
                 if !self.clip.is_empty() || gtk_clipboard_wait_is_uris_available(clipboard::board()) != 0 { actions.push((PASTE, "Paste here")); }
                 actions.push((NEW_FOLDER, "New folder…"));
                 actions.push((NEW_FILE, "New file…"));
-                if n == 0 { actions.push((COPY_PATH, "Copy folder path")); }
+                if n == 0 { actions.push((PIN, "Pin this folder to Places")); actions.push((COPY_PATH, "Copy folder path")); }
             }
             actions.push((ALL, "Select all"));
             actions.push((0, ""));
@@ -342,6 +348,7 @@ impl App {
                 actions.push((REFRESH, "Refresh"));
                 if n == 0 && !special(&self.cwd) { actions.push((INFO, "Folder properties")); }
                 actions.push((0, ""));
+                actions.push((RESET_PLACES, "Restore default places"));
                 actions.push((APPEARANCE, "Appearance…"));
                 actions.push((HISTORY, "Recent operations"));
                 actions.push((HELP, "Keyboard shortcuts"));
@@ -446,6 +453,7 @@ impl App {
                     45 | 0xffad => SMALLER,
                     48 | 0xffb0 => NORMAL,
                     97 => ALL,
+                    100 => PIN,
                     99 => if shift { COPY_PATH } else { COPY },
                     120 => CUT,
                     118 => PASTE,
@@ -461,7 +469,7 @@ impl App {
                     0xff51 => BACK,
                     0xff53 => FORWARD,
                     0xff52 => UP,
-                    0xff50 => PLACE,
+                    0xff50 => { let home = self.home.clone(); self.browse(&home, PLACE); return 1; },
                     0xff0d => INFO,
                     _ => 0,
                 }
@@ -493,7 +501,7 @@ impl App {
     }
 }
 
-extern "C" fn dispose_menu(menu: P, _data: P) {
+pub extern "C" fn dispose_menu(menu: P, _data: P) {
     unsafe { gtk_widget_destroy(menu); }
 }
 

@@ -86,7 +86,12 @@ test -f "Basket/صورة ١.txt"
 test ! -d "$XDG_DATA_HOME/Trash"
 echo 'Private Trash and restore passed'
 click_file 86 501
-sleep .45
+sleep .65
+# Other mounted shares may precede the fixture.
+xdotool key ctrl+f
+sleep .2
+xdotool type --delay 20 "server=demo,share=Photos"
+sleep .4
 xdotool mousemove --window "$win" 320 188 click --repeat 2 --delay 90 1
 sleep .45
 xdotool getwindowname "$win" |grep -q 'Photos'
