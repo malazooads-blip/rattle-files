@@ -1,0 +1,118 @@
+//! Optional file details. Probe local regular files in separate processes.
+use crate::disk::{self, Item};
+use crate::ffi::*;
+use crate::ui::{nil, set_label};
+
+#[derive(Clone, Copy)]
+pub enum Tool { Media, Image, Pdf }
+
+pub fn tool(item: &Item) -> Option<Tool> {
+    if !item.valid || item.link || item.dir || !item.path.is_absolute() { return None; }
+    match item.kind.as_str() {
+        "Video" | "Audio" => Some(Tool::Media),
+        "Image" => Some(Tool::Image),
+        "PDF document" => Some(Tool::Pdf),
+        _ => None,
+    }
+}
+
+pub unsafe fn mime(item: &Item) -> Option<String> {
+    if !item.valid || item.link || item.dir { return None; }
+    unsafe {
+        let content = g_content_type_guess(disk::path_z(&item.path).as_ptr(), nil(), 0, std::ptr::null_mut::<i32>());
+        if content.is_null() { return None; }
+        let mime = g_content_type_get_mime_type(content as S);
+        g_free(content);
+        if mime.is_null() { return None; }
+        let name = disk::text(mime as S);
+        g_free(mime);
+        Some(name)
+    }
+}
+
+pub unsafe fn start(item: &Item, tool: Tool, label: P) -> P {
+    unsafe {
+        if disk::unchanged(item).is_err() || !item.path.is_file() {
+            set_label(label, "The file is no longer available.");
+            return nil();
+        }
+        let path = disk::path_z(&item.path);
+        let mut err = std::ptr::null_mut::<GError>();
+        let child = match tool {
+            Tool::Media | Tool::Image => {
+                let fields = match tool {
+                    Tool::Image => c"stream=codec_name,width,height:format_tags=title,creation_time".as_ptr(),
+                    _ => c"stream=codec_type,codec_name,width,height,avg_frame_rate,sample_rate,channels:format=duration,bit_rate:format_tags=title,artist,album,creation_time".as_ptr(),
+                };
+                g_subprocess_newv([
+                    c"/usr/bin/ffprobe".as_ptr(), c"-v".as_ptr(), c"error".as_ptr(),
+                    c"-protocol_whitelist".as_ptr(), c"file".as_ptr(), c"-show_entries".as_ptr(), fields,
+                    c"-of".as_ptr(), c"default".as_ptr(), c"-i".as_ptr(), path.as_ptr(), std::ptr::null::<i8>(),
+                ].as_ptr(), 36, &mut err)
+            }
+            Tool::Pdf => g_subprocess_newv([c"/usr/bin/pdfinfo".as_ptr(), path.as_ptr(), std::ptr::null::<i8>()].as_ptr(), 36, &mut err),
+        };
+        if child.is_null() {
+            if !err.is_null() { g_error_free(err); }
+            set_label(label, match tool {
+                Tool::Media | Tool::Image => "Unable to start ffprobe. Install FFmpeg for media metadata.",
+                Tool::Pdf => "Unable to start pdfinfo. Install Poppler utilities for PDF metadata.",
+            });
+        } else {
+            g_subprocess_communicate_utf8_async(child, std::ptr::null::<i8>(), nil(), complete, g_object_ref(label));
+        }
+        child
+    }
+}
+
+extern "C" fn complete(child: P, result: P, label: P) {
+    unsafe {
+        let mut output = nil();
+        let mut err = std::ptr::null_mut::<GError>();
+        let read = g_subprocess_communicate_utf8_finish(child, result, &mut output, std::ptr::null_mut::<P>(), &mut err);
+        if g_object_get_data(label, c"metadata-closed".as_ptr()).is_null() {
+            if read != 0 && g_subprocess_get_successful(child) != 0 {
+                let value = format_output(&disk::text(output as S));
+                set_label(label, if value.is_empty() { "No additional metadata found." } else { value.as_str() });
+            } else {
+                set_label(label, "Metadata could not be read.");
+            }
+        }
+        if !err.is_null() { g_error_free(err); }
+        if !output.is_null() { g_free(output); }
+        g_object_unref(label);
+    }
+}
+
+fn format_output(raw: &str) -> String {
+    let mut formatted = Vec::new();
+    for line in raw.lines() {
+        let Some((key, value)) = line.split_once('=').or_else(|| line.split_once(':')) else { continue; };
+        let value = value.trim();
+        if value.is_empty() || value == "N/A" || value == "0/0" { continue; }
+        let caption = match key.trim() {
+            "codec_type" => "Track",
+            "codec_name" => "Codec",
+            "width" => "Width (px)",
+            "height" => "Height (px)",
+            "avg_frame_rate" => "Frame rate (fps)",
+            "duration" => "Duration (s)",
+            "bit_rate" => "Bitrate (bit/s)",
+            "sample_rate" => "Sample rate (Hz)",
+            "channels" => "Audio channels",
+            "Pages" => "Pages",
+            "Page size" => "Page size",
+            "PDF version" => "PDF version",
+            "Encrypted" => "Encrypted",
+            "TAG:title" | "Title" => "Title",
+            "Author" | "TAG:artist" => "Author / artist",
+            "TAG:album" => "Album",
+            "CreationDate" | "TAG:creation_time" => "Created",
+            _ => continue,
+        };
+        let cleaned: String = value.chars().filter(|c| !c.is_control()).take(200).collect();
+        formatted.push(format!("{}   {}", caption, cleaned));
+        if formatted.len() == 40 { break; }
+    }
+    formatted.join("\n")
+}

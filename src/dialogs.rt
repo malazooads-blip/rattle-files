@@ -147,21 +147,46 @@ impl App {
             if !item.dir { info.push_str(&format!("   ·   {} ({} bytes)", disk::bytes(item.size), item.size)); }
             if item.valid { info.push_str(&format!("\nModified   {}", disk::date(item.modified))); }
             if item.path.is_absolute() { if let Ok(m) = std::fs::symlink_metadata(&item.path) {
-                info.push_str(&format!("\nPermissions   {:o}", m.mode() & 0o7777));
+                info.push_str(&format!("\nPermissions   {:04o}\nOwner UID   {}   ·   Group GID   {}",
+                    m.mode() & 0o7777, m.uid(), m.gid()));
             } }
             if item.link && item.path.is_absolute() {
                 if let Ok(target) = std::fs::read_link(&item.path) {
                     info.push_str(&format!("\nLink target   {}", display(&target)));
                 }
             }
+            if let Some(mime) = crate::metadata::mime(item) {
+                info.push_str(&format!("\nMIME type   {}", mime));
+            }
             paragraph(pane, &info);
+            let mut probe = nil();
+            let mut details = nil();
+            if let Some(tool) = crate::metadata::tool(item) {
+                pack(pane, label("Metadata", "strong"), false);
+                let body = gtk_box_new(1, 0);
+                details = paragraph(body, "Reading metadata…");
+                let viewport = scroll(body);
+                gtk_widget_set_size_request(viewport, -1, 175);
+                pack(pane, viewport, true);
+                probe = crate::metadata::start(item, tool, details);
+            }
             gtk_dialog_add_button(dialog, c"Copy path".as_ptr(), 1);
+            gtk_dialog_add_button(dialog, c"Copy details".as_ptr(), 2);
             gtk_dialog_add_button(dialog, c"Close".as_ptr(), -7);
             gtk_dialog_set_default_response(dialog, -7);
             gtk_widget_show_all(dialog);
             let result = gtk_dialog_run(dialog);
-            gtk_widget_destroy(dialog);
+            if !probe.is_null() {
+                g_object_set_data(details, c"metadata-closed".as_ptr(), 1 as P);
+                g_subprocess_force_exit(probe);
+                g_object_unref(probe);
+            }
             if result == 1 { self.copy_text(&display(path)); }
+            if result == 2 {
+                if !details.is_null() { info.push_str(&format!("\n\n{}", text(gtk_label_get_text(details)))); }
+                self.copy_text(&info);
+            }
+            gtk_widget_destroy(dialog);
         }
     }
 

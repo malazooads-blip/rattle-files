@@ -45,7 +45,7 @@ The desktop or destination application controls drops outside Rattle Files. Drag
 
 Select files or folders and press **Ctrl+D** or choose **Pin to Places**. With no selection this pins the current folder. Right-click a shortcut to reorder or remove it without touching the original. The main menu can restore default places while keeping custom items. The ordered list lives in `$XDG_CONFIG_HOME/rattle-files/places`.
 
-Press **Ctrl+L** and type a path. Matching folders appear as you type. **Tab** completes a name and **Enter** opens the path. Both absolute paths and `~/` work. Press **Ctrl+F** to search names recursively, including dotfiles and ignored folders. The Rattle worker matches a case-insensitive literal substring without invoking fd or reading ignore rules. **Ctrl+Shift+F** toggles background search in subfolders. The worker skips symbolic links to directories and stops after 2,000 additional matches. Narrow the query to see more relevant results. The list shows the containing folder for nested results. **Ctrl+Enter** reveals the selected file in its folder.
+Press **Ctrl+L** and type a path. Matching folders appear as you type. **Tab** completes a name. **Enter** opens a folder or reveals and selects the file at the entered path. Both absolute paths and `~/` work. Press **Ctrl+F** to search names recursively, including dotfiles and ignored folders. The Rattle worker matches a case-insensitive literal substring without invoking fd or reading ignore rules. **Ctrl+Shift+F** toggles background search in subfolders. The worker skips symbolic links to directories and stops after 2,000 additional matches. Narrow the query to see more relevant results. The list shows the containing folder for nested results. **Ctrl+Enter** reveals the selected file in its folder.
 
 The insights bar summarizes visible files or the selection. Directory contents are excluded from the byte total. Use **Largest file** to select the largest regular file. Copies show progress and throughput, with an estimated time remaining when the total size is known. The history button shows up to 12 recent operations for the current window, kept in memory.
 
@@ -101,6 +101,10 @@ The viewer follows the current folder's filter and sort order. Browsing a folder
 | F or F11, Escape | Toggle full screen, leave full screen or close |
 
 Use the timeline and volume sliders for finer control. The folder button at the top opens the file in the system app.
+
+## File properties
+
+Select a file and press **Space** to see its size, modification time, permissions, numeric owner and group, and MIME type inferred from the name. Optional media metadata uses `/usr/bin/ffprobe` and PDF metadata uses `/usr/bin/pdfinfo`. The available fields depend on the format and the metadata stored in the file. **Copy details** copies the displayed fields.
 
 ## File operations
 

@@ -312,22 +312,23 @@ impl App {
         self.focus();
     }
 
-    // Reveal a file passed on the command line or typed in the path entry.
-    // Reuse the populated view instead of building the folder model twice.
-    pub fn locate(&mut self, path: &Path, how: usize) {
-        let absolute = match std::fs::canonicalize(path) {
+    pub fn locate(&mut self, path: &Path, how: usize, open_media: bool) {
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return; };
+        // Resolve the folder without following the final symlink.
+        let parent = match std::fs::canonicalize(folder) {
             Ok(value) => value,
-            Err(error) => { self.error("Could not open file", &error.to_string()); return; }
+            Err(error) => { self.error("Could not locate file", &error.to_string()); return; }
         };
-        let Some(parent) = absolute.parent() else { return; };
-        if disk::basename(&absolute).starts_with('.') { self.hidden = true; }
-        self.browse(parent, how);
+        let absolute = parent.join(name);
+        if name.as_bytes().starts_with(b".") { self.hidden = true; }
+        self.browse(&parent, how);
+        if self.cwd != parent { return; }
         for (row, &idx) in self.visible.iter().enumerate() {
             if self.files[idx].path == absolute {
                 let item = self.files[idx].clone();
                 unsafe { self.ui.clear(); self.ui.select(self.grid, row, true); }
                 self.status();
-                if crate::media::supported(&item) { self.open(&item); }
+                if open_media && crate::media::supported(&item) { self.open(&item); }
                 return;
             }
         }

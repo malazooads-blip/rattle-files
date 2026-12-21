@@ -59,7 +59,7 @@ impl App {
                     return;
                 }
                 let dest = self.resolve_path(&value);
-                if dest.is_file() { self.locate(&dest, GO); }
+                if dest.is_file() { self.locate(&dest, GO, false); }
                 else { self.browse(&dest, GO); }
             }
             FIND => {
@@ -186,7 +186,7 @@ impl App {
                     if let Some((path, _)) = self.ui.places.get(id - PLACE).cloned() {
                         if !special(&path) && path.is_file() {
                             let item = disk::inspect(path);
-                            if crate::media::supported(&item) { self.locate(&item.path, id); }
+                            if crate::media::supported(&item) { self.locate(&item.path, id, true); }
                             else if let Err(err) = disk::launch(&item.path) { self.error("Unable to open", &err); }
                         } else { self.browse(&path, id); }
                     }

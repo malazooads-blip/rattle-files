@@ -448,6 +448,13 @@ unsafe extern "C" {
 
 unsafe extern "C" {
     pub fn g_subprocess_newv(argv: *const S, flags: i32, error: *mut *mut GError) -> P;
+    pub fn g_subprocess_force_exit(child: P);
+    pub fn g_subprocess_get_successful(child: P) -> i32;
+    pub fn g_subprocess_communicate_utf8_async(child: P, input: S, cancel: P, callback: extern "C" fn(P, P, P), data: P);
+    pub fn g_subprocess_communicate_utf8_finish(child: P, result: P, output: *mut P, stderr: *mut P, error: *mut *mut GError) -> i32;
+    pub fn gtk_label_get_text(label: P) -> S;
+    pub fn g_content_type_guess(filename: S, data: P, len: usize, uncertain: *mut i32) -> P;
+    pub fn g_content_type_get_mime_type(content_type: S) -> P;
     pub fn g_subprocess_wait_check(child: P, cancel: P, error: *mut *mut GError) -> i32;
 }
 unsafe extern "C" {

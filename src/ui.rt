@@ -175,7 +175,7 @@ pub unsafe fn section(parent: P, title: &str) {
     }
 }
 
-unsafe fn scroll(child: P) -> P {
+pub unsafe fn scroll(child: P) -> P {
     unsafe {
         let sw = gtk_scrolled_window_new(nil(), nil());
         gtk_scrolled_window_set_policy(sw, 2, 1);

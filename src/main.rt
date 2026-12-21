@@ -13,6 +13,7 @@ mod browser;
 mod clipboard;
 mod actions;
 mod dialogs;
+mod metadata;
 mod media;
 mod thumbnails;
 mod zoom;
@@ -152,7 +153,7 @@ fn main() -> u8 {
             job: None, operation: Operation::Copy, notice_until: 0, last_change: (0, 0), ticks: 0,
         };
         gtk_widget_show_all(win);
-        if path.is_file() { app.locate(&path, 0); }
+        if path.is_file() { app.locate(&path, 0, true); }
         else { app.browse(&path, 0); }
         bridge.app = Some(app);
         bridge.busy = false;
