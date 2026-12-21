@@ -34,6 +34,7 @@ struct App {
     ui: Ui,
     settings: settings::Settings,
     activity: activity::Activity,
+    details_panel: metadata::Panel,
     viewer: Option<media::Viewer>,
     thumbs: thumbnails::Thumbnails,
     zoom: zoom::Zoom,
@@ -147,7 +148,7 @@ fn main() -> u8 {
         let widgets = build(data, &home, art, &settings);
         let win = widgets.win;
         let mut app = App {
-            ui: widgets, settings, activity: activity::Activity::new(), viewer: None, thumbs, zoom: zoom::Zoom::new(), drag: drag::Drag::new(), choices: complete::Choices::new(), connection: None, scan: None, search: search::Search::new(), data, home: home.clone(), cwd: home, past: Vec::new(), future: Vec::new(),
+            ui: widgets, settings, details_panel: metadata::Panel::new(), activity: activity::Activity::new(), viewer: None, thumbs, zoom: zoom::Zoom::new(), drag: drag::Drag::new(), choices: complete::Choices::new(), connection: None, scan: None, search: search::Search::new(), data, home: home.clone(), cwd: home, past: Vec::new(), future: Vec::new(),
             files: Vec::new(), visible: Vec::new(), icons: HashMap::new(), filter: String::new(),
             grid: settings.grid, delete_held: false, hidden: false, sort: 0, descending: false, clip: Vec::new(), cut: false,
             job: None, operation: Operation::Copy, notice_until: 0, last_change: (0, 0), ticks: 0,

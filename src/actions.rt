@@ -31,6 +31,11 @@ impl App {
             }
             SIDEBAR => { self.settings.sidebar = !self.settings.sidebar; self.status(); self.persist(); }
             HISTORY => self.history(),
+            DETAILS_PANEL => unsafe {
+                let show = gtk_widget_get_visible(self.ui.panel_scroll) == 0;
+                gtk_widget_set_visible(self.ui.panel_scroll, show as i32);
+                self.update_details_panel();
+            },
             LARGEST => self.largest(),
             SMALLER | LARGER | NORMAL => self.resize_icons(id),
             BACK | FORWARD | UP => {
@@ -217,6 +222,7 @@ impl App {
 
     pub fn tick(&mut self) {
         self.ticks += 1;
+        self.update_details_panel();
         self.check_connection();
         self.check_trash_drop();
         if let Some(viewer) = &mut self.viewer { viewer.update(); }
@@ -292,6 +298,7 @@ impl App {
         }
         self.stop_connecting();
         self.search.cancel();
+        self.details_panel.clear();
         unsafe { gtk_main_quit(); }
     }
 

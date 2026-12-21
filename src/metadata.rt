@@ -1,10 +1,11 @@
 //! Optional file details. Probe local regular files in separate processes.
 use crate::disk::{self, Item};
 use crate::ffi::*;
-use crate::ui::{nil, set_label};
+use crate::ui::{nil, set_label, label, pack};
+use std::path::PathBuf;
 
 #[derive(Clone, Copy)]
-pub enum Tool { Media, Image, Pdf }
+pub enum Tool { Media, Image, Pdf, Exif }
 
 pub fn tool(item: &Item) -> Option<Tool> {
     if !item.valid || item.link || item.dir || !item.path.is_absolute() { return None; }
@@ -50,32 +51,48 @@ pub unsafe fn start(item: &Item, tool: Tool, label: P) -> P {
                     c"-of".as_ptr(), c"default".as_ptr(), c"-i".as_ptr(), path.as_ptr(), std::ptr::null::<i8>(),
                 ].as_ptr(), 36, &mut err)
             }
+            Tool::Exif => g_subprocess_newv([
+                c"/usr/bin/exiv2".as_ptr(), c"-Pkt".as_ptr(),
+                c"-K".as_ptr(), c"Exif.Image.Make".as_ptr(), c"-K".as_ptr(), c"Exif.Image.Model".as_ptr(),
+                c"-K".as_ptr(), c"Exif.Photo.DateTimeOriginal".as_ptr(), c"-K".as_ptr(), c"Exif.Photo.FNumber".as_ptr(),
+                c"-K".as_ptr(), c"Exif.Photo.ExposureTime".as_ptr(), c"-K".as_ptr(), c"Exif.Photo.ISOSpeedRatings".as_ptr(),
+                path.as_ptr(), std::ptr::null::<i8>(),
+            ].as_ptr(), 36, &mut err),
             Tool::Pdf => g_subprocess_newv([c"/usr/bin/pdfinfo".as_ptr(), path.as_ptr(), std::ptr::null::<i8>()].as_ptr(), 36, &mut err),
         };
         if child.is_null() {
             if !err.is_null() { g_error_free(err); }
             set_label(label, match tool {
                 Tool::Media | Tool::Image => "Unable to start ffprobe. Install FFmpeg for media metadata.",
+                Tool::Exif => "Install Exiv2 to view camera metadata.",
                 Tool::Pdf => "Unable to start pdfinfo. Install Poppler utilities for PDF metadata.",
             });
         } else {
-            g_subprocess_communicate_utf8_async(child, std::ptr::null::<i8>(), nil(), complete, g_object_ref(label));
+            g_subprocess_communicate_utf8_async(child, std::ptr::null::<i8>(), nil(), if matches!(tool, Tool::Exif) { complete_exif } else { complete }, g_object_ref(label));
         }
         child
     }
 }
 
 extern "C" fn complete(child: P, result: P, label: P) {
+    finish(child, result, label, false);
+}
+extern "C" fn complete_exif(child: P, result: P, label: P) {
+    finish(child, result, label, true);
+}
+
+fn finish(child: P, result: P, label: P, exif: bool) {
     unsafe {
         let mut output = nil();
         let mut err = std::ptr::null_mut::<GError>();
         let read = g_subprocess_communicate_utf8_finish(child, result, &mut output, std::ptr::null_mut::<P>(), &mut err);
         if g_object_get_data(label, c"metadata-closed".as_ptr()).is_null() {
             if read != 0 && g_subprocess_get_successful(child) != 0 {
-                let value = format_output(&disk::text(output as S));
+                let raw = disk::text(output as S);
+                let value = if exif { exif_output(&raw) } else { format_output(&raw) };
                 set_label(label, if value.is_empty() { "No additional metadata found." } else { value.as_str() });
             } else {
-                set_label(label, "Metadata could not be read.");
+                set_label(label, if exif { "No readable camera metadata." } else { "Metadata could not be read." });
             }
         }
         if !err.is_null() { g_error_free(err); }
@@ -115,4 +132,99 @@ fn format_output(raw: &str) -> String {
         if formatted.len() == 40 { break; }
     }
     formatted.join("\n")
+}
+
+fn exif_output(raw: &str) -> String {
+    let mut rows = Vec::new();
+    for line in raw.lines() {
+        let Some((key, value)) = line.split_once(' ') else { continue; };
+        let name = match key {
+            "Exif.Image.Make" => "Camera maker",
+            "Exif.Image.Model" => "Camera model",
+            "Exif.Photo.DateTimeOriginal" => "Captured",
+            "Exif.Photo.FNumber" => "Aperture",
+            "Exif.Photo.ExposureTime" => "Exposure",
+            "Exif.Photo.ISOSpeedRatings" => "ISO",
+            _ => continue,
+        };
+        let value: String = value.trim().chars().filter(|c| !c.is_control()).take(120).collect();
+        if !value.is_empty() { rows.push(format!("{}   {}", name, value)); }
+    }
+    rows.join("\n")
+}
+
+pub unsafe fn panel_label(parent: P) -> P {
+    unsafe {
+        let text = label("", "");
+        gtk_label_set_line_wrap(text, 1);
+        gtk_label_set_line_wrap_mode(text, 2);
+        gtk_label_set_max_width_chars(text, 27);
+        gtk_label_set_selectable(text, 1);
+        pack(parent, text, false);
+        gtk_widget_show(text);
+        text
+    }
+}
+
+#[derive(Drop)]
+pub struct Panel {
+    key: Option<(PathBuf, i64, i64, u64)>,
+    probes: Vec<(P, P)>,
+}
+
+impl Panel {
+    pub fn new() -> Self { Self { key: None, probes: Vec::new() } }
+
+    pub fn clear(&mut self) {
+        self.key = None;
+        for (child, label) in std::mem::take(&mut self.probes) {
+            unsafe {
+                g_object_set_data(label, c"metadata-closed".as_ptr(), 1 as P);
+                if !child.is_null() {
+                    g_subprocess_force_exit(child);
+                    g_object_unref(child);
+                }
+                gtk_widget_destroy(label);
+            }
+        }
+    }
+
+    unsafe fn add(&mut self, parent: P, item: &Item, format: Tool) {
+        unsafe {
+            let text = panel_label(parent);
+            set_label(text, if matches!(format, Tool::Exif) { "Reading EXIF…" } else { "Reading metadata…" });
+            self.probes.push((start(item, format, text), text));
+        }
+    }
+}
+
+impl crate::App {
+    pub fn update_details_panel(&mut self) {
+        unsafe {
+            let ui = &self.ui;
+            let panel = &mut self.details_panel;
+            if gtk_widget_get_visible(ui.panel_scroll) == 0 { panel.clear(); return; }
+            let rows = ui.selected(self.grid);
+            if rows.len() != 1 {
+                panel.clear();
+                let text = if rows.is_empty() { "Select a file or folder.".to_string() }
+                    else { format!("{} items selected", rows.len()) };
+                set_label(ui.panel_summary, &text);
+                return;
+            }
+            let Some(item) = self.visible.get(rows[0]).and_then(|i| self.files.get(*i)) else { return; };
+            let key = (item.path.clone(), item.modified, item.modified_ns, item.size);
+            if panel.key.as_ref() == Some(&key) { return; }
+            panel.clear();
+            panel.key = Some(key);
+            let mut summary = format!("{}\n\n{}", disk::clean(&item.name), item.kind);
+            if !item.dir { summary.push_str(&format!("   ·   {}", disk::bytes(item.size))); }
+            if item.valid { summary.push_str(&format!("\nModified   {}", disk::date(item.modified))); }
+            set_label(ui.panel_summary, &summary);
+            if let Some(format) = tool(item) {
+                panel.add(ui.panel_content, item, format);
+                if matches!(format, Tool::Image) { panel.add(ui.panel_content, item, Tool::Exif); }
+            }
+        }
+    }
 }

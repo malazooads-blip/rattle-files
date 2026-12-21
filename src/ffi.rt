@@ -388,6 +388,7 @@ unsafe extern "C" {
     pub fn gdk_keymap_get_for_display(display: P) -> P;
     pub fn gdk_keymap_get_modifier_state(keymap: P) -> u32;
     pub fn gdk_event_get_event_type(event: P) -> i32;
+    pub fn gtk_widget_set_no_show_all(widget: P, setting: i32);
     pub fn gtk_widget_get_display(widget: P) -> P;
     pub fn gtk_widget_error_bell(widget: P);
     pub fn gtk_widget_translate_coordinates(source: P, destination: P, x: i32, y: i32, dx: *mut i32, dy: *mut i32) -> i32;

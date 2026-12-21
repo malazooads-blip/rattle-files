@@ -104,6 +104,8 @@ Use the timeline and volume sliders for finer control. The folder button at the 
 
 ## File properties
 
+The information button in the toolbar toggles the Details sidebar. For photos with EXIF metadata, Exiv2 supplies camera and capture information.
+
 Select a file and press **Space** to see its size, modification time, permissions, numeric owner and group, and MIME type inferred from the name. Optional media metadata uses `/usr/bin/ffprobe` and PDF metadata uses `/usr/bin/pdfinfo`. The available fields depend on the format and the metadata stored in the file. **Copy details** copies the displayed fields.
 
 ## File operations
