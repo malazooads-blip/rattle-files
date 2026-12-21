@@ -78,6 +78,7 @@ unsafe extern "C" {
     pub fn hook_tile(obj: P, signal: S, call: Tile, data: P, free: P, flags: i32) -> usize;
     #[link_name = "g_object_set"]
     pub fn set_int(obj: P, attr: S, value: i32, end: P);
+    pub fn gdk_event_get_keycode(event: P, value: *mut u16) -> i32;
     pub fn gdk_event_get_keyval(event: P, value: *mut u32) -> i32;
     pub fn gdk_event_get_state(event: P, value: *mut u32) -> i32;
     pub fn gdk_event_get_button(event: P, value: *mut u32) -> i32;
@@ -295,6 +296,7 @@ unsafe extern "C" {
     pub fn cairo_translate(ctx: P, x: f64, y: f64);
     pub fn cairo_scale(ctx: P, x: f64, y: f64);
     pub fn cairo_paint(ctx: P);
+    pub fn cairo_paint_with_alpha(ctx: P, alpha: f64);
     pub fn cairo_set_source_rgb(ctx: P, r: f64, g: f64, b: f64);
     #[link_name = "g_object_get"]
     pub fn get_object(obj: P, property: S, result: *mut P, end: P);

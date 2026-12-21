@@ -408,7 +408,21 @@ impl App {
             let (mut raw, mut state) = (0u32, 0u32);
             gdk_event_get_keyval(e, &mut raw);
             gdk_event_get_state(e, &mut state);
-            let code = gdk_keyval_to_lower(raw);
+            let mut code = gdk_keyval_to_lower(raw);
+            // GTK on Linux reports XKB keycodes on both X11 and Wayland.
+            // Keep text input untouched. Map non-Latin shortcut keys by position.
+            if (state & 4 != 0 || self.viewer.is_some()) && code > 127 && (code < 0xfe00 || code > 0xffff) {
+                let mut key = 0u16;
+                if gdk_event_get_keycode(e, &mut key) != 0 {
+                    code = match key {
+                        24..=33 => b"qwertyuiop"[(key-24) as usize] as u32,
+                        38..=46 => b"asdfghjkl"[(key-38) as usize] as u32,
+                        52..=58 => b"zxcvbnm"[(key-52) as usize] as u32,
+                        59 => 44,
+                        _ => code,
+                    };
+                }
+            }
             if self.viewer.is_some() { return self.media_key(code, state); }
             let ctrl = state & 4 != 0;
             let shift = state & 1 != 0;

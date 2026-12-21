@@ -145,6 +145,25 @@ pub unsafe fn rounded(cr: P, w: f64, h: f64, r: f64) {
 }
 
 // Preserve the full frame. Mark movies with a small play badge.
+// Consume one owned display image. Never modify a shared icon or decoder cache.
+pub unsafe fn dim(pix: P, hidden: bool) -> P {
+    if !hidden || pix.is_null() { return pix; }
+    unsafe {
+        let w = gdk_pixbuf_get_width(pix);
+        let h = gdk_pixbuf_get_height(pix);
+        let surface = cairo_image_surface_create(0, w, h);
+        let cr = cairo_create(surface);
+        gdk_cairo_set_source_pixbuf(cr, pix, 0.0, 0.0);
+        cairo_paint_with_alpha(cr, 0.55);
+        let result = gdk_pixbuf_get_from_surface(surface, 0, 0, w, h);
+        cairo_destroy(cr);
+        cairo_surface_destroy(surface);
+        if result.is_null() { return pix; }
+        g_object_unref(pix);
+        result
+    }
+}
+
 unsafe fn frame(pix: P, width: i32, height: i32, video: bool) -> P {
     unsafe {
         let (w, h) = fit(pix, width, height);
@@ -264,7 +283,7 @@ impl Thumbnails {
             if !media::supported(item) || self.painted.iter().any(|entry| entry.0 == row) { continue; }
             if let Some((_, source)) = self.cache.iter().find(|pair| same(&pair.0, item)) {
                 let pix = if source.is_null() { nil() }
-                    else { unsafe { frame(*source, w, h, item.kind == "Video") } };
+                    else { unsafe { dim(frame(*source, w, h, item.kind == "Video"), item.name.starts_with('.')) } };
                 self.painted.push((row, icons[row], pix));
                 if !pix.is_null() { icons[row] = pix; }
             } else { todo.push(item.clone()); }

@@ -80,11 +80,12 @@ impl App {
         for &idx in &self.visible {
             let item = &self.files[idx];
             if self.settings.previews && media::supported(item) { self.thumbs.wide = true; }
-            let key = format!("{}:{}", size, item.icon);
+            let hidden = item.name.starts_with('.');
+            let key = format!("{}:{}:{}", size, hidden, item.icon);
             let pix = match self.icons.get(&key) {
                 Some(&value) => value,
                 None => {
-                    let icon = unsafe { theme::icon(&item.icon, size) };
+                    let icon = unsafe { crate::thumbnails::dim(theme::icon(&item.icon, size), hidden) };
                     self.icons.insert(key, icon);
                     icon
                 }
