@@ -1,0 +1,218 @@
+//! Read the application catalogs already on this computer: Flathub's AppStream
+//! file and the distribution's. Nothing here goes to the network.
+use crate::disk::path_z;
+use crate::ffi::*;
+use crate::software::{Entry, FLATPAK, RPM};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const DETAIL: usize = 1200;
+const LIMIT: usize = 268435456;
+
+fn entity(name: &str) -> Option<char> {
+    match name {
+        "amp" => Some('&'), "lt" => Some('<'), "gt" => Some('>'), "quot" => Some('"'), "apos" => Some('\''),
+        _ => {
+            let number = name.strip_prefix('#')?;
+            let point = match number.strip_prefix('x') { Some(hex) => u32::from_str_radix(hex, 16).ok()?, None => number.parse::<u32>().ok()? };
+            char::from_u32(point)
+        }
+    }
+}
+
+pub fn decode(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(rest.get(..at).unwrap_or(""));
+        let tail = rest.get(at + 1..).unwrap_or("");
+        match tail.find(';').filter(|&end| end < 12).and_then(|end| entity(tail.get(..end).unwrap_or("")).map(|c| (c, end))) {
+            Some((c, end)) => { out.push(c); rest = tail.get(end + 1..).unwrap_or(""); }
+            None => { out.push('&'); rest = tail; }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn attribute(tag: &str, name: &str) -> String {
+    let mut from = 0;
+    while let Some(found) = tag.get(from..).and_then(|t| t.find(name)) {
+        let at = from + found;
+        from = at + name.len();
+        if at == 0 || tag.as_bytes().get(at - 1) != Some(&b' ') { continue; }
+        let Some(value) = tag.get(from..).and_then(|t| t.strip_prefix("=\"")) else { continue; };
+        let end = value.find('"').unwrap_or(value.len());
+        return decode(value.get(..end).unwrap_or(""));
+    }
+    String::new()
+}
+
+#[derive(Drop)]
+struct Draft { wanted: bool, id: String, package: String, name: String, summary: String, detail: String, version: String, icon: String, categories: String }
+
+impl Draft {
+    fn new(wanted: bool) -> Self {
+        Self { wanted, id: String::new(), package: String::new(), name: String::new(), summary: String::new(), detail: String::new(), version: String::new(), icon: String::new(), categories: String::new() }
+    }
+}
+
+// Append the applications of one catalog. Flatpak entries are known by their
+// application ID and distribution entries by their package name.
+pub fn parse(xml: &str, source: u8, icons: &Path, out: &mut Vec<Entry>) {
+    // Open elements, and whether each one is inside a translation.
+    let mut stack: Vec<(&str, bool)> = Vec::new();
+    let mut draft = Draft::new(false);
+    let mut text = String::new();
+    let mut at = 0;
+    while let Some(found) = xml.get(at..).and_then(|t| t.find('<')) {
+        let open = at + found;
+        text.push_str(xml.get(at..open).unwrap_or(""));
+        let rest = xml.get(open..).unwrap_or("");
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            at = open + 4 + comment.find("-->").map(|n| n + 3).unwrap_or(comment.len());
+            continue;
+        }
+        if let Some(data) = rest.strip_prefix("<![CDATA[") {
+            let end = data.find("]]>").unwrap_or(data.len());
+            text.push_str(data.get(..end).unwrap_or(""));
+            at = open + 9 + end + 3;
+            continue;
+        }
+        let bytes = rest.as_bytes();
+        let mut close = 1;
+        let mut quoted = false;
+        while let Some(&b) = bytes.get(close) {
+            if b == b'"' { quoted = !quoted; }
+            if b == b'>' && !quoted { break; }
+            close += 1;
+        }
+        let Some(tag) = rest.get(1..close) else { break; };
+        at = open + close + 1;
+        if tag.starts_with('?') || tag.starts_with('!') { text.clear(); continue; }
+        if let Some(name) = tag.strip_prefix('/') {
+            let translated = stack.last().is_some_and(|e| e.1);
+            if draft.wanted && !translated {
+                let depth = stack.len();
+                let under = stack.get(2).map(|e| e.0).unwrap_or("");
+                let value = text.trim();
+                if depth == 3 {
+                    match name {
+                        "id" => draft.id = decode(value),
+                        "pkgname" => draft.package = decode(value),
+                        "name" => draft.name = decode(value),
+                        "summary" => draft.summary = decode(value),
+                        _ => (),
+                    }
+                } else if depth == 4 && under == "categories" && name == "category" {
+                    draft.categories.push_str(&decode(value));
+                    draft.categories.push(';');
+                } else if under == "description" && matches!(name, "p" | "li") && draft.detail.len() < DETAIL {
+                    let words: Vec<&str> = value.split_whitespace().collect();
+                    if name == "li" { draft.detail.push_str("• "); }
+                    draft.detail.push_str(&decode(&words.join(" ")));
+                    draft.detail.push('\n');
+                }
+                if name == "icon" && !value.is_empty() && draft.icon == "?" { draft.icon = icons.join(decode(value)).to_string_lossy().to_string(); }
+            }
+            if name == "component" && draft.wanted {
+                let id = if source == RPM { draft.package.clone() } else { draft.id.clone() };
+                if !id.is_empty() && !draft.name.is_empty() {
+                    let icon = if draft.icon == "?" { String::new() } else { draft.icon.clone() };
+                    out.push(Entry::new(source, id, draft.name.clone(), draft.summary.clone(), draft.detail.clone(), draft.version.clone(), icon, draft.categories.clone()));
+                }
+                draft = Draft::new(false);
+            }
+            stack.pop();
+            text.clear();
+            continue;
+        }
+        let empty = tag.ends_with('/');
+        let name = tag.split(|c| c == ' ' || c == '\n' || c == '\t' || c == '/').next().unwrap_or("");
+        if name == "component" {
+            let kind = attribute(tag, "type");
+            draft = Draft::new(matches!(kind.as_str(), "desktop" | "desktop-application" | "console-application"));
+        }
+        if draft.wanted && name == "release" && draft.version.is_empty() { draft.version = attribute(tag, "version"); }
+        if draft.wanted && name == "icon" && draft.icon.is_empty() && attribute(tag, "type") == "cached" {
+            let width = attribute(tag, "width");
+            if width.is_empty() || width == "64" { draft.icon = "?".to_string(); }
+        }
+        if !empty {
+            let translated = stack.last().is_some_and(|e| e.1) || tag.contains(" xml:lang=");
+            stack.push((name, translated));
+        }
+        text.clear();
+    }
+}
+
+fn gunzip(path: &Path) -> Option<String> {
+    unsafe {
+        let mut err = std::ptr::null_mut::<GError>();
+        let file = g_file_new_for_path(path_z(path).as_ptr());
+        let source = g_file_read(file, std::ptr::null_mut::<u8>(), &mut err);
+        g_object_unref(file);
+        if source.is_null() { if !err.is_null() { g_error_free(err); } return None; }
+        let unpack = g_zlib_decompressor_new(1);
+        let stream = g_converter_input_stream_new(source, unpack);
+        g_object_unref(unpack);
+        g_object_unref(source);
+        let mut bytes = Vec::new();
+        let mut chunk = vec![0u8; 262144];
+        let mut whole = false;
+        while bytes.len() < LIMIT {
+            let mut read = 0usize;
+            if g_input_stream_read_all(stream, chunk.as_mut_ptr(), chunk.len(), &mut read, std::ptr::null_mut::<u8>(), &mut err) == 0 { break; }
+            if read == 0 { whole = true; break; }
+            bytes.extend_from_slice(chunk.get(..read).unwrap_or(&[]));
+        }
+        g_object_unref(stream);
+        if !err.is_null() { g_error_free(err); }
+        if !whole { return None; }
+        Some(String::from_utf8_lossy(&bytes).to_string())
+    }
+}
+
+pub fn flatpak_folders() -> (PathBuf, PathBuf) {
+    let user = match std::env::var_os("FLATPAK_USER_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => unsafe { PathBuf::from(crate::disk::text(g_get_user_data_dir())).join("flatpak") },
+    };
+    let system = PathBuf::from(std::env::var_os("FLATPAK_SYSTEM_DIR").unwrap_or("/var/lib/flatpak".into()));
+    (user, system)
+}
+
+pub fn data_folders() -> Vec<PathBuf> {
+    let list = std::env::var("XDG_DATA_DIRS").unwrap_or_default();
+    let list = if list.is_empty() { "/usr/local/share:/usr/share".to_string() } else { list };
+    list.split(':').filter(|d| d.starts_with('/')).map(|d| PathBuf::from(d)).collect()
+}
+
+// Everything both catalogs offer, without repeats.
+pub fn load() -> Vec<Entry> {
+    let mut list = Vec::new();
+    let (user, system) = flatpak_folders();
+    for base in [user, system] {
+        let active = base.join("appstream/flathub/x86_64/active");
+        let xml = match fs::read_to_string(active.join("appstream.xml")) { Ok(text) => Some(text), Err(_) => gunzip(&active.join("appstream.xml.gz")) };
+        if let Some(xml) = xml {
+            parse(&xml, FLATPAK, &active.join("icons/64x64"), &mut list);
+            break;
+        }
+    }
+    for base in data_folders() {
+        let folder = base.join("swcatalog");
+        let Ok(files) = fs::read_dir(folder.join("xml")) else { continue; };
+        for file in files.flatten() {
+            let path = file.path();
+            let name = file.file_name().to_string_lossy().to_string();
+            let xml = if name.ends_with(".gz") { gunzip(&path) } else if name.ends_with(".xml") { fs::read_to_string(&path).ok() } else { None };
+            let Some(xml) = xml else { continue; };
+            let origin = name.split('.').next().unwrap_or("");
+            parse(&xml, RPM, &folder.join("icons").join(origin).join("64x64"), &mut list);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    list.retain(|e| seen.insert((e.source, e.id.clone())));
+    list
+}

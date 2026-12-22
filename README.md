@@ -155,6 +155,21 @@ Right-click a removable volume to **Rename volume**, **Format volume**, **Unmoun
 - Local copies try filesystem cloning, then bounded kernel transfers and buffered I/O. Failed Trash operations leave originals in place.
 - This is experimental software. Native GTK callbacks require Rattle's unproved FFI mode. The executable has no formal safety proof. Keep backups of important files.
 
+## Software
+
+**Software** in the sidebar installs, updates and removes applications from four sources. Each needs its own tool and is simply reported as missing without it.
+
+| Source | Search | Install, update, remove | Download |
+| --- | --- | --- | --- |
+| Flathub | the local AppStream catalog | `flatpak`, per user | |
+| RPM | the Fedora catalog, then `dnf5` | PackageKit (`pkcon`) | `dnf5 download` |
+| AppImage | the AppImageHub list, or a pasted GitHub project address | `curl`, into the user's data folder | the file, to Downloads |
+| Snap | the Snap store | `snap` | `snap download` |
+
+**Discover** lists the catalogs by category, **Installed** and **Updates** list what is on the computer. A row opens its description. Removing an RPM first lists the installed packages that depend on it, and protected system packages are refused. There is no whole system update.
+
+An AppImage is downloaded over HTTPS and checked against the SHA-256 that GitHub publishes. When none is published the result says it was not verified. It runs with your own permissions, so install only from projects you trust. Nothing is checked or downloaded until the page is first opened.
+
 ## Build and test
 
 The application lives in `src/*.rt`. Use a matching Rattle compiler and standard library from [revision 3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). This release used the [community compiler archive](https://github.com/suryarajendhran/rattle-builds/releases/tag/rattle-3237c1496) with extracted compiler SHA-256 `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`. The standard libraries were built from source.
@@ -175,7 +190,7 @@ To exercise the GUI, run `./test-previews.sh` after building. It uses Xvfb, xdot
 
 Run `./test-devices.sh` to check the removable device menu, UDisks calls and safety checks on a synthetic disk. This test uses Bubblewrap, a private D-Bus service, Python with PyGObject, GIO development headers, Xvfb and xdotool.
 
-Each further script covers one area: `test-loading.sh`, `test-tabs.sh`, `test-transfer.sh`, `test-undo.sh`, `test-preview-pane.sh`, `test-archives.sh`, `test-archive-ui.sh`, `test-search.sh`, `test-search-ui.sh`, `test-rename.sh`, `test-properties.sh` and `test-integration.sh`. `test-latency.sh` measures how fast large folders appear. They use temporary homes, private X servers and test programs only.
+Each further script covers one area: `test-loading.sh`, `test-tabs.sh`, `test-transfer.sh`, `test-undo.sh`, `test-preview-pane.sh`, `test-archives.sh`, `test-archive-ui.sh`, `test-search.sh`, `test-search-ui.sh`, `test-rename.sh`, `test-properties.sh`, `test-software.sh` and `test-integration.sh`. `ENTRY=check_software ./build.sh` checks the catalog readers and download safety rules. The Software tests use stand-in package tools, so nothing is installed or downloaded. `test-latency.sh` measures how fast large folders appear. They use temporary homes, private X servers and test programs only.
 
 Run `./test-places.sh` to check pinning, reordering, removal and hidden results. Run `./test-desktop.sh` to exercise drag and drop, private Trash, a simulated mounted share, path completion and search in a temporary Xvfb session. Run `./benchmark.sh` to time nested name search and the copy and rename of a 128 MiB synthetic file. The benchmark compares the copies and cleans up its temporary folder. Set `TMPDIR` to test a particular filesystem.
 

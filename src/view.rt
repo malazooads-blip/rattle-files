@@ -90,6 +90,7 @@ pub struct View {
     pub sort: i32,
     pub descending: bool,
     pub sizes: sizes::Sizes,
+    pub page: crate::software_page::Page,
     pub last_change: (i64, i64),
     pub search: search::Search,
     pub scan: Option<network::Scan>,
@@ -106,7 +107,7 @@ pub struct View {
     added: bool,
 }
 
-unsafe fn mark(w: P, id: usize) {
+pub unsafe fn mark(w: P, id: usize) {
     unsafe { g_object_set_data(w, c"rattle-view".as_ptr(), id as P); }
 }
 
@@ -125,7 +126,7 @@ pub fn create(id: usize, data: P, home: &Path, settings: &Settings, icons: *mut 
             },
             cwd: home.to_path_buf(), past: Vec::new(), future: Vec::new(),
             files: Vec::new(), visible: Vec::new(), totals: Totals::new(), filter: String::new(),
-            grid: settings.grid, hidden: false, sort: settings.sort, descending: settings.descending, sizes: sizes.clone(), last_change: (0, 0),
+            grid: settings.grid, hidden: false, sort: settings.sort, descending: settings.descending, sizes: sizes.clone(), page: crate::software_page::Page::new(), last_change: (0, 0),
             search: search::Search::new(), scan: None, load: None, sorting: None,
             thumbs: thumbnails::Thumbnails::new(icons), zoom: zoom::Zoom::new(),
             bar: 0, fresh: true, heading: None, store: nil(), count: 0, added: false,

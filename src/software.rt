@@ -1,0 +1,751 @@
+//! Find, install, update and remove applications through the tools of the
+//! system. Every command is an argument list run off the GTK thread; answers
+//! arrive in one inbox that the window empties.
+use crate::{catalog, images};
+use crate::disk::{self, z};
+use crate::ffi::*;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub const FLATPAK: u8 = 0;
+pub const RPM: u8 = 1;
+pub const IMAGE: u8 = 2;
+pub const SNAP: u8 = 3;
+pub const SOURCES: [&str; 4] = ["Flathub", "RPM", "AppImage", "Snap"];
+
+pub const INSTALL: u8 = 0;
+pub const UPDATE: u8 = 1;
+pub const REMOVE: u8 = 2;
+pub const DOWNLOAD: u8 = 3;
+
+const SECOND: i64 = 1000000;
+const RECHECK: i64 = 21600000000;
+
+#[derive(Clone, Drop)]
+pub struct Entry {
+    pub source: u8,
+    pub id: String,
+    pub name: String,
+    pub summary: String,
+    pub detail: String,
+    pub version: String,
+    // A picture file or a theme icon name.
+    pub icon: String,
+    pub categories: String,
+    // The remote or repository it comes from.
+    pub origin: String,
+    pub system: bool,
+    pub classic: bool,
+    pub folded: String,
+}
+
+impl Entry {
+    pub fn new(source: u8, id: String, name: String, summary: String, detail: String, version: String, icon: String, categories: String) -> Self {
+        let folded = format!("{}\n{}\n{}", name, id, summary).to_lowercase();
+        Self { source, id, name, summary, detail, version, icon, categories, origin: String::new(), system: false, classic: false, folded }
+    }
+    pub fn plain(source: u8, id: &str, name: &str, version: &str) -> Self {
+        Self::new(source, id.to_string(), name.to_string(), String::new(), String::new(), version.to_string(), String::new(), String::new())
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct Op { pub action: u8, pub entry: Entry, pub purge: bool }
+
+#[derive(Drop)]
+pub struct Handle {
+    pub child: usize,
+    // Ends the wait even when a helper of the tool keeps its pipes open.
+    pub cancel: usize,
+    pub cancelled: bool,
+    pub deadline: i64,
+    // A growing download and its full size.
+    pub watch: Option<PathBuf>,
+    pub total: u64,
+}
+pub type Running = Arc<Mutex<Handle>>;
+
+pub fn handle(seconds: i64) -> Running {
+    let deadline = if seconds == 0 { 0 } else { (unsafe { g_get_monotonic_time() }) + seconds * SECOND };
+    Arc::new(Mutex::new(Handle { child: 0, cancel: 0, cancelled: false, deadline, watch: None, total: 0 }))
+}
+
+pub fn kill(running: &Running) {
+    let mut state = running.lock();
+    state.cancelled = true;
+    if state.child != 0 {
+        unsafe {
+            g_subprocess_force_exit(state.child as P);
+            g_cancellable_cancel(state.cancel as P);
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Output { pub ok: bool, pub out: String, pub err: String }
+
+unsafe fn taken(bytes: P) -> String {
+    unsafe {
+        if bytes.is_null() { return String::new(); }
+        let mut size = 0usize;
+        let data = g_bytes_get_data(bytes, &mut size);
+        let text = if data.is_null() || size == 0 { String::new() }
+            else { String::from_utf8_lossy(std::slice::from_raw_parts(data as *const u8, size)).to_string() };
+        g_bytes_unref(bytes);
+        text
+    }
+}
+
+pub fn installed(program: &str) -> bool {
+    unsafe {
+        let found = g_find_program_in_path(z(program).as_ptr());
+        let yes = !found.is_null();
+        g_free(found);
+        yes
+    }
+}
+
+// Run one command. Arguments are never interpreted by a shell.
+pub fn run(args: &[&str], running: &Running) -> Result<Output, String> {
+    let owned: Vec<std::ffi::CString> = args.iter().map(|a| z(a)).collect();
+    let mut argv: Vec<S> = owned.iter().map(|a| a.as_ptr()).collect();
+    argv.push(std::ptr::null::<i8>());
+    unsafe {
+        let mut err = std::ptr::null_mut::<GError>();
+        let child = {
+            let mut state = running.lock();
+            if state.cancelled { return Err("Cancelled.".to_string()); }
+            let launcher = g_subprocess_launcher_new(4 | 16);
+            // Fixed messages and columns, whatever the desktop language.
+            g_subprocess_launcher_setenv(launcher, c"LC_ALL".as_ptr(), c"C.UTF-8".as_ptr(), 1);
+            let child = g_subprocess_launcher_spawnv(launcher, argv.as_ptr(), &mut err);
+            g_object_unref(launcher);
+            if child.is_null() { return Err(disk::gio_error(err)); }
+            state.child = child as usize;
+            state.cancel = g_cancellable_new() as usize;
+            child
+        };
+        let cancel = running.lock().cancel as P;
+        let (mut out, mut messages) = (std::ptr::null_mut::<u8>(), std::ptr::null_mut::<u8>());
+        let ok = g_subprocess_communicate(child, std::ptr::null_mut::<u8>(), cancel, &mut out, &mut messages, &mut err);
+        let cancelled = { let mut state = running.lock(); state.child = 0; state.cancel = 0; state.cancelled };
+        g_object_unref(cancel);
+        let success = ok != 0 && g_subprocess_get_successful(child) != 0;
+        g_object_unref(child);
+        if !err.is_null() { g_error_free(err); }
+        let result = Output { ok: success, out: taken(out), err: taken(messages) };
+        if cancelled { return Err("Cancelled or timed out.".to_string()); }
+        Ok(result)
+    }
+}
+
+// The output of a command that must succeed.
+pub fn read(args: &[&str], running: &Running) -> Result<String, String> {
+    let result = run(args, running)?;
+    if result.ok { return Ok(result.out); }
+    Err(reason(&result))
+}
+
+fn reason(result: &Output) -> String {
+    let text = if result.err.trim().is_empty() { result.out.trim() } else { result.err.trim() };
+    if text.is_empty() { return "The command failed.".to_string(); }
+    let lines: Vec<&str> = text.lines().collect();
+    lines.get(lines.len().saturating_sub(4)..).unwrap_or(&[]).join("\n").chars().take(600).collect()
+}
+
+// Names that are safe to pass to a package tool.
+pub fn safe(id: &str) -> bool {
+    !id.is_empty() && id.len() < 256 && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'_' | b'-'))
+}
+
+#[derive(Drop)]
+pub enum Reply {
+    Catalog(Vec<Entry>),
+    Installed(u8, Vec<Entry>),
+    // New versions by ID, and whether that is a system wide installation.
+    Updates(u8, Vec<(String, String, bool)>),
+    Found(u8, String, Vec<Entry>),
+    Feed(Vec<Entry>),
+    Remotes(bool, bool),
+    Trouble(u8, String),
+    // Packages a removal takes with it, or why it is refused.
+    Removal(Entry, Result<Vec<String>, String>),
+    Finished(Op, Result<String, String>),
+    Idle,
+    Fed,
+}
+
+pub type Inbox = Arc<Mutex<Vec<Reply>>>;
+
+pub fn post(inbox: &Inbox, reply: Reply) { inbox.lock().push(reply); }
+
+#[derive(Drop)]
+pub struct Software {
+    pub inbox: Inbox,
+    running: Vec<Running>,
+    pub pending: usize,
+    pub revision: u64,
+    pub catalog: Vec<Entry>,
+    pub catalog_ready: bool,
+    pub feed: Vec<Entry>,
+    pub found: Vec<Entry>,
+    pub installed: Vec<Entry>,
+    pub updates: Vec<(u8, String, String, bool)>,
+    pub notes: Vec<String>,
+    user_flathub: bool,
+    system_flathub: bool,
+    checked: i64,
+    pub query: String,
+    due: i64,
+    searching: Vec<Running>,
+    pub queue: Vec<Op>,
+    pub current: Option<(Op, Running)>,
+    pub progress: String,
+    pub removal: Option<(Entry, Result<Vec<String>, String>)>,
+    // The outcome of the last finished operation.
+    pub message: String,
+    pub announce: bool,
+    // The AppImage list is large and arrives after the others.
+    pub feeding: bool,
+}
+
+impl Software {
+    pub fn new() -> Self {
+        Self { inbox: Arc::new(Mutex::new(Vec::new())), running: Vec::new(), pending: 0, revision: 1, catalog: Vec::new(), catalog_ready: false,
+            feed: Vec::new(), found: Vec::new(), installed: Vec::new(), updates: Vec::new(),
+            notes: vec![String::new(), String::new(), String::new(), String::new()], user_flathub: false, system_flathub: false, checked: 0,
+            query: String::new(), due: 0, searching: Vec::new(), queue: Vec::new(), current: None, progress: String::new(), removal: None,
+            message: String::new(), announce: false, feeding: false }
+    }
+
+    pub fn loading(&self) -> bool { self.pending > 0 }
+
+    fn spawn<F: FnOnce(Running, Inbox) + Send + Drop + 'static>(&mut self, seconds: i64, work: F) -> Running {
+        let running = handle(seconds);
+        self.running.push(running.clone());
+        self.pending += 1;
+        let (shared, inbox) = (running.clone(), self.inbox.clone());
+        std::thread::spawn_detached(move || {
+            let done = inbox.clone();
+            work(shared, inbox);
+            post(&done, Reply::Idle);
+        });
+        running
+    }
+
+    // Called when the page opens. Lists are read again after six hours.
+    pub fn open(&mut self) {
+        let now = unsafe { g_get_monotonic_time() };
+        if self.checked != 0 && now - self.checked < RECHECK { return; }
+        self.refresh(false);
+    }
+
+    pub fn refresh(&mut self, fresh: bool) {
+        if self.pending > 0 { return; }
+        self.checked = unsafe { g_get_monotonic_time() };
+        for note in &mut self.notes { note.clear(); }
+        self.spawn(0, move |_running, inbox| post(&inbox, Reply::Catalog(catalog::load())));
+        for source in [FLATPAK, RPM, IMAGE, SNAP] { self.reload(source, fresh); }
+        self.feeding = true;
+        self.spawn(330, move |running, inbox| {
+            images::feed(fresh, &running, &inbox);
+            post(&inbox, Reply::Fed);
+        });
+        self.revision += 1;
+    }
+
+    // Installed applications and new versions of one source.
+    pub fn reload(&mut self, source: u8, fresh: bool) {
+        let program = match source { FLATPAK => "flatpak", RPM => "rpm", SNAP => "snap", _ => "" };
+        if !program.is_empty() && !installed(program) {
+            if let Some(note) = self.notes.get_mut(source as usize) { *note = format!("{} is not installed.", program); }
+            return;
+        }
+        match source {
+            FLATPAK => {
+                self.spawn(30, move |running, inbox| flatpak_installed(&running, &inbox));
+                self.spawn(120, move |running, inbox| flatpak_updates(&running, &inbox));
+            }
+            RPM => {
+                self.spawn(60, move |running, inbox| rpm_installed(&running, &inbox));
+                self.spawn(if fresh { 600 } else { 60 }, move |running, inbox| rpm_updates(fresh, &running, &inbox));
+            }
+            IMAGE => {
+                self.spawn(120, move |running, inbox| images::check(&running, &inbox));
+            }
+            _ => {
+                self.spawn(60, move |running, inbox| snap_installed(&running, &inbox));
+                self.spawn(90, move |running, inbox| snap_updates(&running, &inbox));
+            }
+        }
+    }
+
+    // The catalogs answer at once. The repositories and the Snap store are
+    // asked after typing pauses.
+    pub fn search(&mut self, query: &str) {
+        if query == self.query { return; }
+        self.query = query.to_string();
+        for running in &self.searching { kill(running); }
+        self.searching.clear();
+        self.found.clear();
+        self.due = if query.chars().count() < 3 { 0 } else { (unsafe { g_get_monotonic_time() }) + SECOND / 2 };
+        self.revision += 1;
+    }
+
+    fn ask(&mut self) {
+        self.due = 0;
+        let query = self.query.clone();
+        if query.contains("github.com/") {
+            if let Some(repo) = images::repository(&query) {
+                let mut entry = Entry::plain(IMAGE, &images::identifier(&repo), repo.split('/').nth(1).unwrap_or("Application"), "");
+                entry.summary = "The latest AppImage released by this GitHub project".to_string();
+                entry.origin = repo;
+                self.found.push(entry);
+                self.revision += 1;
+            }
+            return;
+        }
+        if safe(&query) && installed("dnf5") {
+            let wanted = query.clone();
+            let running = self.spawn(60, move |running, inbox| rpm_search(&wanted, &running, &inbox));
+            self.searching.push(running);
+        }
+        if safe(&query) && installed("snap") {
+            let wanted = query.clone();
+            let running = self.spawn(60, move |running, inbox| snap_search(&wanted, &running, &inbox));
+            self.searching.push(running);
+        }
+    }
+
+    pub fn has(&self, source: u8, id: &str) -> Option<&Entry> {
+        self.installed.iter().find(|e| e.source == source && e.id == id)
+    }
+
+    pub fn update(&self, source: u8, id: &str) -> Option<&(u8, String, String, bool)> {
+        self.updates.iter().find(|u| u.0 == source && u.1 == id)
+    }
+
+    pub fn state(&self, source: u8, id: &str) -> Option<&'static str> {
+        if let Some((op, _)) = &self.current {
+            if op.entry.source == source && op.entry.id == id {
+                return Some(match op.action { INSTALL => "Installing…", UPDATE => "Updating…", REMOVE => "Removing…", _ => "Downloading…" });
+            }
+        }
+        if self.queue.iter().any(|op| op.entry.source == source && op.entry.id == id) { return Some("Waiting…"); }
+        None
+    }
+
+    pub fn submit(&mut self, action: u8, entry: Entry, purge: bool) {
+        if self.state(entry.source, &entry.id).is_some() { return; }
+        self.queue.push(Op { action, entry, purge });
+        self.revision += 1;
+        self.advance();
+    }
+
+    fn advance(&mut self) {
+        if self.current.is_some() || self.queue.is_empty() { return; }
+        let op = self.queue.remove(0);
+        let running = handle(0);
+        let (shared, inbox, work) = (running.clone(), self.inbox.clone(), op.clone());
+        let user = self.user_flathub || !self.system_flathub;
+        self.progress.clear();
+        self.message.clear();
+        self.current = Some((op, running));
+        std::thread::spawn_detached(move || {
+            let result = perform(&work, user, &shared);
+            post(&inbox, Reply::Finished(work, result));
+        });
+        self.revision += 1;
+    }
+
+    // Downloads and Flatpak changes stop safely. The system package tools
+    // must be left to finish.
+    pub fn cancellable(&self) -> bool {
+        match &self.current { Some((op, _)) => op.action == DOWNLOAD || op.entry.source == FLATPAK || op.entry.source == IMAGE, None => false }
+    }
+
+    pub fn cancel(&mut self) {
+        self.queue.clear();
+        if self.cancellable() { if let Some((_, running)) = &self.current { kill(running); } }
+        self.revision += 1;
+    }
+
+    pub fn remove_preview(&mut self, entry: Entry) {
+        self.spawn(120, move |running, inbox| {
+            let result = rpm_removal(&entry.id, &running);
+            post(&inbox, Reply::Removal(entry, result));
+        });
+        self.revision += 1;
+    }
+
+    pub fn stop(&mut self) {
+        for running in &self.running { kill(running); }
+    }
+
+    // Apply whatever the workers delivered.
+    pub fn poll(&mut self) {
+        let now = unsafe { g_get_monotonic_time() };
+        if self.due != 0 && now >= self.due { self.ask(); }
+        for running in &self.running {
+            let late = { let state = running.lock(); state.deadline != 0 && now > state.deadline && state.child != 0 };
+            if late { kill(running); }
+        }
+        if let Some((_, running)) = &self.current {
+            let (watch, total) = { let state = running.lock(); (state.watch.clone(), state.total) };
+            if let Some(path) = watch {
+                let done = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                let line = if total > 0 { format!("{} of {}", disk::bytes(done), disk::bytes(total)) } else { disk::bytes(done) };
+                if line != self.progress { self.progress = line; }
+            }
+        }
+        let replies = std::mem::take(&mut *self.inbox.lock());
+        for reply in replies {
+            match reply {
+                Reply::Idle => {
+                    self.pending = self.pending.saturating_sub(1);
+                    if self.pending == 0 { self.running.clear(); }
+                }
+                Reply::Catalog(list) => { self.catalog = list; self.catalog_ready = true; }
+                Reply::Feed(list) => self.feed = list,
+                Reply::Fed => self.feeding = false,
+                Reply::Remotes(user, system) => { self.user_flathub = user; self.system_flathub = system; }
+                Reply::Installed(source, list) => {
+                    self.installed.retain(|e| e.source != source);
+                    self.installed.extend(list);
+                }
+                Reply::Updates(source, list) => {
+                    self.updates.retain(|u| u.0 != source);
+                    self.updates.extend(list.into_iter().map(|u| (source, u.0, u.1, u.2)));
+                }
+                Reply::Found(source, query, list) => {
+                    if query != self.query { continue; }
+                    self.found.retain(|e| e.source != source);
+                    self.found.extend(list);
+                }
+                Reply::Trouble(source, text) => { if let Some(note) = self.notes.get_mut(source as usize) { *note = text; } }
+                Reply::Removal(entry, result) => self.removal = Some((entry, result)),
+                Reply::Finished(op, result) => {
+                    self.current = None;
+                    self.progress.clear();
+                    let what = match op.action { INSTALL => "installed", UPDATE => "updated", REMOVE => "removed", _ => "downloaded" };
+                    self.message = match result {
+                        Ok(extra) => if extra.is_empty() { format!("{} {}.", op.entry.name, what) } else { format!("{} {}. {}", op.entry.name, what, extra) },
+                        Err(error) => format!("{} was not {}.\n{}", op.entry.name, what, error),
+                    };
+                    self.announce = true;
+                    if op.action != DOWNLOAD {
+                        self.updates.retain(|u| u.0 != op.entry.source || u.1 != op.entry.id);
+                        self.reload(op.entry.source, false);
+                    }
+                }
+            }
+            self.revision += 1;
+        }
+        self.advance();
+    }
+}
+
+fn flatpak_installed(running: &Running, inbox: &Inbox) {
+    let user = read(&["flatpak", "remotes", "--columns=name,options"], running).unwrap_or_default();
+    let has = |place: &str| user.lines().any(|l| {
+        let mut f = l.split('\t');
+        f.next() == Some("flathub") && f.next().is_some_and(|o| o.split(',').any(|p| p == place))
+    });
+    post(inbox, Reply::Remotes(has("user"), has("system")));
+    match read(&["flatpak", "list", "--app", "--columns=application,name,version,installation,origin"], running) {
+        Ok(out) => {
+            let mut list = Vec::new();
+            for line in out.lines() {
+                let fields: Vec<&str> = line.split('\t').collect();
+                let (Some(&id), Some(&name)) = (fields.get(0), fields.get(1)) else { continue; };
+                if !safe(id) { continue; }
+                let mut entry = Entry::plain(FLATPAK, id, name, fields.get(2).copied().unwrap_or(""));
+                entry.system = fields.get(3).copied() == Some("system");
+                entry.origin = fields.get(4).copied().unwrap_or("").to_string();
+                list.push(entry);
+            }
+            post(inbox, Reply::Installed(FLATPAK, list));
+        }
+        Err(e) => post(inbox, Reply::Trouble(FLATPAK, e)),
+    }
+}
+
+fn flatpak_updates(running: &Running, inbox: &Inbox) {
+    let mut list = Vec::new();
+    for (flag, system) in [("--user", false), ("--system", true)] {
+        match read(&["flatpak", "remote-ls", "--updates", "--app", flag, "--columns=application,version"], running) {
+            Ok(out) => for line in out.lines() {
+                let mut fields = line.split('\t');
+                let id = fields.next().unwrap_or("");
+                if safe(id) { list.push((id.to_string(), fields.next().unwrap_or("").to_string(), system)); }
+            },
+            Err(e) => post(inbox, Reply::Trouble(FLATPAK, format!("Could not check for updates. {}", e))),
+        }
+    }
+    post(inbox, Reply::Updates(FLATPAK, list));
+}
+
+// The name and icon that a menu entry shows, if it is shown at all.
+fn menu_entry(path: &str) -> Option<(String, String)> {
+    let text = fs::read_to_string(path).ok()?;
+    let (mut name, mut icon, mut main) = (String::new(), String::new(), false);
+    for line in text.lines() {
+        if line.starts_with('[') { main = line == "[Desktop Entry]"; continue; }
+        if !main { continue; }
+        if line == "NoDisplay=true" || line == "Hidden=true" { return None; }
+        if let Some(value) = line.strip_prefix("Name=") { name = value.to_string(); }
+        if let Some(value) = line.strip_prefix("Icon=") { icon = value.to_string(); }
+    }
+    if name.is_empty() { None } else { Some((name, icon)) }
+}
+
+// Installed packages that add an application to the menu.
+fn rpm_installed(running: &Running, inbox: &Inbox) {
+    let folders: Vec<String> = catalog::data_folders().iter().map(|d| format!("{}/applications/", d.to_string_lossy())).collect();
+    match read(&["rpm", "-qa", "--qf", "[%{=NAME}\t%{=VERSION}-%{=RELEASE}\t%{FILENAMES}\n]"], running) {
+        Ok(out) => {
+            let mut seen = HashSet::new();
+            let mut list = Vec::new();
+            for line in out.lines() {
+                if !line.ends_with(".desktop") || !line.contains("/applications/") { continue; }
+                let mut fields = line.split('\t');
+                let (Some(package), Some(version), Some(file)) = (fields.next(), fields.next(), fields.next()) else { continue; };
+                if !safe(package) || seen.contains(package) || !folders.iter().any(|d| file.starts_with(d.as_str())) { continue; }
+                let Some((name, icon)) = menu_entry(file) else { continue; };
+                seen.insert(package.to_string());
+                let mut entry = Entry::plain(RPM, package, &name, version);
+                entry.icon = icon;
+                entry.system = true;
+                list.push(entry);
+            }
+            post(inbox, Reply::Installed(RPM, list));
+        }
+        Err(e) => post(inbox, Reply::Trouble(RPM, e)),
+    }
+}
+
+fn rpm_updates(fresh: bool, running: &Running, inbox: &Inbox) {
+    if !installed("dnf5") { post(inbox, Reply::Trouble(RPM, "dnf5 is needed to list updates.".to_string())); return; }
+    let format = "%{name}\t%{evr}\t%{repoid}\n";
+    let result = if fresh { read(&["dnf5", "repoquery", "--upgrades", "--qf", format], running) }
+        else { read(&["dnf5", "-C", "repoquery", "--upgrades", "--qf", format], running) };
+    match result {
+        Ok(out) => {
+            let mut newest: HashMap<String, String> = HashMap::new();
+            for line in out.lines() {
+                let mut fields = line.split('\t');
+                let (Some(name), Some(version)) = (fields.next(), fields.next()) else { continue; };
+                if safe(name) { newest.insert(name.to_string(), version.to_string()); }
+            }
+            let mut list = Vec::new();
+            for (name, version) in newest.iter() { list.push((name.clone(), version.clone(), true)); }
+            post(inbox, Reply::Updates(RPM, list));
+        }
+        Err(e) => post(inbox, Reply::Trouble(RPM, format!("Could not check for updates. {}", e))),
+    }
+}
+
+fn rpm_search(query: &str, running: &Running, inbox: &Inbox) {
+    let pattern = format!("*{}*", query);
+    match read(&["dnf5", "-C", "repoquery", "--arch", "x86_64,noarch", "--qf", "%{name}\t%{evr}\t%{repoid}\t%{summary}\n", "--", &pattern], running) {
+        Ok(out) => {
+            let mut list: Vec<Entry> = Vec::new();
+            let mut spots: HashMap<String, usize> = HashMap::new();
+            for line in out.lines() {
+                let mut fields = line.split('\t');
+                let (Some(name), Some(version), Some(repo), Some(summary)) = (fields.next(), fields.next(), fields.next(), fields.next()) else { continue; };
+                if !safe(name) || name.ends_with("-debuginfo") || name.ends_with("-debugsource") { continue; }
+                let mut entry = Entry::plain(RPM, name, name, version);
+                entry.summary = summary.to_string();
+                entry.folded = format!("{}\n{}", name, summary).to_lowercase();
+                entry.origin = repo.to_string();
+                entry.system = true;
+                // Later repositories hold the newer version.
+                match spots.get(name) {
+                    Some(&at) => { if let Some(slot) = list.get_mut(at) { *slot = entry; } }
+                    None => { if list.len() < 400 { spots.insert(name.to_string(), list.len()); list.push(entry); } }
+                }
+            }
+            post(inbox, Reply::Found(RPM, query.to_string(), list));
+        }
+        Err(e) => post(inbox, Reply::Trouble(RPM, format!("Repository search failed. {}", e))),
+    }
+}
+
+const ESSENTIAL: [&str; 14] = ["dnf", "dnf5", "rpm", "systemd", "glibc", "bash", "sudo", "polkit", "PackageKit", "kernel", "grub2-common", "shim-x64", "plasma-desktop", "gnome-shell"];
+
+pub fn protected() -> HashSet<String> {
+    let mut list: HashSet<String> = ESSENTIAL.iter().map(|n| n.to_string()).collect();
+    for folder in ["/etc/dnf/protected.d", "/usr/share/dnf5/protected.d"] {
+        let Ok(files) = fs::read_dir(folder) else { continue; };
+        for file in files.flatten() {
+            let text = fs::read_to_string(file.path()).unwrap_or_default();
+            for line in text.lines() { if safe(line.trim()) { list.insert(line.trim().to_string()); } }
+        }
+    }
+    list
+}
+
+// What would leave together with a package. Essential packages stay.
+fn rpm_removal(name: &str, running: &Running) -> Result<Vec<String>, String> {
+    if !safe(name) { return Err("Unsupported package name.".to_string()); }
+    let keep = protected();
+    if keep.contains(name) || name.starts_with("kernel") { return Err(format!("{} is part of the system and cannot be removed here.", name)); }
+    if !installed("dnf5") { return Err("dnf5 is needed to check what a removal affects.".to_string()); }
+    let out = read(&["dnf5", "-C", "repoquery", "--installed", "--recursive", "--whatrequires", name, "--qf", "%{name}\n"], running)?;
+    let mut others: Vec<String> = out.lines().filter(|l| safe(l) && *l != name).map(|l| l.to_string()).collect();
+    others.sort_unstable_by(|a, b| a.cmp(b));
+    others.dedup_by(|a, b| a == b);
+    if let Some(vital) = others.iter().find(|n| keep.contains(n.as_str())) {
+        return Err(format!("Removing {} would also remove {}, which the system needs.", name, vital));
+    }
+    Ok(others)
+}
+
+// Fixed columns separated by spaces: name, version and notes.
+fn snap_rows(out: &str) -> Vec<Vec<&str>> {
+    out.lines().skip(1).map(|l| l.split_whitespace().collect::<Vec<&str>>()).filter(|f| f.len() >= 3).collect()
+}
+
+fn snap_installed(running: &Running, inbox: &Inbox) {
+    match read(&["snap", "list"], running) {
+        Ok(out) => {
+            let mut list = Vec::new();
+            for f in snap_rows(&out) {
+                let (Some(&name), Some(&version)) = (f.get(0), f.get(1)) else { continue; };
+                let notes = f.get(5).copied().unwrap_or("-");
+                if !safe(name) || notes.contains("base") || notes.contains("snapd") || name == "bare" || name.starts_with("core") { continue; }
+                let mut entry = Entry::plain(SNAP, name, name, version);
+                entry.system = true;
+                list.push(entry);
+            }
+            post(inbox, Reply::Installed(SNAP, list));
+        }
+        Err(e) => post(inbox, Reply::Trouble(SNAP, e)),
+    }
+}
+
+fn snap_updates(running: &Running, inbox: &Inbox) {
+    match run(&["snap", "refresh", "--list"], running) {
+        Ok(result) => {
+            let mut list = Vec::new();
+            if result.out.starts_with("Name") {
+                for f in snap_rows(&result.out) {
+                    let (Some(&name), Some(&version)) = (f.get(0), f.get(1)) else { continue; };
+                    if safe(name) { list.push((name.to_string(), version.to_string(), true)); }
+                }
+            }
+            if result.ok { post(inbox, Reply::Updates(SNAP, list)); }
+            else { post(inbox, Reply::Trouble(SNAP, format!("Could not check for updates. {}", reason(&result)))); }
+        }
+        Err(e) => post(inbox, Reply::Trouble(SNAP, e)),
+    }
+}
+
+fn snap_search(query: &str, running: &Running, inbox: &Inbox) {
+    match run(&["snap", "find", "--", query], running) {
+        Ok(result) => {
+            if !result.ok { post(inbox, Reply::Trouble(SNAP, format!("Store search failed. {}", reason(&result)))); return; }
+            let mut list = Vec::new();
+            for f in snap_rows(&result.out) {
+                let (Some(&name), Some(&version), Some(&publisher), Some(&notes)) = (f.get(0), f.get(1), f.get(2), f.get(3)) else { continue; };
+                if !safe(name) { continue; }
+                let mut entry = Entry::plain(SNAP, name, name, version);
+                entry.summary = f.get(4..).unwrap_or(&[]).join(" ");
+                entry.folded = format!("{}\n{}", name, entry.summary).to_lowercase();
+                entry.origin = publisher.trim_end_matches('*').to_string();
+                entry.classic = notes.contains("classic");
+                entry.system = true;
+                list.push(entry);
+            }
+            post(inbox, Reply::Found(SNAP, query.to_string(), list));
+        }
+        Err(e) => post(inbox, Reply::Trouble(SNAP, format!("Store search failed. {}", e))),
+    }
+}
+
+pub fn downloads() -> PathBuf {
+    let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    unsafe {
+        let custom = g_get_user_special_dir(2);
+        let folder = if custom.is_null() { home.join("Downloads") } else { PathBuf::from(disk::text(custom)) };
+        if folder == home { home.join("Downloads") } else { folder }
+    }
+}
+
+// Carry out one operation on a worker. The text adds to the success message.
+fn perform(op: &Op, user_flathub: bool, running: &Running) -> Result<String, String> {
+    let e = &op.entry;
+    if e.source == IMAGE { return images::perform(op, running); }
+    if !safe(&e.id) { return Err("Unsupported package name.".to_string()); }
+    let id = e.id.as_str();
+    if e.source == FLATPAK {
+        let scope = if op.action == INSTALL { if user_flathub { "--user" } else { "--system" } } else if e.system { "--system" } else { "--user" };
+        let done = match op.action {
+            INSTALL => read(&["flatpak", "install", scope, "--noninteractive", "-y", "flathub", id], running),
+            UPDATE => read(&["flatpak", "update", scope, "--noninteractive", "-y", id], running),
+            REMOVE => if op.purge { read(&["flatpak", "uninstall", scope, "--noninteractive", "-y", "--delete-data", id], running) }
+                else { read(&["flatpak", "uninstall", scope, "--noninteractive", "-y", id], running) },
+            _ => Err("Flatpak applications have no single file to download.".to_string()),
+        };
+        return done.map(|_| String::new());
+    }
+    if e.source == RPM {
+        if op.action == DOWNLOAD {
+            let folder = downloads();
+            fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+            let place = folder.to_str().ok_or("The Downloads path must be UTF-8.".to_string())?;
+            read(&["dnf5", "download", "--arch", "x86_64,noarch", "--destdir", place, id], running)?;
+            return Ok(format!("Saved in {}.", place));
+        }
+        let verb = match op.action { INSTALL => "install", UPDATE => "update", _ => "remove" };
+        return read(&["pkcon", "--noninteractive", verb, id], running).map(|_| String::new());
+    }
+    let done = match op.action {
+        INSTALL => if e.classic { read(&["snap", "install", "--classic", id], running) } else { read(&["snap", "install", id], running) },
+        UPDATE => read(&["snap", "refresh", id], running),
+        REMOVE => if op.purge { read(&["snap", "remove", "--purge", id], running) } else { read(&["snap", "remove", id], running) },
+        _ => {
+            let folder = downloads();
+            fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+            let place = folder.to_str().ok_or("The Downloads path must be UTF-8.".to_string())?;
+            let target = format!("--target-directory={}", place);
+            read(&["snap", "download", &target, id], running)?;
+            return Ok(format!("Saved in {}.", place));
+        }
+    };
+    done.map(|_| String::new())
+}
+
+pub fn launch(entry: &Entry) -> Result<(), String> {
+    if !safe(&entry.id) { return Err("Unsupported name.".to_string()); }
+    let program = match entry.source { FLATPAK => "flatpak", SNAP => "snap", _ => "gtk-launch" };
+    let owned: Vec<std::ffi::CString> = if entry.source == IMAGE { vec![z(&images::path_of(&entry.id)?)] }
+        else if entry.source == RPM { vec![z(program), z(&desktop_of(&entry.id))] }
+        else { vec![z(program), z("run"), z(&entry.id)] };
+    let mut argv: Vec<S> = owned.iter().map(|a| a.as_ptr()).collect();
+    argv.push(std::ptr::null::<i8>());
+    unsafe {
+        let mut err = std::ptr::null_mut::<GError>();
+        let child = g_subprocess_newv(argv.as_ptr(), 0, &mut err);
+        if child.is_null() { return Err(disk::gio_error(err)); }
+        g_object_unref(child);
+    }
+    Ok(())
+}
+
+// The menu entry of a package is usually named after it.
+fn desktop_of(package: &str) -> String {
+    for base in catalog::data_folders() {
+        let Ok(files) = fs::read_dir(base.join("applications")) else { continue; };
+        for file in files.flatten() {
+            let name = file.file_name().to_string_lossy().to_string();
+            let Some(stem) = name.strip_suffix(".desktop") else { continue; };
+            if stem == package || stem.rsplit('.').next().is_some_and(|last| last.eq_ignore_ascii_case(package)) { return stem.to_string(); }
+        }
+    }
+    package.to_string()
+}

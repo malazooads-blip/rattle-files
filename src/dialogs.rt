@@ -258,6 +258,7 @@ impl App {
                 ("Ctrl+wheel", "Resize file icons"),
                 ("Ctrl+0", "Reset icon size"),
                 ("F5", "Refresh"),
+                ("Software: Ctrl+F", "Search applications"),
             ]);
             shortcut_group(left, "HISTORY", &[
                 ("Ctrl+Z", "Undo"),

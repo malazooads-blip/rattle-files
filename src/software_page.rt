@@ -1,0 +1,509 @@
+//! The Software page. Each pane builds its own on first use; the lists and the
+//! running operation are shared by all of them.
+use crate::{App, images, software, theme};
+use crate::disk::{clean, z};
+use crate::ffi::*;
+use crate::software::{Entry, DOWNLOAD, FLATPAK, IMAGE, INSTALL, REMOVE, RPM, SNAP, SOURCES, UPDATE};
+use crate::ui::*;
+use std::collections::HashMap;
+
+pub const ID: usize = 4000000;
+const TAB: usize = 0;
+const SOURCE: usize = 10;
+const MORE: usize = 20;
+const STOP: usize = 21;
+const TYPED: usize = 22;
+const CATEGORY: usize = 30;
+const ROW: usize = 100;
+const STEP: usize = 60;
+
+const CATEGORIES: [(&str, &str); 11] = [("All", ""), ("Internet", "Network"), ("Media", "AudioVideo"), ("Graphics", "Graphics"), ("Office", "Office"),
+    ("Development", "Development"), ("Games", "Game"), ("Education", "Education"), ("Science", "Science"), ("System", "System"), ("Utilities", "Utility")];
+
+#[derive(Drop)]
+pub struct Page {
+    pub root: P,
+    pub entry: P,
+    list: P,
+    status: P,
+    stop: P,
+    groups: P,
+    tabs: Vec<P>,
+    sources: Vec<P>,
+    categories: Vec<P>,
+    tab: usize,
+    source: usize,
+    category: usize,
+    shown: usize,
+    open: Option<(u8, String)>,
+    // The entries behind the row buttons.
+    rows: Vec<Entry>,
+    seen: u64,
+}
+
+impl Page {
+    pub fn new() -> Self {
+        Self { root: nil(), entry: nil(), list: nil(), status: nil(), stop: nil(), groups: nil(), tabs: Vec::new(), sources: Vec::new(), categories: Vec::new(),
+            tab: 0, source: 0, category: 0, shown: STEP, open: None, rows: Vec::new(), seen: 0 }
+    }
+}
+
+unsafe fn command(caption: &str, icon: &str, hint: &str, style: &str, id: usize, view: usize, data: P) -> P {
+    unsafe {
+        let w = button(icon, caption, hint, style, ID + id, data);
+        crate::view::mark(w, view);
+        w
+    }
+}
+
+unsafe fn text(value: &str, style: &str, width: i32) -> P {
+    unsafe { short_label(&clean(value), style, width) }
+}
+
+fn build(page: &mut Page, view: usize, query: &str, data: P) {
+    unsafe {
+        page.root = gtk_box_new(1, 6);
+        let top = gtk_box_new(0, 6);
+        margin(top, 21, 0);
+        page.entry = gtk_search_entry_new();
+        crate::view::mark(page.entry, view);
+        gtk_entry_set_placeholder_text(page.entry, c"Search applications, or paste a GitHub project address".as_ptr());
+        gtk_entry_set_text(page.entry, z(query).as_ptr());
+        connect(page.entry, "changed", ID + TYPED, data);
+        pack(top, page.entry, true);
+        for (i, name) in ["Discover", "Installed", "Updates"].iter().enumerate() {
+            let w = command(name, "", "", "tool", TAB + i, view, data);
+            pack(top, w, false);
+            page.tabs.push(w);
+        }
+        pack(page.root, top, false);
+        let filters = gtk_box_new(0, 2);
+        margin(filters, 21, 0);
+        for (i, name) in ["All sources", "Flathub", "RPM", "AppImage", "Snap"].iter().enumerate() {
+            let w = command(name, "", "", "tool", SOURCE + i, view, data);
+            pack(filters, w, false);
+            page.sources.push(w);
+        }
+        pack(page.root, filters, false);
+        page.groups = gtk_box_new(0, 0);
+        margin(page.groups, 21, 0);
+        for (i, group) in CATEGORIES.iter().enumerate() {
+            let w = command(group.0, "", "", "tool", CATEGORY + i, view, data);
+            class(w, "sub", true);
+            pack(page.groups, w, false);
+            page.categories.push(w);
+        }
+        // Narrow windows scroll the categories sideways.
+        let strip = gtk_scrolled_window_new(nil(), nil());
+        gtk_scrolled_window_set_policy(strip, 3, 2);
+        gtk_container_add(strip, page.groups);
+        pack(page.root, strip, false);
+        let line = gtk_box_new(0, 8);
+        margin(line, 27, 0);
+        // Room for one message, so rows do not move when one appears.
+        gtk_widget_set_size_request(line, -1, 30);
+        page.status = label("", "muted");
+        gtk_label_set_line_wrap(page.status, 1);
+        gtk_label_set_max_width_chars(page.status, 60);
+        gtk_label_set_selectable(page.status, 1);
+        gtk_widget_set_can_focus(page.status, 0);
+        pack(line, page.status, true);
+        page.stop = command("Cancel", "process-stop-symbolic", "", "tool", STOP, view, data);
+        pack(line, page.stop, false);
+        pack(page.root, line, false);
+        pack(page.root, gtk_separator_new(0), false);
+        page.list = gtk_box_new(1, 2);
+        margin(page.list, 12, 6);
+        pack(page.root, scroll(page.list), true);
+        gtk_widget_show_all(page.root);
+    }
+}
+
+unsafe fn picture(entry: &Entry) -> P {
+    unsafe {
+        let mut pix = nil();
+        if entry.icon.starts_with('/') { pix = gdk_pixbuf_new_from_file_at_scale(z(&entry.icon).as_ptr(), 40, 40, 1, nil()); }
+        if pix.is_null() {
+            let name = if entry.icon.is_empty() || entry.icon.starts_with('/') { if entry.source == IMAGE { "application-x-executable" } else { "package-x-generic" } }
+                else { entry.icon.as_str() };
+            pix = theme::icon(name, 40);
+        }
+        let image = gtk_image_new_from_pixbuf(pix);
+        if !pix.is_null() { g_object_unref(pix); }
+        gtk_widget_set_size_request(image, 44, 44);
+        image
+    }
+}
+
+fn rank(entry: &Entry, query: &str) -> Option<u8> {
+    if query.is_empty() { return Some(0); }
+    if !entry.folded.contains(query) { return None; }
+    let name = entry.folded.split('\n').next().unwrap_or("");
+    Some(if name == query { 0 } else if name.starts_with(query) { 1 } else if name.contains(query) { 2 } else { 3 })
+}
+
+impl App {
+    // The entries the page lists, best matches first.
+    fn software_list(&self) -> Vec<Entry> {
+        let soft = &self.software;
+        let page = &self.v.page;
+        let query = soft.query.trim().to_lowercase();
+        let wanted = if page.source == 0 { None } else { Some((page.source - 1) as u8) };
+        let group = CATEGORIES.get(page.category).map(|c| c.1).unwrap_or("");
+        let mut known: HashMap<(u8, &str), &Entry> = HashMap::new();
+        for e in &soft.catalog { known.insert((e.source, e.id.as_str()), e); }
+        for e in &soft.feed { known.insert((e.source, e.id.as_str()), e); }
+        let mut found: Vec<(u8, &str, &Entry)> = Vec::new();
+        let linked = query.contains("github.com/");
+        if page.tab == 0 {
+            let lists: [&Vec<Entry>; 3] = [&soft.catalog, &soft.feed, &soft.found];
+            for (n, list) in lists.iter().enumerate() {
+                for e in list.iter() {
+                    if wanted.is_some_and(|s| s != e.source) { continue; }
+                    // The catalog describes a package better than the repository.
+                    if n == 2 && e.source != IMAGE && known.contains_key(&(e.source, e.id.as_str())) { continue; }
+                    if linked { if n == 2 { found.push((0, e.name.as_str(), e)); } continue; }
+                    if query.is_empty() && !group.is_empty() && !e.categories.split(';').any(|c| c == group) { continue; }
+                    let Some(score) = rank(e, &query) else { continue; };
+                    found.push((score, e.name.as_str(), e));
+                }
+            }
+        } else {
+            for e in &soft.installed {
+                if wanted.is_some_and(|s| s != e.source) { continue; }
+                if page.tab == 2 && soft.update(e.source, &e.id).is_none() { continue; }
+                let shown = known.get(&(e.source, e.id.as_str())).map(|c| c.name.as_str()).unwrap_or(e.name.as_str());
+                if !query.is_empty() && !e.folded.contains(&query) && !shown.to_lowercase().contains(&query) { continue; }
+                found.push((0, shown, e));
+            }
+        }
+        found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+        let limit = page.shown;
+        let total = found.len();
+        let mut list = Vec::new();
+        for (i, hit) in found.iter().enumerate() {
+            if i >= limit { break; }
+            let e = hit.2;
+            let mut entry = e.clone();
+            // Installed entries borrow the picture and words of the catalog.
+            if page.tab != 0 {
+                if let Some(c) = known.get(&(e.source, e.id.as_str())) {
+                    entry.name = c.name.clone();
+                    entry.summary = c.summary.clone();
+                    entry.detail = c.detail.clone();
+                    if !c.icon.is_empty() { entry.icon = c.icon.clone(); }
+                }
+            } else if let Some(have) = soft.has(e.source, &e.id) {
+                entry.system = have.system;
+                if e.version.is_empty() { entry.version = have.version.clone(); }
+                if e.source == IMAGE { entry.origin = have.origin.clone(); }
+            }
+            list.push(entry);
+        }
+        // The count travels in the length: a final empty entry means more.
+        if total > limit { list.push(Entry::plain(IMAGE, "", "", &total.to_string())); }
+        list
+    }
+
+    fn software_row(&mut self, index: usize, entry: &Entry) {
+        let view = self.v.id;
+        let data = self.data;
+        let base = ROW + index * 8;
+        let soft = &self.software;
+        let have = soft.has(entry.source, &entry.id);
+        let newer = soft.update(entry.source, &entry.id).filter(|_| have.is_some());
+        let source = SOURCES.get(entry.source as usize).copied().unwrap_or("");
+        let mut facts = source.to_string();
+        let version = match have { Some(h) if !h.version.is_empty() => h.version.clone(), _ => entry.version.clone() };
+        if !version.is_empty() { facts.push_str(&format!("  ·  {}", version)); }
+        if let Some(u) = newer { facts = format!("{}  ·  {}  →  {}", source, version, u.2); }
+        unsafe {
+            let outer = gtk_box_new(1, 0);
+            let row = gtk_box_new(0, 4);
+            let details = command("", "", "Show details", "place", base, view, data);
+            let children = gtk_container_get_children(details);
+            if !children.is_null() { gtk_widget_destroy((*children).data); g_list_free(children); }
+            let inside = gtk_box_new(0, 14);
+            pack(inside, picture(entry), false);
+            let words = gtk_box_new(1, 0);
+            let head = gtk_box_new(0, 10);
+            pack(head, text(&entry.name, "strong", 44), false);
+            pack(head, text(&facts, "muted", 48), false);
+            pack(words, head, false);
+            if !entry.summary.is_empty() { pack(words, text(&entry.summary, "sub", 80), false); }
+            pack(inside, words, true);
+            gtk_container_add(details, inside);
+            gtk_widget_set_size_request(details, -1, 56);
+            pack(row, details, true);
+            if have.is_some() {
+                pack(row, command("", "media-playback-start-symbolic", "Open", "tool", base + 3, view, data), false);
+            }
+            if entry.source == RPM || entry.source == SNAP || (entry.source == IMAGE && !entry.origin.is_empty()) {
+                pack(row, command("", "document-save-symbolic", "Download the file to Downloads", "tool", base + 2, view, data), false);
+            }
+            let state = soft.state(entry.source, &entry.id);
+            let main = if let Some(state) = state {
+                let w = command(state, "", "", "tool", base + 5, view, data);
+                gtk_widget_set_sensitive(w, 0);
+                w
+            } else if have.is_none() {
+                command("Install", "", "", "action", base + 1, view, data)
+            } else if newer.is_some() {
+                pack(row, command("", "user-trash-symbolic", "Remove", "tool", base + 4, view, data), false);
+                command("Update", "", "", "action", base + 1, view, data)
+            } else {
+                let w = command("Remove", "", "", "tool", base + 4, view, data);
+                class(w, "danger", true);
+                w
+            };
+            gtk_widget_set_size_request(main, 96, 34);
+            pack(row, main, false);
+            pack(outer, row, false);
+            if self.v.page.open.as_ref().is_some_and(|o| o.0 == entry.source && o.1 == entry.id) {
+                let mut about = if entry.detail.trim().is_empty() { entry.summary.clone() } else { entry.detail.trim().to_string() };
+                about.push_str(&format!("\n\nSource: {}   ·   Name: {}", source, entry.id));
+                if !entry.origin.is_empty() { about.push_str(&format!("   ·   From: {}{}", if entry.source == IMAGE { "github.com/" } else { "" }, entry.origin)); }
+                if entry.classic { about.push_str("\nThis snap runs with full access to the system."); }
+                let w = label("", "sub");
+                gtk_label_set_text(w, z(about.trim()).as_ptr());
+                gtk_label_set_line_wrap(w, 1);
+                gtk_label_set_max_width_chars(w, 80);
+                gtk_label_set_selectable(w, 1);
+                gtk_widget_set_can_focus(w, 0);
+                gtk_widget_set_margin_start(w, 70);
+                gtk_widget_set_margin_bottom(w, 10);
+                pack(outer, w, false);
+            }
+            gtk_widget_show_all(outer);
+            pack(self.v.page.list, outer, false);
+        }
+    }
+
+    fn software_rebuild(&mut self) {
+        if self.v.page.root.is_null() { return; }
+        let mut list = self.software_list();
+        let mut total = list.len();
+        if list.last().is_some_and(|e| e.id.is_empty()) {
+            if let Some(last) = list.pop() { total = last.version.parse::<usize>().unwrap_or(total); }
+        }
+        self.v.page.seen = self.software.revision;
+        self.v.page.rows = list.clone();
+        unsafe {
+            let children = gtk_container_get_children(self.v.page.list);
+            let mut node = children;
+            while !node.is_null() { gtk_widget_destroy((*node).data); node = (*node).next; }
+            g_list_free(children);
+            for (i, entry) in list.iter().enumerate() { self.software_row(i, entry); }
+            if total > list.len() {
+                let w = command("Show more", "", "", "tool", MORE, self.v.id, self.data);
+                gtk_widget_show_all(w);
+                pack(self.v.page.list, w, false);
+            }
+            if list.is_empty() {
+                let waiting = self.software.loading() || (self.v.page.tab == 0 && !self.software.catalog_ready);
+                let none = if waiting { "Loading…" } else if self.v.page.tab == 2 { "No updates found" } else if self.v.page.tab == 1 { "No applications found" } else { "Nothing matches" };
+                let w = label(none, "muted");
+                gtk_label_set_xalign(w, 0.5);
+                gtk_widget_set_margin_top(w, 40);
+                gtk_widget_show_all(w);
+                pack(self.v.page.list, w, false);
+            }
+            let page = &self.v.page;
+            for (i, &w) in page.tabs.iter().enumerate() { class(w, "active", i == page.tab); }
+            for (i, &w) in page.sources.iter().enumerate() { class(w, "active", i == page.source); }
+            for (i, &w) in page.categories.iter().enumerate() { class(w, "active", i == page.category); }
+            let strip = gtk_widget_get_parent(gtk_widget_get_parent(page.groups));
+            gtk_widget_set_visible(strip, (page.tab == 0 && self.software.query.trim().is_empty()) as i32);
+            let waiting = self.software.installed.iter().filter(|e| self.software.update(e.source, &e.id).is_some()).count();
+            if let Some(&w) = page.tabs.get(2) {
+                let caption = if waiting == 0 { "Updates".to_string() } else { format!("Updates ({})", waiting) };
+                let inner = gtk_container_get_children(w);
+                if !inner.is_null() {
+                    let parts = gtk_container_get_children((*inner).data);
+                    if !parts.is_null() { set_label((*parts).data, &caption); g_list_free(parts); }
+                    g_list_free(inner);
+                }
+            }
+            if !self.background {
+                set_label(self.ui.count, &format!("{} {}", total, if total == 1 { "application" } else { "applications" }));
+            }
+        }
+        self.software_status();
+    }
+
+    fn software_status(&self) {
+        if self.v.page.root.is_null() { return; }
+        let soft = &self.software;
+        let mut lines = Vec::new();
+        if let Some((op, _)) = &soft.current {
+            let what = match op.action { INSTALL => "Installing", UPDATE => "Updating", REMOVE => "Removing", _ => "Downloading" };
+            let mut line = format!("{} {}…", what, op.entry.name);
+            if !soft.progress.is_empty() { line.push_str(&format!("   ·   {}", soft.progress)); }
+            if op.entry.system && op.action != DOWNLOAD && op.entry.source != IMAGE { line.push_str("   ·   The system may ask for your password."); }
+            if !soft.queue.is_empty() { line.push_str(&format!("   ·   {} waiting", soft.queue.len())); }
+            lines.push(line);
+        } else if !soft.message.is_empty() { lines.push(soft.message.clone()); }
+        for (i, note) in soft.notes.iter().enumerate() {
+            let relevant = self.v.page.source == 0 || self.v.page.source == i + 1;
+            if relevant && !note.is_empty() { lines.push(format!("{}: {}", SOURCES.get(i).copied().unwrap_or(""), note.replace('\n', " ").chars().take(160).collect::<String>())); }
+        }
+        if soft.loading() && lines.is_empty() {
+            let only_feed = soft.feeding && soft.pending == 1;
+            lines.push(if only_feed { "Still downloading the AppImage list. Everything else is ready." } else { "Reading application lists…" }.to_string());
+        }
+        let message = lines.join("\n");
+        unsafe {
+            if crate::disk::text(gtk_label_get_text(self.v.page.status)) != message { set_label(self.v.page.status, &message); }
+            gtk_widget_set_visible(self.v.page.stop, (soft.cancellable() || !soft.queue.is_empty()) as i32);
+        }
+    }
+
+    // Make the page of the active pane visible.
+    pub fn show_software(&mut self) {
+        if self.v.page.root.is_null() {
+            build(&mut self.v.page, self.v.id, &self.software.query, self.data);
+            unsafe { gtk_stack_add_named(self.v.w.pages, self.v.page.root, c"software".as_ptr()); }
+        }
+        self.software.open();
+        unsafe {
+            if crate::disk::text(gtk_entry_get_text(self.v.page.entry)) != self.software.query {
+                gtk_entry_set_text(self.v.page.entry, z(&self.software.query).as_ptr());
+            }
+            gtk_stack_set_visible_child(self.v.w.pages, self.v.page.root);
+        }
+        self.software_rebuild();
+    }
+
+    pub fn focus_software(&self) {
+        if self.background || self.v.page.root.is_null() { return; }
+        unsafe { gtk_widget_grab_focus(self.v.page.entry); }
+    }
+
+    pub fn poll_software(&mut self) {
+        self.software.poll();
+        if self.software.announce {
+            self.software.announce = false;
+            let line = self.software.message.lines().next().unwrap_or("").to_string();
+            self.activity.record(line.clone());
+            self.notify(&line);
+        }
+        if let Some((entry, result)) = self.software.removal.take() {
+            match result {
+                Ok(others) => {
+                    let mut question = format!("Remove {}?", entry.name);
+                    if !others.is_empty() {
+                        question.push_str(&format!("\n\nThese packages depend on it and may be removed too ({}):\n{}", others.len(), others.iter().take(20).map(|s| s.as_str()).collect::<Vec<&str>>().join(", ")));
+                        if others.len() > 20 { question.push_str(" …"); }
+                    }
+                    if self.confirm("Remove application", &question, "Remove", "").is_some() { self.software.submit(REMOVE, entry, false); }
+                }
+                Err(e) => self.error("Cannot remove", &e),
+            }
+        }
+        self.each_view(|app| {
+            if !in_software(&app.v.cwd) || app.v.page.root.is_null() { return; }
+            if app.v.page.seen != app.software.revision { app.software_rebuild(); }
+            else { app.software_status(); }
+        });
+    }
+
+    // Ask first. With `extra` set, the answer is whether that box was ticked.
+    fn confirm(&self, title: &str, question: &str, action: &str, extra: &str) -> Option<bool> {
+        unsafe {
+            let (dialog, pane) = crate::dialogs::dialog(self.ui.win, title);
+            crate::dialogs::paragraph(pane, question);
+            let tick = if extra.is_empty() { nil() } else { crate::settings::check(pane, extra, false) };
+            crate::dialogs::buttons(dialog, action, action == "Remove");
+            gtk_widget_show_all(dialog);
+            let yes = gtk_dialog_run(dialog) == -5;
+            let ticked = !tick.is_null() && gtk_toggle_button_get_active(tick) != 0;
+            gtk_widget_destroy(dialog);
+            if yes { Some(ticked) } else { None }
+        }
+    }
+
+    fn software_install(&mut self, entry: Entry) {
+        let warning = if entry.source == IMAGE {
+            Some(format!("Install {} from github.com/{}?\n\nThe latest release is downloaded. An AppImage runs with your full permissions, so install only from projects you trust.", entry.name, entry.origin))
+        } else if entry.source == SNAP && entry.classic {
+            Some(format!("Install {}?\n\nThis snap runs with full access to the system, not in a sandbox.", entry.name))
+        } else { None };
+        if let Some(question) = warning { if self.confirm("Install application", &question, "Install", "").is_none() { return; } }
+        self.software.submit(INSTALL, entry, false);
+    }
+
+    fn software_remove(&mut self, entry: Entry) {
+        if entry.source == RPM { self.software.remove_preview(entry); return; }
+        let data = if entry.source == FLATPAK || entry.source == SNAP { "Also delete its settings and data" } else { "" };
+        let question = format!("Remove {}?", entry.name);
+        if let Some(purge) = self.confirm("Remove application", &question, "Remove", data) { self.software.submit(REMOVE, entry, purge); }
+    }
+
+    pub fn software_action(&mut self, code: usize) {
+        if !in_software(&self.v.cwd) || self.v.page.root.is_null() { return; }
+        if code == TYPED {
+            let query = unsafe { crate::disk::text(gtk_entry_get_text(self.v.page.entry)) };
+            if query == self.software.query { return; }
+            self.v.page.shown = STEP;
+            self.v.page.open = None;
+            // Typing searches everything, not only the chosen category.
+            self.software.search(&query);
+            return;
+        }
+        if code == STOP { self.software.cancel(); return; }
+        if code >= ROW {
+            let (row, kind) = ((code - ROW) / 8, (code - ROW) % 8);
+            let Some(entry) = self.v.page.rows.get(row).map(|e| e.clone()) else { return; };
+            match kind {
+                0 => {
+                    let key = (entry.source, entry.id.clone());
+                    let same = self.v.page.open.as_ref().is_some_and(|o| o.0 == key.0 && o.1 == key.1);
+                    self.v.page.open = if same { None } else { Some(key) };
+                    self.software_rebuild();
+                }
+                1 => {
+                    if self.software.has(entry.source, &entry.id).is_none() { self.software_install(entry); }
+                    else {
+                        let mut entry = entry;
+                        if let Some(u) = self.software.update(entry.source, &entry.id) { entry.system = u.3; }
+                        self.software.submit(UPDATE, entry, false);
+                    }
+                }
+                2 => self.software.submit(DOWNLOAD, entry, false),
+                3 => { if let Err(e) = software::launch(&entry) { self.error("Unable to open", &e); } }
+                4 => {
+                    let mut entry = entry;
+                    if let Some(have) = self.software.has(entry.source, &entry.id) { entry.system = have.system; }
+                    self.software_remove(entry);
+                }
+                _ => (),
+            }
+            return;
+        }
+        if code >= CATEGORY { self.v.page.category = code - CATEGORY; }
+        else if code == MORE { self.v.page.shown += STEP; }
+        else if code >= SOURCE { self.v.page.source = code - SOURCE; }
+        else if code >= TAB { self.v.page.tab = code - TAB; }
+        if code != MORE { self.v.page.shown = STEP; self.v.page.open = None; }
+        self.software_rebuild();
+    }
+
+    // Keys while the page is shown. Everything else types into the search box.
+    pub fn software_key(&mut self, code: u32, ctrl: bool, alt: bool) -> i32 {
+        if code == 0xff1b && !self.software.query.is_empty() {
+            unsafe { gtk_entry_set_text(self.v.page.entry, c"".as_ptr()); }
+            self.software.search("");
+            return 1;
+        }
+        if ctrl && code == 102 { self.focus_software(); return 1; }
+        if ctrl && code == 108 { self.action(LOCATION); return 1; }
+        if ctrl && code == 44 { self.action(APPEARANCE); return 1; }
+        if code == 0xffc2 || (ctrl && code == 114) { self.action(REFRESH); return 1; }
+        if code == 0xffbe { self.action(HELP); return 1; }
+        if code == 0xffc6 { self.action(SIDEBAR); return 1; }
+        if alt && code == 0xff51 { self.action(BACK); return 1; }
+        if alt && code == 0xff53 { self.action(FORWARD); return 1; }
+        if alt && code == 0xff50 { let home = self.home.clone(); self.browse(&home, PLACE); return 1; }
+        0
+    }
+}

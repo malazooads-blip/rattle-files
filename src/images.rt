@@ -1,0 +1,310 @@
+//! AppImages from the AppImageHub list or a GitHub project. Downloads use
+//! HTTPS only, are checked against the published SHA-256 and never run here.
+use crate::disk::{self, path_z, z};
+use crate::ffi::*;
+use crate::json::{self, Value};
+use crate::software::{self, Entry, Inbox, Op, Reply, Running, IMAGE};
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+const FEED: &str = "https://appimage.github.io/feed.json";
+
+// One installed AppImage that this program downloaded.
+#[derive(Clone, Drop)]
+pub struct Record { pub id: String, pub repo: String, pub tag: String, pub sha: String, pub file: String, pub name: String }
+
+#[derive(Drop)]
+pub struct Asset { pub name: String, pub url: String, pub size: u64, pub sha: String, pub tag: String }
+
+fn data() -> PathBuf { unsafe { PathBuf::from(disk::text(g_get_user_data_dir())) } }
+fn folder() -> PathBuf { data().join("rattle-files/AppImages") }
+fn registry() -> PathBuf { data().join("rattle-files/appimages.tsv") }
+fn cache() -> PathBuf { unsafe { PathBuf::from(disk::text(g_get_user_cache_dir())).join("rattle-files/appimages.json") } }
+fn shortcut(id: &str) -> PathBuf { data().join("applications").join(format!("rattle-image-{}.desktop", id)) }
+
+pub fn identifier(text: &str) -> String {
+    let last = text.rsplit('/').next().unwrap_or(text);
+    last.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(48).collect()
+}
+
+fn part(text: &str) -> bool {
+    !text.is_empty() && text.len() < 100 && !text.starts_with('.') && !text.starts_with('-')
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+// "owner/name" from a project address.
+pub fn repository(address: &str) -> Option<String> {
+    let rest = address.split("github.com/").nth(1).unwrap_or(address);
+    let mut pieces = rest.split(|c| c == '/' || c == '?' || c == '#');
+    let owner = pieces.next()?;
+    let name = pieces.next()?;
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    if part(owner) && part(name) { Some(format!("{}/{}", owner, name)) } else { None }
+}
+
+pub fn records() -> Vec<Record> {
+    let text = fs::read_to_string(registry()).unwrap_or_default();
+    let mut list = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let get = |i: usize| f.get(i).copied().unwrap_or("").to_string();
+        if f.len() < 6 || !software::safe(&get(0)) || get(4).contains('/') { continue; }
+        list.push(Record { id: get(0), repo: get(1), tag: get(2), sha: get(3), file: get(4), name: get(5) });
+    }
+    list
+}
+
+fn save(list: &[Record]) -> Result<(), String> {
+    let mut text = String::new();
+    for r in list { text.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\n", r.id, r.repo, r.tag, r.sha, r.file, disk::clean(&r.name))); }
+    write(&registry(), &text)
+}
+
+fn write(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    unsafe {
+        let mut err = std::ptr::null_mut::<GError>();
+        if g_file_set_contents(path_z(path).as_ptr(), text.as_ptr() as S, text.len() as isize, &mut err) == 0 { return Err(disk::gio_error(err)); }
+    }
+    Ok(())
+}
+
+// Menu entries of AppImages added with "Install AppImage for me".
+fn manual(known: &[Record]) -> Vec<Entry> {
+    let mut list = Vec::new();
+    let Ok(files) = fs::read_dir(data().join("applications")) else { return list; };
+    for file in files.flatten() {
+        let name = file.file_name().to_string_lossy().to_string();
+        let Some(id) = name.strip_prefix("rattle-image-").and_then(|n| n.strip_suffix(".desktop")) else { continue; };
+        if !software::safe(id) || known.iter().any(|r| r.id == id) { continue; }
+        let text = fs::read_to_string(file.path()).unwrap_or_default();
+        let title = text.lines().filter_map(|l| l.strip_prefix("Name=")).next().unwrap_or(id);
+        let mut entry = Entry::plain(IMAGE, id, title, "");
+        entry.summary = "Added from a local file".to_string();
+        list.push(entry);
+    }
+    list
+}
+
+pub fn listed() -> Vec<Entry> {
+    let known = records();
+    let mut list = manual(&known);
+    for r in &known {
+        let mut entry = Entry::plain(IMAGE, &r.id, &r.name, &r.tag);
+        entry.origin = r.repo.clone();
+        list.push(entry);
+    }
+    list
+}
+
+fn fetch(address: &str, running: &Running) -> Result<String, String> {
+    if !address.starts_with("https://") { return Err("Only HTTPS addresses are used.".to_string()); }
+    software::read(&["curl", "-sSL", "--fail", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20", "--max-time", "60", "--max-filesize", "8388608", "--", address], running)
+}
+
+// Pick the x86-64 AppImage of a release.
+pub fn choose(answer: &str) -> Option<Asset> {
+    let release = json::parse(answer)?;
+    let tag = release.text("tag_name");
+    let mut best: Option<Asset> = None;
+    let mut score = 0;
+    for asset in release.get("assets")?.list() {
+        let name = asset.text("name");
+        let low = name.to_lowercase();
+        if !low.ends_with(".appimage") || name.contains('/') || name.starts_with('.') { continue; }
+        if ["arm64", "aarch64", "armhf", "armv7", "i386", "i686"].iter().any(|a| low.contains(a)) { continue; }
+        let mark = if low.contains("x86_64") || low.contains("x86-64") || low.contains("amd64") || low.contains("x64") { 2 } else { 1 };
+        if mark <= score { continue; }
+        let url = asset.text("browser_download_url");
+        if !url.starts_with("https://") { continue; }
+        let sha = asset.text("digest").strip_prefix("sha256:").unwrap_or("").to_lowercase();
+        score = mark;
+        best = Some(Asset { name: name.clone(), url, size: asset.number("size"), sha, tag: disk::clean(&tag) });
+    }
+    best
+}
+
+fn latest(repo: &str, running: &Running) -> Result<Asset, String> {
+    let Some(repo) = repository(repo) else { return Err("Not a GitHub project address.".to_string()); };
+    let answer = fetch(&format!("https://api.github.com/repos/{}/releases/latest", repo), running)?;
+    choose(&answer).ok_or("The latest release has no x86-64 AppImage.".to_string())
+}
+
+// The applications listed by AppImageHub that publish releases on GitHub.
+pub fn entries(text: &str) -> Vec<Entry> {
+    let mut list = Vec::new();
+    let Some(root) = json::parse(text) else { return list; };
+    let Some(items) = root.get("items") else { return list; };
+    for item in items.list() {
+        let name = item.text("name");
+        let Some(links) = item.get("links") else { continue; };
+        let mut repo = None;
+        for link in links.list() { if link.text("type") == "GitHub" { repo = repository(&link.text("url")); } }
+        let Some(repo) = repo else { continue; };
+        if name.is_empty() { continue; }
+        let detail = item.text("description");
+        let summary: String = strip(&detail).chars().take(120).collect();
+        let mut categories = String::new();
+        if let Some(found) = item.get("categories") {
+            for c in found.list() { if let Value::Text(t) = c { categories.push_str(t); categories.push(';'); } }
+        }
+        let mut entry = Entry::new(IMAGE, identifier(&name), disk::clean(&name.replace("_", " ")), summary, strip(&detail), String::new(), String::new(), categories);
+        entry.origin = repo;
+        list.push(entry);
+    }
+    list
+}
+
+// Descriptions carry HTML. Keep the words.
+fn strip(html: &str) -> String {
+    let mut out = String::new();
+    let mut tag = false;
+    for c in html.chars().take(3000) {
+        if c == '<' { tag = true; out.push(' '); }
+        else if c == '>' { tag = false; }
+        else if !tag { out.push(c); }
+    }
+    let words: Vec<&str> = out.split_whitespace().collect();
+    crate::catalog::decode(&words.join(" "))
+}
+
+// The list is large and slow to fetch, so it is kept for a day.
+pub fn feed(fresh: bool, running: &Running, inbox: &Inbox) {
+    let path = cache();
+    let age = fs::metadata(&path).map(|m| (unsafe { g_get_real_time() }) / 1000000 - std::os::unix::fs::MetadataExt::mtime(&m)).unwrap_or(i64::MAX);
+    if let Ok(text) = fs::read_to_string(&path) { software::post(inbox, Reply::Feed(entries(&text))); }
+    if !fresh && age < 86400 { return; }
+    if !software::installed("curl") { software::post(inbox, Reply::Trouble(IMAGE, "curl is needed to download applications.".to_string())); return; }
+    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+    let part = path.with_extension("part");
+    let Some(target) = part.to_str() else { return; };
+    let result = software::read(&["curl", "-sSL", "--fail", "--compressed", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20", "--max-time", "300", "--max-filesize", "33554432", "-o", target, "--", FEED], running);
+    match result {
+        Ok(_) => {
+            let text = fs::read_to_string(&part).unwrap_or_default();
+            let list = entries(&text);
+            if !list.is_empty() && fs::rename(&part, &path).is_ok() { software::post(inbox, Reply::Feed(list)); }
+        }
+        Err(e) => software::post(inbox, Reply::Trouble(IMAGE, format!("Could not load the AppImage list. {}", e))),
+    }
+    let _ = fs::remove_file(&part);
+}
+
+pub fn check(running: &Running, inbox: &Inbox) {
+    software::post(inbox, Reply::Installed(IMAGE, listed()));
+    let mut updates = Vec::new();
+    if software::installed("curl") {
+        for record in records() {
+            match latest(&record.repo, running) {
+                Ok(asset) => { if asset.tag != record.tag { updates.push((record.id.clone(), asset.tag.clone(), false)); } }
+                Err(e) => software::post(inbox, Reply::Trouble(IMAGE, format!("Could not check {}. {}", record.name, e))),
+            }
+        }
+    }
+    software::post(inbox, Reply::Updates(IMAGE, updates));
+}
+
+pub fn digest(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut chunk = vec![0u8; 262144];
+    unsafe {
+        let sum = g_checksum_new(2);
+        loop {
+            let n = match file.read(&mut chunk) { Ok(n) => n, Err(e) => { g_checksum_free(sum); return Err(e.to_string()); } };
+            if n == 0 { break; }
+            g_checksum_update(sum, chunk.as_ptr(), n as isize);
+        }
+        let text = disk::text(g_checksum_get_string(sum));
+        g_checksum_free(sum);
+        Ok(text)
+    }
+}
+
+// Download next to the destination and check the file before it gets a name.
+// Returns the staged file, its checksum and what could not be verified.
+fn obtain(asset: &Asset, into: &Path, running: &Running) -> Result<(PathBuf, String, String), String> {
+    if !software::installed("curl") { return Err("curl is needed to download applications.".to_string()); }
+    fs::DirBuilder::new().mode(0o700).recursive(true).create(into).map_err(|e| e.to_string())?;
+    let stage = into.join(format!(".rattle-download-{}-{}", std::process::id(), unsafe { g_get_real_time() }));
+    let target = stage.to_str().ok_or("The destination path must be UTF-8.".to_string())?;
+    { let mut state = running.lock(); state.watch = Some(stage.clone()); state.total = asset.size; }
+    let result = software::read(&["curl", "-sSL", "--fail", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20", "--speed-time", "60", "--speed-limit", "1024", "-o", target, "--", &asset.url], running)
+        .and_then(|_| verify(&stage, asset));
+    running.lock().watch = None;
+    match result {
+        Ok((sha, note)) => Ok((stage, sha, note)),
+        Err(e) => { let _ = fs::remove_file(&stage); Err(e) }
+    }
+}
+
+pub fn verify(path: &Path, asset: &Asset) -> Result<(String, String), String> {
+    let size = fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if asset.size != 0 && size != asset.size { return Err("The download is incomplete.".to_string()); }
+    let mut head = [0u8; 11];
+    fs::File::open(path).and_then(|mut f| f.read_exact(&mut head)).map_err(|_| "The download is not an AppImage.".to_string())?;
+    if &head[..4] != b"\x7fELF" || &head[8..10] != b"AI" { return Err("The download is not an AppImage.".to_string()); }
+    let sha = digest(path)?;
+    if !asset.sha.is_empty() && asset.sha != sha { return Err("The SHA-256 does not match the published one. The file was discarded.".to_string()); }
+    let note = if asset.sha.is_empty() { "Not verified: the project publishes no checksum." } else { "SHA-256 verified." };
+    Ok((sha, note.to_string()))
+}
+
+fn free_name(folder: &Path, name: &str) -> PathBuf {
+    let mut path = folder.join(name);
+    let mut n = 2;
+    while fs::symlink_metadata(&path).is_ok() && n < 1000 { path = folder.join(format!("{}-{}", n, name)); n += 1; }
+    path
+}
+
+pub fn path_of(id: &str) -> Result<String, String> {
+    if let Some(r) = records().iter().find(|r| r.id == id) { return Ok(disk::display(&folder().join(&r.file))); }
+    let text = fs::read_to_string(shortcut(id)).map_err(|e| e.to_string())?;
+    let line = text.lines().filter_map(|l| l.strip_prefix("Exec=\"")).next().ok_or("This menu entry has no program.".to_string())?;
+    Ok(line.trim_end_matches('"').replace("\\\\", "\\").replace("%%", "%"))
+}
+
+fn remove(id: &str) -> Result<String, String> {
+    let mut list = records();
+    let target = PathBuf::from(path_of(id)?);
+    // Only files inside the managed folder are ever deleted.
+    if target.parent() != Some(folder().as_path()) { return Err("The application file is outside the managed folder.".to_string()); }
+    match fs::remove_file(&target) { Ok(_) => (), Err(e) if fs::symlink_metadata(&target).is_err() => { let _ = e; } Err(e) => return Err(e.to_string()) }
+    let _ = fs::remove_file(shortcut(id));
+    list.retain(|r| r.id != id);
+    save(&list)?;
+    Ok(String::new())
+}
+
+pub fn perform(op: &Op, running: &Running) -> Result<String, String> {
+    let entry = &op.entry;
+    if !software::safe(&entry.id) { return Err("Unsupported name.".to_string()); }
+    if op.action == software::REMOVE { return remove(&entry.id); }
+    let asset = latest(&entry.origin, running)?;
+    if op.action == software::DOWNLOAD {
+        let into = software::downloads();
+        let (stage, _, note) = obtain(&asset, &into, running)?;
+        let target = free_name(&into, &asset.name);
+        fs::rename(&stage, &target).map_err(|e| e.to_string())?;
+        return Ok(format!("Saved as {}. {}", disk::display(&target), note));
+    }
+    let mut list = records();
+    let old = list.iter().find(|r| r.id == entry.id).map(|r| r.clone());
+    if op.action == software::INSTALL && (old.is_some() || fs::symlink_metadata(shortcut(&entry.id)).is_ok()) {
+        return Err("An application with this name is already installed.".to_string());
+    }
+    let into = folder();
+    let (stage, sha, note) = obtain(&asset, &into, running)?;
+    fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    let file = format!("{}.AppImage", entry.id);
+    let target = into.join(&file);
+    // An update replaces the old file in one step, after it passed the checks.
+    if let Err(e) = fs::rename(&stage, &target) { let _ = fs::remove_file(&stage); return Err(e.to_string()); }
+    let contents = crate::packages::launcher(&entry.name, &target)?;
+    write(&shortcut(&entry.id), &contents)?;
+    list.retain(|r| r.id != entry.id);
+    list.push(Record { id: entry.id.clone(), repo: entry.origin.clone(), tag: asset.tag.clone(), sha, file, name: entry.name.clone() });
+    save(&list)?;
+    Ok(note)
+}

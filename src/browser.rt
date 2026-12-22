@@ -171,9 +171,10 @@ impl App {
         unsafe {
             let ui = &self.ui;
             gtk_widget_set_visible(ui.side, self.settings.sidebar as i32);
-            gtk_widget_set_visible(ui.insights, self.settings.insights as i32);
+            gtk_widget_set_visible(ui.insights, (self.settings.insights && !in_software(&self.v.cwd)) as i32);
+            for w in [ui.list, ui.grid] { gtk_widget_set_visible(w, !in_software(&self.v.cwd) as i32); }
             self.insights(&rows);
-            set_label(ui.status, &message);
+            set_label(ui.status, if in_software(&self.v.cwd) { "Flathub · RPM · AppImage · Snap" } else { &message });
             let selected = n != 0;
             let running = self.busy() || self.connection.is_some() || self.v.scan.is_some() || self.v.load.is_some() || self.devices.busy();
             let bin = in_trash(&self.v.cwd);
@@ -233,6 +234,7 @@ impl App {
 
     // Everything about the list other than its rows.
     fn show_page(&mut self) {
+        if in_software(&self.v.cwd) { self.show_software(); return; }
         let total = self.v.visible.len();
         let bin = in_trash(&self.v.cwd);
         let net = in_network(&self.v.cwd);
@@ -269,7 +271,7 @@ impl App {
     }
 
     pub fn show_count(&self) {
-        if self.background { return; }
+        if self.background || in_software(&self.v.cwd) { return; }
         let total = self.v.visible.len();
         let count = if !self.v.filtering() {
             format!("{} {}", total, if total == 1 { "item" } else { "items" })
@@ -329,6 +331,7 @@ impl App {
     // Read the folder again and swap it in when complete. The present list
     // stays usable meanwhile.
     pub fn refresh_to(&mut self, goal: Goal) {
+        if in_software(&self.v.cwd) { return; }
         if in_network(&self.v.cwd) || crate::network::remote(&self.v.cwd) {
             let path = self.v.cwd.clone();
             self.browse(&path, REFRESH);
@@ -351,6 +354,14 @@ impl App {
     pub fn go(&mut self, requested: &Path, how: usize, goal: Goal) {
         self.stop_connecting();
         self.stop_loading();
+        if in_software(requested) {
+            self.commit(requested.to_path_buf(), how);
+            self.v.last_change = (0, 0);
+            self.show_page();
+            self.status();
+            self.focus_software();
+            return;
+        }
         if in_network(requested) || crate::network::remote(requested) {
             self.v.scan = Some(crate::network::scan(requested.to_path_buf(), how, self.v.hidden));
             self.notify("Loading network folders…");

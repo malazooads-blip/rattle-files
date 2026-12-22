@@ -1,0 +1,78 @@
+//! Readers and safety rules behind the Software page.
+#![targets("x86_64-linux")]
+mod disk;
+mod trash;
+mod undo;
+mod transfer;
+mod storage;
+mod archive;
+mod bulk;
+mod tally;
+mod network;
+mod packages;
+mod file_tools;
+mod json;
+mod catalog;
+mod software;
+mod images;
+mod ffi;
+use std::fs;
+use std::path::Path;
+
+fn main() {
+    // JSON: escapes, nesting and damaged text.
+    let v = json::parse(r#"{"a":"x\n\u00e9\ud83d\ude00","n":12,"l":[true,null,{}]}"#).unwrap();
+    assert!(v.text("a") == "x\né😀" && v.number("n") == 12 && v.get("l").unwrap().list().len() == 3);
+    for bad in ["", "{", "[1,]x", "\"open", "{\"a\" 1}", "[1] 2", "tru"] { assert!(json::parse(bad).is_none(), "{}", bad); }
+    assert!(json::parse(&"[".repeat(100000)).is_none());
+
+    // Catalogs: translations are skipped, other component types are left out.
+    let xml = "<components><!-- <component> --><component type=\"desktop\"><id>a.b</id><name xml:lang=\"de\">Nein</name><name>A &amp; B</name>\
+        <summary><![CDATA[1 < 2]]></summary><description xml:lang=\"de\"><p>Nein</p></description><description><p>Yes</p></description>\
+        <categories><category>Game</category></categories><icon type=\"cached\" width=\"64\" height=\"64\">a.png</icon>\
+        <releases><release version=\"2.0\"/><release version=\"1.0\"/></releases></component>\
+        <component type=\"addon\"><id>x</id><name>X</name></component><component type=\"desktop\"><id>broken";
+    let mut list = Vec::new();
+    catalog::parse(xml, software::FLATPAK, Path::new("/icons"), &mut list);
+    assert!(list.len() == 1);
+    let e = &list[0];
+    assert!(e.id == "a.b" && e.name == "A & B" && e.summary == "1 < 2" && e.detail == "Yes\n" && e.version == "2.0" && e.categories == "Game;" && e.icon == "/icons/a.png");
+    assert!(catalog::decode("&#65;&#x42; &bogus; & end") == "AB &bogus; & end");
+
+    // Only names a package tool cannot read as an option or path.
+    for good in ["org.gimp.GIMP", "gtk3", "g++", "python3-pip"] { assert!(software::safe(good)); }
+    for bad in ["", "-y", "../x", "a b", "a;rm", "a/b", "$(x)"] { assert!(!software::safe(bad), "{}", bad); }
+
+    assert!(images::repository("https://github.com/Own-er/na.me.git").unwrap() == "Own-er/na.me");
+    assert!(images::repository("https://github.com/o/r/releases/tag/v1").unwrap() == "o/r");
+    for bad in ["https://github.com/only", "https://github.com/../x", "https://github.com/-a/b"] { assert!(images::repository(bad).is_none(), "{}", bad); }
+
+    // The x86-64 image over HTTPS wins; other processors are ignored.
+    let asset = images::choose(r#"{"tag_name":"v1","assets":[
+        {"name":"App-arm64.AppImage","size":1,"browser_download_url":"https://e/arm"},
+        {"name":"App.AppImage","size":2,"browser_download_url":"https://e/plain"},
+        {"name":"App-x86_64.AppImage","size":3,"browser_download_url":"https://e/x","digest":"sha256:ABC"},
+        {"name":"App-amd64.AppImage.zsync","size":4,"browser_download_url":"https://e/z"}]}"#).unwrap();
+    assert!(asset.url == "https://e/x" && asset.sha == "abc" && asset.tag == "v1");
+    assert!(images::choose(r#"{"assets":[{"name":"a.AppImage","browser_download_url":"http://e/a"}]}"#).is_none());
+
+    let file = std::env::temp_dir().join(format!("rattle-check-software-{}", std::process::id()));
+    fs::write(&file, b"\x7fELF\x02\x01\x01\x00AI\x02abc").unwrap();
+    let sum = images::digest(&file).unwrap();
+    assert!(sum.len() == 64);
+    let mut good = images::Asset { name: "a".to_string(), url: String::new(), size: 14, sha: sum, tag: String::new() };
+    assert!(images::verify(&file, &good).unwrap().1.contains("verified"));
+    good.sha = "0".repeat(64);
+    assert!(images::verify(&file, &good).unwrap_err().contains("does not match"));
+    good.sha = String::new();
+    assert!(images::verify(&file, &good).unwrap().1.starts_with("Not verified"));
+    good.size = 99;
+    assert!(images::verify(&file, &good).is_err());
+    fs::write(&file, b"#!/bin/sh\nexit 0\n").unwrap();
+    good.size = 0;
+    assert!(images::verify(&file, &good).is_err());
+    fs::remove_file(&file).unwrap();
+
+    assert!(software::protected().contains("sudo"));
+    println!("Software checks passed");
+}

@@ -82,7 +82,7 @@ pub fn extract(item: &Item, job: &Job) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
-fn launcher(name: &str, path: &Path) -> Result<String, String> {
+pub fn launcher(name: &str, path: &Path) -> Result<String, String> {
     let path = path.to_str().ok_or("Application path must be UTF-8.".to_string())?;
     if path.chars().any(|c| c.is_control()) { return Err("Invalid application path.".to_string()); }
     let mut exec = String::new();

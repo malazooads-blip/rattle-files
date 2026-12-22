@@ -31,7 +31,7 @@ xdotool windowfocus "$win"
 xdotool mousemove 0 0
 sleep .8
 menu(){
- xdotool windowfocus "$win" mousemove --window "$win" 87 371 click 3
+ xdotool windowfocus "$win" mousemove --window "$win" 87 412 click 3
  sleep .14
  xdotool key --delay 35 "$@"
  sleep .42

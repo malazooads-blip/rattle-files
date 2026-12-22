@@ -8,6 +8,7 @@ impl App {
             self.media_action(id);
             return;
         }
+        if id >= crate::software_page::ID { self.software_action(id - crate::software_page::ID); return; }
         if id >= crate::tasks::TASK { self.task_button(id - crate::tasks::TASK); return; }
         if id >= tabs::SELECT_ID { if let Some(i) = self.tab_index(id - tabs::SELECT_ID) { self.select_tab(i); } return; }
         if id >= tabs::CLOSE_ID { self.closing.push((true, id - tabs::CLOSE_ID)); return; }
@@ -18,6 +19,15 @@ impl App {
         if (self.connection.is_some() || self.devices.busy()) && matches!(id, CUT | PASTE | RENAME | TRASH | NEW_FOLDER | NEW_FILE | RESTORE | PURGE | EMPTY_TRASH | CONNECT) {
             self.notify("Wait for the current operation to finish.");
             return;
+        }
+        if in_software(&self.v.cwd) {
+            match id {
+                REFRESH => { self.software.refresh(true); return; }
+                FIND | RECURSIVE => { self.focus_software(); return; }
+                SELECTION => { self.status(); return; }
+                ALL | INFO | COPY_PATH => return,
+                _ => (),
+            }
         }
         match id {
             SELECTION => self.status(),
@@ -307,6 +317,11 @@ impl App {
             self.notify("Finish or cancel the transfer before closing.");
             return;
         }
+        if self.software.current.is_some() {
+            self.notify("Wait for the software operation to finish, or cancel it, before closing.");
+            return;
+        }
+        self.software.stop();
         self.forget_history();
         self.stop_connecting();
         self.save_session();
@@ -337,6 +352,8 @@ impl App {
                 if n == 1 { actions.push((OPEN, "Open")); }
                 if n > 0 { actions.push((COPY, "Copy files")); actions.push((COPY_PATH, "Copy address")); actions.push((OPEN_WITH, "Open with…")); }
                 else { actions.push((TERMINAL, "Open terminal here")); }
+            } else if in_software(&self.v.cwd) {
+                actions.push((REFRESH, "Check for updates"));
             } else if in_network(&self.v.cwd) {
                 if n == 1 { actions.push((OPEN, "Open share")); }
                 actions.push((CONNECT, "Connect to server…"));
@@ -521,6 +538,7 @@ impl App {
             if ctrl && !alt && code == 116 { self.action(if shift { REOPEN_TAB } else { NEW_TAB }); return 1; }
             if ctrl && !alt && code == 119 { self.action(CLOSE_TAB); return 1; }
             if code == 0xffc0 { self.action(if shift { OTHER_PANE } else { SPLIT }); return 1; }
+            if in_software(&self.v.cwd) && !entry { return self.software_key(code, ctrl, alt); }
             if ctrl && code == 108 { self.action(LOCATION); return 1; }
             if ctrl && alt && code == 102 { self.action(FILTERS); return 1; }
             if ctrl && code == 102 { self.action(if shift && !special(&self.v.cwd) { RECURSIVE } else { FIND }); return 1; }
