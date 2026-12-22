@@ -25,7 +25,7 @@ pub unsafe fn dialog(parent: P, title: &str) -> (P, P) {
     }
 }
 
-unsafe fn paragraph(pane: P, message: &str) -> P {
+pub unsafe fn paragraph(pane: P, message: &str) -> P {
     unsafe {
         let body = label(message, "");
         gtk_label_set_line_wrap(body, 1);

@@ -490,3 +490,32 @@ unsafe extern "C" {
     pub fn g_volume_mount(volume: P, flags: i32, operation: P, cancel: P, callback: Ready, data: P);
     pub fn g_volume_mount_finish(volume: P, result: P, error: *mut *mut GError) -> i32;
 }
+
+// System D-Bus and typed UDisks2 arguments. All calls run on a worker.
+unsafe extern "C" {
+    pub fn g_bus_get_sync(bus: i32, cancel: P, error: *mut *mut GError) -> P;
+    pub fn g_dbus_connection_call_sync(bus: P, service: S, path: S, interface: S, method: S,
+        args: P, reply_type: S, flags: i32, timeout: i32, cancel: P, error: *mut *mut GError) -> P;
+    pub fn g_dbus_error_strip_remote_error(error: *mut GError) -> i32;
+    pub fn g_variant_lookup_value(dict: P, key: S, kind: S) -> P;
+    pub fn g_variant_n_children(v: P) -> usize;
+    pub fn g_variant_get_child_value(v: P, index: usize) -> P;
+    pub fn g_variant_get_string(v: P, length: P) -> S;
+    pub fn g_variant_get_bytestring(v: P) -> S;
+    pub fn g_variant_get_boolean(v: P) -> i32;
+    pub fn g_variant_get_uint64(v: P) -> u64;
+    pub fn g_variant_unref(v: P);
+    pub fn g_variant_new_tuple(fields: *const P, count: usize) -> P;
+    pub fn g_variant_new_string(value: S) -> P;
+    pub fn g_variant_new_boolean(value: i32) -> P;
+    pub fn g_variant_dict_new(from: P) -> P;
+    pub fn g_variant_dict_insert_value(dict: P, name: S, v: P);
+    pub fn g_variant_dict_end(dict: P) -> P;
+    pub fn g_variant_dict_unref(dict: P);
+    pub fn g_volume_monitor_get_connected_drives(monitor: P) -> *mut Link;
+    pub fn g_drive_has_media(drive: P) -> i32;
+    pub fn g_drive_has_volumes(drive: P) -> i32;
+    pub fn g_drive_get_identifier(drive: P, kind: S) -> P;
+    pub fn g_drive_get_name(drive: P) -> P;
+    pub fn gtk_entry_get_placeholder_text(entry: P) -> S;
+}

@@ -117,7 +117,7 @@ impl App {
             self.insights(&rows);
             set_label(ui.status, &message);
             let selected = n != 0;
-            let running = self.job.is_some() || self.connection.is_some() || self.scan.is_some();
+            let running = self.job.is_some() || self.connection.is_some() || self.scan.is_some() || self.devices.busy();
             let bin = in_trash(&self.cwd);
             let network = in_network(&self.cwd);
             let local = !special(&self.cwd);
@@ -134,7 +134,7 @@ impl App {
                 gtk_widget_set_sensitive(w, if running { 0 } else { 1 });
             }
             gtk_widget_set_visible(ui.spinner, if running { 1 } else { 0 });
-            gtk_widget_set_visible(ui.stop, if running && !(self.job.is_some() && self.operation == crate::Operation::Rpm) { 1 } else { 0 });
+            gtk_widget_set_visible(ui.stop, if running && !self.devices.busy() && !(self.job.is_some() && self.operation == crate::Operation::Rpm) { 1 } else { 0 });
             if running { gtk_spinner_start(ui.spinner); } else { gtk_spinner_stop(ui.spinner); }
             gtk_widget_set_sensitive(ui.back, if self.past.is_empty() { 0 } else { 1 });
             gtk_widget_set_sensitive(ui.forward, if self.future.is_empty() { 0 } else { 1 });

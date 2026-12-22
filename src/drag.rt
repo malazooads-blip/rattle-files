@@ -205,7 +205,7 @@ impl App {
     }
 
     fn drop_action(&self, local: bool, actions: u32, location: &Path, row: Option<usize>) -> u32 {
-        if self.job.is_some() || self.viewer.is_some() || self.connection.is_some() { return 0; }
+        if self.job.is_some() || self.viewer.is_some() || self.devices.busy() || self.connection.is_some() { return 0; }
         unsafe {
             if in_trash(location) { return if local { actions & MOVE } else { 0 }; }
             if !location.is_absolute() { return 0; }

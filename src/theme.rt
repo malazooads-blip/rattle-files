@@ -114,6 +114,7 @@ const STYLE: &str = r#"
 .rf button.action:hover { background: #06695e; }
 .rf button.destructive-action { background: #bc3944; }
 .rf button.destructive-action:hover { background: #a02c36; }
+.rf button.destructive-action:disabled { background: @line; color: @soft; }
 .rf button.danger, .rf .danger { color: @hot; }
 .rf separator { background: @line; min-width: 1px; min-height: 1px; }
 .rf entry { background: @paper; color: @ink; border: 1px solid @line; border-radius: 8px; padding: 0 9px; min-height: 34px; }

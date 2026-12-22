@@ -12,7 +12,7 @@ impl App {
         if special(&self.cwd) && matches!(id, CUT | PASTE | RENAME | NEW_FOLDER | NEW_FILE | UP) { return; }
         if (bin || in_network(&self.cwd)) && id == COPY { return; }
         if !bin && special(&self.cwd) && matches!(id, TRASH | PURGE) { return; }
-        if (self.job.is_some() || self.connection.is_some()) && matches!(id, CUT | PASTE | RENAME | TRASH | NEW_FOLDER | NEW_FILE | RESTORE | PURGE | EMPTY_TRASH | CONNECT) {
+        if (self.job.is_some() || self.connection.is_some() || self.devices.busy()) && matches!(id, CUT | PASTE | RENAME | TRASH | NEW_FOLDER | NEW_FILE | RESTORE | PURGE | EMPTY_TRASH | CONNECT) {
             self.notify("Wait for the current operation to finish.");
             return;
         }
@@ -21,6 +21,7 @@ impl App {
             PIN | RESET_PLACES => self.edit_places(id),
             20000..=49999 => self.edit_places(id),
             50000..=50999 => self.open_device(id - 50000),
+            51000..=51006 => self.manage_device(id),
             APPEARANCE => self.appearance(),
             REVEAL => self.reveal(),
             MOVE_TO | COPY_TO => self.send_to(id == MOVE_TO),
@@ -229,6 +230,7 @@ impl App {
     }
 
     pub fn start_transfer(&mut self, items: Vec<Item>, destination: PathBuf, op: Operation) {
+        if self.devices.busy() { self.notify("Wait for the device operation to finish."); return; }
         if items.is_empty() || self.job.is_some() { return; }
         self.activity.begin(&items, op);
         self.operation = op;
@@ -242,6 +244,7 @@ impl App {
         if self.ticks % 8 == 0 { self.update_devices(); }
         self.update_details_panel();
         self.check_device_mount();
+        self.check_device_work();
         self.check_connection();
         self.check_trash_drop();
         if let Some(viewer) = &mut self.viewer { viewer.update(); }
@@ -315,6 +318,7 @@ impl App {
     }
 
     pub fn quit(&mut self) {
+        if self.devices.busy() { self.notify("Wait for the device operation to finish before closing."); return; }
         if self.job.is_some() {
             self.notify("Finish or cancel the transfer before closing.");
             return;

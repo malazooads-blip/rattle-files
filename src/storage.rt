@@ -1,0 +1,380 @@
+//! Operations on physical, removable media via the system UDisks2 service.
+//! No privileged helper, shell command, or device path from a text field.
+use crate::disk::{self, z, text};
+use crate::ffi::*;
+use crate::ui::nil;
+use std::path::Path;
+use std::fs;
+
+pub fn space(folder: &Path) -> Option<(u64, u64)> {
+    unsafe {
+        let file = g_file_new_for_path(disk::path_z(folder).as_ptr());
+        let fs = g_file_query_filesystem_info(file, c"filesystem::size,filesystem::free".as_ptr(), nil(), nil());
+        g_object_unref(file);
+        if fs.is_null() { return None; }
+        let total = g_file_info_get_attribute_uint64(fs, c"filesystem::size".as_ptr());
+        let free = g_file_info_get_attribute_uint64(fs, c"filesystem::free".as_ptr());
+        g_object_unref(fs);
+        if total == 0 { None } else { Some((total, free)) }
+    }
+}
+
+const ROOT: &str = "/org/freedesktop/UDisks2";
+const BLOCK: &str = "org.freedesktop.UDisks2.Block";
+const DRIVE: &str = "org.freedesktop.UDisks2.Drive";
+const PART: &str = "org.freedesktop.UDisks2.Partition";
+const TABLE: &str = "org.freedesktop.UDisks2.PartitionTable";
+const FS: &str = "org.freedesktop.UDisks2.Filesystem";
+const CHANGED: &str = "The device changed or was disconnected. Select it again before continuing.";
+const PROTECTED: &str = "Only removable, non-system devices can be managed here.";
+
+pub const FORMATS: &[(&str, &str)] = &[
+    ("exfat", "exFAT  ·  Shared storage and large files"),
+    ("vfat", "FAT32  ·  Older devices, files under 4 GiB"),
+    ("ntfs", "NTFS  ·  Windows"),
+    ("ext4", "ext4  ·  Linux"),
+    ("btrfs", "Btrfs  ·  Linux"),
+];
+
+// Replies and children are owned references. A missing property is represented
+// by a null value, so optional interfaces can be queried without GTK warnings.
+struct Value(P);
+impl Drop for Value {
+    fn drop(&mut self) { if !self.0.is_null() { unsafe { g_variant_unref(self.0); } } }
+}
+
+impl Value {
+    fn present(&self) -> bool { !self.0.is_null() }
+    fn count(&self) -> usize {
+        if self.present() { unsafe { g_variant_n_children(self.0) } } else { 0 }
+    }
+    fn child(&self, n: usize) -> Value {
+        if n < self.count() { unsafe { Value(g_variant_get_child_value(self.0, n)) } } else { Value(nil()) }
+    }
+    fn lookup(&self, name: &str, ty: S) -> Value {
+        if !self.present() { return Value(nil()); }
+        unsafe { Value(g_variant_lookup_value(self.0, z(name).as_ptr(), ty)) }
+    }
+    fn get(&self, key: &str) -> Value { self.lookup(key, std::ptr::null::<i8>()) }
+    fn string(&self) -> String {
+        if self.present() { unsafe { text(g_variant_get_string(self.0, nil())) } } else { String::new() }
+    }
+    fn bytes(&self) -> String {
+        if self.present() { unsafe { text(g_variant_get_bytestring(self.0)) } } else { String::new() }
+    }
+    fn name(&self, key: &str) -> String { self.lookup(key, c"s".as_ptr()).string() }
+    fn reference(&self, key: &str) -> String { self.lookup(key, c"o".as_ptr()).string() }
+    fn flag(&self, key: &str, default: bool) -> bool {
+        let v = self.lookup(key, c"b".as_ptr());
+        if v.present() { unsafe { g_variant_get_boolean(v.0) != 0 } } else { default }
+    }
+    fn size(&self, key: &str) -> u64 {
+        let v = self.lookup(key, c"t".as_ptr());
+        if v.present() { unsafe { g_variant_get_uint64(v.0) } } else { 0 }
+    }
+    fn device(&self) -> String { self.lookup("Device", c"ay".as_ptr()).bytes() }
+}
+
+struct Bus(P);
+impl Drop for Bus {
+    fn drop(&mut self) { unsafe { g_object_unref(self.0); } }
+}
+
+impl Bus {
+    fn open() -> Result<Self, String> {
+        unsafe {
+            let mut err = std::ptr::null_mut::<GError>();
+            let bus = g_bus_get_sync(1, nil(), &mut err);
+            if bus.is_null() { return Err(disk::gio_error(err)); }
+            Ok(Bus(bus))
+        }
+    }
+
+    // Only explicit user actions allow interactive authorization. Mutation
+    // calls wait for UDisks to finish rather than timing out mid-format.
+    fn call(&self, path: &str, interface: &str, method: &str, fields: &[P], reply: &str, write: bool) -> Result<Value, String> {
+        unsafe {
+            let mut err = std::ptr::null_mut::<GError>();
+            let args = g_variant_new_tuple(fields.as_ptr(), fields.len());
+            let result = g_dbus_connection_call_sync(self.0, c"org.freedesktop.UDisks2".as_ptr(),
+                z(path).as_ptr(), z(interface).as_ptr(), z(method).as_ptr(), args, z(reply).as_ptr(),
+                if write { 2 } else { 0 }, if write { 2147483647 } else { 6000 }, nil(), &mut err);
+            if result.is_null() {
+                if !err.is_null() { g_dbus_error_strip_remote_error(err); }
+                return Err(disk::gio_error(err));
+            }
+            Ok(Value(result))
+        }
+    }
+
+    fn can_format(&self, kind: &str) -> bool {
+        unsafe {
+            let param = g_variant_new_string(z(kind).as_ptr());
+            match self.call("/org/freedesktop/UDisks2/Manager", "org.freedesktop.UDisks2.Manager",
+                "CanFormat", &[param], "((bs))", false) {
+                Ok(reply) => g_variant_get_boolean(reply.child(0).child(0).0) != 0,
+                Err(_) => false,
+            }
+        }
+    }
+}
+
+fn base_name(id: &str) -> Option<&str> {
+    let name = id.strip_prefix("/dev/")?;
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." { return None; }
+    Some(name)
+}
+
+// Linux allocates a new disk sequence number on device replacement, even
+// when both the /dev name and a cloned filesystem's UUID are reused.
+pub fn sequence(id: &str) -> String {
+    let Some(name) = base_name(id) else { return String::new(); };
+    let dir = Path::new("/sys/class/block").join(name);
+    let path = if dir.join("partition").exists() { dir.join("../diskseq") } else { dir.join("diskseq") };
+    fs::read_to_string(path).unwrap_or_default().trim().to_string()
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Identity {
+    pub id: String, pub parent: String, seq: String,
+    pub size: u64, pub kind: String, pub label: String, pub uuid: String,
+    object: String, drive: String, detected: u64, partition: String, offset: u64,
+}
+
+#[derive(Drop)]
+pub struct Volume {
+    pub key: Identity, pub model: String, pub capacity: u64, pub table: String,
+    pub mounted: String, pub readonly: bool, pub filesystem: bool, pub whole_table: bool,
+    pub space: Option<(u64, u64)>, pub formats: Vec<usize>, pub partitions: Vec<String>,
+    can_power_off: bool, ejectable: bool, sibling_mounted: bool,
+}
+
+#[derive(Drop)]
+pub enum Request {
+    Inspect(bool), Unmount, Remove, Partitions,
+    Rename(Identity, String), Format(Identity, String, String),
+}
+
+impl Bus {
+    fn inspect(&self, id: &str, seq: &str) -> Result<Volume, String> {
+        if seq.is_empty() || sequence(id) != seq { return Err(CHANGED.to_string()); }
+        let objects = self.call(ROOT, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects",
+            &[], "(a{oa{sa{sv}}})", false)?.child(0);
+        let mut object = String::new();
+        for n in 0..objects.count() {
+            let item = objects.child(n);
+            if item.child(1).get(BLOCK).device() == id {
+                object = item.child(0).string();
+                break;
+            }
+        }
+        if object.is_empty() { return Err(CHANGED.to_string()); }
+        let selected = objects.get(&object);
+        let block = selected.get(BLOCK);
+        let part = selected.get(PART);
+        let drive = block.reference("Drive");
+        let hardware = objects.get(&drive).get(DRIVE);
+        let root = if part.present() { part.reference("Table") } else { object.clone() };
+        let disk = objects.get(&root);
+        let parent_block = disk.get(BLOCK);
+        let parent = parent_block.device();
+        if !hardware.flag("MediaAvailable", false) || hardware.flag("Optical", false)
+            || !(hardware.flag("Removable", false) || hardware.flag("MediaRemovable", false))
+            || drive == "/" || parent_block.reference("Drive") != drive
+            || block.flag("HintIgnore", true) || block.flag("HintSystem", true)
+            || parent_block.flag("HintIgnore", true) || parent_block.flag("HintSystem", true)
+            || part.flag("IsContainer", false) || base_name(&parent).is_none() {
+            return Err(PROTECTED.to_string());
+        }
+        if sequence(&parent) != seq || block.size("Size") == 0 { return Err(CHANGED.to_string()); }
+        let mut sibling_mounted = false;
+        let mut partitions = Vec::new();
+        for n in 0..objects.count() {
+            let item = objects.child(n);
+            let interfaces = item.child(1);
+            let other = interfaces.get(BLOCK);
+            if other.reference("Drive") != drive { continue; }
+            let mounts = interfaces.get(FS).lookup("MountPoints", c"aay".as_ptr());
+            if mounts.count() != 0 && other.device() != id { sibling_mounted = true; }
+            for i in 0..mounts.count() {
+                let mount = mounts.child(i).bytes();
+                if matches!(mount.as_str(), "/" | "/home" | "/usr" | "/var" | "/boot" | "/boot/efi" | "/etc") {
+                    return Err(PROTECTED.to_string());
+                }
+            }
+            if interfaces.get(PART).reference("Table") == root {
+                partitions.push(format!("{}    {}    {}    {}", other.device(), disk::bytes(other.size("Size")),
+                    other.name("IdType"), disk::clean(&other.name("IdLabel"))));
+            }
+        }
+        partitions.sort_unstable();
+        let fs = selected.get(FS);
+        let mounts = fs.lookup("MountPoints", c"aay".as_ptr());
+        let filesystem = fs.present() && block.name("IdUsage") == "filesystem";
+        let whole_table = selected.get(TABLE).present() || (parent == id && !partitions.is_empty());
+        let readonly = parent_block.flag("ReadOnly", true) || block.flag("ReadOnly", true)
+            || mounts.count() > 1 || (!filesystem && !block.name("IdUsage").is_empty());
+        let key = Identity {
+            id: id.to_string(), parent, seq: seq.to_string(), object, drive,
+            partition: part.name("UUID"), offset: part.size("Offset"),
+            detected: hardware.size("TimeMediaDetected"), size: block.size("Size"),
+            kind: block.name("IdType"), label: block.name("IdLabel"), uuid: block.name("IdUUID"),
+        };
+        Ok(Volume {
+            key, readonly, filesystem, whole_table, partitions, sibling_mounted, space: None,
+            model: format!("{} {}", hardware.name("Vendor"), hardware.name("Model")).trim().to_string(),
+            capacity: parent_block.size("Size"), table: disk.get(TABLE).name("Type"),
+            mounted: mounts.child(0).bytes(), formats: Vec::new(),
+            can_power_off: hardware.flag("CanPowerOff", false), ejectable: hardware.flag("Ejectable", false),
+        })
+    }
+
+    fn change(&self, path: &str, interface: &str, method: &str, arg: Option<&str>, label: &str) -> Result<(), String> {
+        unsafe {
+            let options = g_variant_dict_new(nil());
+            if method == "Format" {
+                if !label.is_empty() {
+                    g_variant_dict_insert_value(options, c"label".as_ptr(), g_variant_new_string(z(label).as_ptr()));
+                }
+                if arg == Some("ext4") || arg == Some("btrfs") {
+                    g_variant_dict_insert_value(options, c"take-ownership".as_ptr(), g_variant_new_boolean(1));
+                }
+                g_variant_dict_insert_value(options, c"dry-run-first".as_ptr(), g_variant_new_boolean(1));
+                g_variant_dict_insert_value(options, c"update-partition-type".as_ptr(), g_variant_new_boolean(1));
+            }
+            let dict = g_variant_dict_end(options);
+            g_variant_dict_unref(options);
+            if let Some(value) = arg {
+                self.call(path, interface, method, &[g_variant_new_string(z(value).as_ptr()), dict], "()", true)?;
+            } else {
+                self.call(path, interface, method, &[dict], "()", true)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn validate_label(kind: &str, label: &str) -> Result<(), String> {
+    if label.contains('/') || label.chars().any(|c| c.is_control()) {
+        return Err("Labels cannot contain slashes or control characters.".to_string());
+    }
+    if matches!(kind, "vfat" | "exfat" | "ntfs") {
+        let invalid = if kind == "vfat" { "\"*+,.:;<=>?[\\]|" } else { "\"*:<>?\\|" };
+        if label.chars().any(|c| invalid.contains(c)) {
+            return Err("This label contains a character the selected file system cannot use.".to_string());
+        }
+    }
+    let too_long = match kind {
+        "vfat" => label.len() > 11,
+        "exfat" => label.chars().map(|c| if c as u32 > 65535 { 2 } else { 1 }).sum::<usize>() > 15,
+        "ntfs" => label.chars().count() > 128,
+        "ext2" | "ext3" | "ext4" => label.len() > 16,
+        "btrfs" => label.len() > 255,
+        _ => false,
+    };
+    if too_long {
+        return Err(format!("The label is too long for {}. Try a shorter name.", kind));
+    }
+    Ok(())
+}
+
+fn editor(parent: &str) -> Result<(), String> {
+    let (binary, option) = if Path::new("/usr/bin/partitionmanager").is_file() {
+        ("/usr/bin/partitionmanager", "--device")
+    } else if Path::new("/usr/bin/gnome-disks").is_file() {
+        ("/usr/bin/gnome-disks", "--block-device")
+    } else {
+        return Err("Install KDE Partition Manager or GNOME Disks to edit partitions.".to_string());
+    };
+    unsafe {
+        let mut err = std::ptr::null_mut::<GError>();
+        let tool = z(binary);
+        let flag = z(option);
+        let target = z(parent);
+        let argv = [tool.as_ptr(), flag.as_ptr(), target.as_ptr(), std::ptr::null::<i8>()];
+        let child = g_subprocess_newv(argv.as_ptr(), 0, &mut err);
+        if child.is_null() { return Err(disk::gio_error(err)); }
+        g_object_unref(child);
+    }
+    Ok(())
+}
+
+impl Volume {
+    pub fn writable(&self) -> Result<(), String> {
+        if self.whole_table { return Err("This disk contains a partition table. Use Manage partitions to select an individual partition.".to_string()); }
+        if self.readonly { return Err("This device is read-only, in use or protected.".to_string()); }
+        Ok(())
+    }
+
+    fn removable(&self) -> Result<(), String> {
+        if self.sibling_mounted { return Err("Unmount the other volumes on this drive first.".to_string()); }
+        if !self.can_power_off && !self.ejectable {
+            return Err("This device cannot be powered off. Use Unmount for each mounted volume.".to_string());
+        }
+        Ok(())
+    }
+}
+
+pub fn run(id: &str, seq: &str, request: Request) -> Result<Option<Volume>, String> {
+    let bus = Bus::open()?;
+    let mut volume = bus.inspect(id, seq)?;
+    match &request {
+        Request::Inspect(formats) => {
+            if *formats {
+                volume.writable()?;
+                for (i, &(kind, _)) in FORMATS.iter().enumerate() {
+                    if bus.can_format(kind) { volume.formats.push(i); }
+                }
+                if volume.formats.is_empty() { return Err("No supported file system tools are installed.".to_string()); }
+            }
+            if !formats && !volume.mounted.is_empty() {
+                volume.space = space(Path::new(&volume.mounted));
+            }
+            return Ok(Some(volume));
+        }
+        Request::Partitions => { editor(&volume.key.parent)?; return Ok(None); }
+        Request::Unmount => {
+            if volume.mounted.is_empty() { return Err("This volume is already unmounted.".to_string()); }
+        }
+        Request::Remove => volume.removable()?,
+        Request::Rename(expected, name) | Request::Format(expected, _, name) => {
+            if &volume.key != expected { return Err(CHANGED.to_string()); }
+            volume.writable()?;
+            if let Request::Format(_, kind, _) = &request {
+                if !FORMATS.iter().any(|&(k, _)| k == kind.as_str()) || !bus.can_format(kind) {
+                    return Err("The selected format is unavailable.".to_string());
+                }
+                validate_label(kind, name)?;
+            } else {
+                if !volume.filesystem { return Err("This volume has no file system label.".to_string()); }
+                validate_label(&expected.kind, name)?;
+            }
+        }
+    }
+    if !volume.mounted.is_empty() {
+        if sequence(id) != seq { return Err(CHANGED.to_string()); }
+        bus.change(&volume.key.object, FS, "Unmount", None, "")?;
+        if matches!(request, Request::Unmount) { return Ok(None); }
+    }
+    // Re-read after the dialog and after any unmount. Never force an unmount
+    // or fall through to a destructive operation on an unexpected device.
+    let now = bus.inspect(id, seq)?;
+    if now.key != volume.key || !now.mounted.is_empty() { return Err(CHANGED.to_string()); }
+    match request {
+        Request::Rename(_, name) => {
+            now.writable()?;
+            bus.change(&now.key.object, FS, "SetLabel", Some(&name), "")?;
+        }
+        Request::Format(_, kind, name) => {
+            now.writable()?;
+            bus.change(&now.key.object, BLOCK, "Format", Some(&kind), &name)?;
+        }
+        Request::Remove => {
+            now.removable()?;
+            let action = if now.can_power_off { "PowerOff" } else { "Eject" };
+            bus.change(&now.key.drive, DRIVE, action, None, "")?;
+        }
+        _ => return Err(CHANGED.to_string()),
+    }
+    Ok(None)
+}

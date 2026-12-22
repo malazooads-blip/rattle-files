@@ -1,5 +1,6 @@
 //! Removable volumes reported by the desktop's GIO volume monitor.
-use crate::{disk, App};
+use crate::{disk, storage, App};
+use crate::storage::{Request, Volume};
 use crate::ffi::*;
 use crate::ui::*;
 use std::ffi::{CStr, OsStr};
@@ -11,8 +12,26 @@ type MountReply = Arc<Mutex<Option<Result<PathBuf, String>>>>;
 #[derive(Clone, Drop, PartialEq, Eq)]
 struct Device {
     id: String,
+    seq: String,
     name: String,
     path: Option<PathBuf>,
+    raw: bool,
+}
+
+const OPEN_VOLUME: usize = 51000;
+const UNMOUNT: usize = 51001;
+const REMOVE: usize = 51002;
+const RENAME_VOLUME: usize = 51003;
+const FORMAT_VOLUME: usize = 51004;
+const PARTITIONS: usize = 51005;
+const PROPERTIES: usize = 51006;
+
+#[derive(Drop)]
+struct Work {
+    device: Device,
+    action: usize,
+    message: String,
+    reply: Arc<Mutex<Option<Result<Option<Volume>, String>>>>,
 }
 
 #[derive(Drop)]
@@ -21,12 +40,16 @@ pub struct Devices {
     entries: Vec<Device>,
     buttons: Vec<P>,
     pending: Option<(P, MountReply)>,
+    target: Option<Device>,
+    work: Option<Work>,
 }
 
 impl Devices {
     pub fn new() -> Self {
-        Self { monitor: unsafe { g_volume_monitor_get() }, entries: Vec::new(), buttons: Vec::new(), pending: None }
+        Self { monitor: unsafe { g_volume_monitor_get() }, entries: Vec::new(), buttons: Vec::new(), pending: None, target: None, work: None }
     }
+
+    pub fn busy(&self) -> bool { self.work.is_some() }
 
     pub fn cancel(&mut self) {
         if let Some((cancel, _)) = self.pending.take() {
@@ -80,7 +103,7 @@ impl App {
                     if removable {
                         let id = take_string(g_volume_get_identifier(v, c"unix-device".as_ptr()));
                         if !id.is_empty() && entries.len() < 1000 {
-                            entries.push(Device { id, name: take_string(g_volume_get_name(v)), path: mount_path(v) });
+                            entries.push(Device { seq: storage::sequence(&id), id, name: take_string(g_volume_get_name(v)), path: mount_path(v), raw: false });
                         }
                     }
                 }
@@ -88,8 +111,31 @@ impl App {
                 node = (*node).next;
             }
             g_list_free(list);
+            // Some drives with media have no mountable volumes yet. Offer the
+            // partition editor for these without treating the disk as a folder.
+            let drives = g_volume_monitor_get_connected_drives(self.devices.monitor);
+            let mut cursor = drives;
+            while !cursor.is_null() {
+                let drive = (*cursor).data;
+                if g_drive_has_media(drive) != 0 && g_drive_has_volumes(drive) == 0
+                    && (g_drive_is_removable(drive) != 0 || g_drive_is_media_removable(drive) != 0) {
+                    let id = take_string(g_drive_get_identifier(drive, c"unix-device".as_ptr()));
+                    if !id.is_empty() && entries.len() < 1000 && !entries.iter().any(|d| d.id == id) {
+                        entries.push(Device { seq: storage::sequence(&id), id, name: take_string(g_drive_get_name(drive)), path: None, raw: true });
+                    }
+                }
+                g_object_unref(drive);
+                cursor = (*cursor).next;
+            }
+            g_list_free(drives);
             entries.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
             if entries != self.devices.entries {
+                let detached = self.devices.entries.iter().any(|old| {
+                    let Some(folder) = &old.path else { return false; };
+                    self.cwd.starts_with(folder) && !entries.iter().any(|new| {
+                        new.path == old.path && new.seq == old.seq && new.id == old.id
+                    })
+                });
                 let group = self.ui.device_box;
                 let children = gtk_container_get_children(group);
                 let mut current = children;
@@ -103,16 +149,23 @@ impl App {
                 }
                 for (i, device) in entries.iter().enumerate() {
                     let title = disk::clean(&device.name);
-                    let tip = if device.path.is_some() { "Open device" } else { "Mount and open device" };
-                    let w = button("drive-removable-media-symbolic", &title, tip, "place", 50000 + i, self.data);
+                    let verb = if device.raw { "Device properties" } else if device.path.is_some() { "Open" } else { "Mount and open" };
+                    let tip = format!("{} · {}\nRight-click to manage this device", verb, device.id);
+                    let w = button("drive-removable-media-symbolic", &title, &tip, "place", 50000 + i, self.data);
+                    hook_event(w, c"button-press-event".as_ptr(), device_menu, self.data, nil(), 0);
                     pack(group, w, false);
                     self.devices.buttons.push(w);
                 }
                 self.devices.entries = entries;
                 gtk_widget_show_all(group);
+                if detached {
+                    let home = self.home.clone();
+                    self.browse(&home, 0);
+                    self.notify("The removable volume is no longer mounted.");
+                }
             }
             for (device, widget) in self.devices.entries.iter().zip(self.devices.buttons.iter()) {
-                class(*widget, "active", device.path.as_ref() == Some(&self.cwd));
+                class(*widget, "active", device.path.as_ref().is_some_and(|p| self.cwd.starts_with(p)));
             }
         }
     }
@@ -130,11 +183,16 @@ impl App {
     }
 
     pub fn open_device(&mut self, index: usize) {
-        if self.devices.pending.is_some() {
-            self.notify("Wait for the device to mount.");
+        if self.devices.pending.is_some() || self.devices.busy() {
+            self.notify("Wait for the device operation to finish.");
             return;
         }
         let Some(device) = self.devices.entries.get(index).cloned() else { return; };
+        if device.raw {
+            self.devices.target = Some(device);
+            self.manage_device(PROPERTIES);
+            return;
+        }
         unsafe {
             let list = g_volume_monitor_get_volumes(self.devices.monitor);
             let mut node = list;
@@ -173,5 +231,276 @@ extern "C" fn mounted(volume: P, result: P, data: P) {
             mount_path(volume).ok_or("The mounted device has no local folder.".to_string())
         } else { Err(disk::gio_error(err)) };
         *reply.lock() = Some(response);
+    }
+}
+
+extern "C" fn device_menu(w: P, event: P, data: P) -> i32 {
+    unsafe {
+        let mut key = 0;
+        gdk_event_get_button(event, &mut key);
+        if key != 3 { return 0; }
+        crate::dispatch(data, |app| {
+            let index = g_object_get_data(w, c"rattle-command".as_ptr()) as usize - 50000;
+            let Some(device) = app.devices.entries.get(index).cloned() else { return 1; };
+            let mounted = device.path.is_some();
+            let raw = device.raw;
+            // Keep the actual target, never a row index that can be reused
+            // when the volume monitor refreshes with this menu open.
+            app.devices.target = Some(device);
+            let menu = gtk_menu_new();
+            gtk_menu_attach_to_widget(menu, app.ui.win, nil());
+            for (id, name) in [
+                (OPEN_VOLUME, if mounted { "Open" } else { "Mount and open" }),
+                (UNMOUNT, "Unmount"),
+                (REMOVE, "Safely remove drive"),
+                (0, ""),
+                (RENAME_VOLUME, "Rename volume…"),
+                (FORMAT_VOLUME, "Format volume…"),
+                (PARTITIONS, "Manage partitions…"),
+                (0, ""),
+                (PROPERTIES, "Device properties"),
+            ] {
+                if (id == UNMOUNT && !mounted) || (raw && matches!(id, OPEN_VOLUME | RENAME_VOLUME)) { continue; }
+                if id == 0 { gtk_menu_shell_append(menu, gtk_separator_menu_item_new()); continue; }
+                let line = gtk_menu_item_new_with_label(disk::z(name).as_ptr());
+                connect(line, "activate", id, data);
+                gtk_menu_shell_append(menu, line);
+            }
+            hook(menu, c"selection-done".as_ptr(), crate::actions::dispose_menu, nil(), nil(), 0);
+            gtk_widget_show_all(menu);
+            gtk_menu_popup_at_pointer(menu, event);
+            1
+        })
+    }
+}
+
+impl App {
+    pub fn manage_device(&mut self, action: usize) {
+        let Some(device) = self.devices.target.take() else { return; };
+        if self.devices.busy() || self.devices.pending.is_some() || self.job.is_some() || self.connection.is_some() {
+            self.notify("Wait for the current operation to finish.");
+            return;
+        }
+        if action == OPEN_VOLUME {
+            if let Some(i) = self.devices.entries.iter().position(|v| v == &device) { self.open_device(i); }
+            return;
+        }
+        let request = match action {
+            UNMOUNT => Request::Unmount,
+            REMOVE => Request::Remove,
+            PARTITIONS => Request::Partitions,
+            _ => Request::Inspect(action == FORMAT_VOLUME),
+        };
+        self.start_device_work(device, action, request);
+    }
+
+    fn start_device_work(&mut self, device: Device, action: usize, request: Request) {
+        let verb = match &request {
+            Request::Inspect(_) => "Reading device information…",
+            Request::Rename(_, _) => "Renaming volume…",
+            Request::Format(_, _, _) => "Formatting… Keep the drive connected.",
+            Request::Unmount => "Unmounting volume…",
+            Request::Remove => "Preparing drive for removal…",
+            Request::Partitions => "Opening the partition editor…",
+        };
+        if !matches!(&request, Request::Inspect(_) | Request::Partitions) {
+            if let Some(folder) = &device.path {
+                if self.cwd.starts_with(folder) {
+                    let home = self.home.clone();
+                    self.browse(&home, 0);
+                }
+            }
+        }
+        let message = format!("{}   ·   {}", device.id, verb);
+        self.notify(&message);
+        let id = device.id.clone();
+        let seq = device.seq.clone();
+        let reply = Arc::new(Mutex::new(None));
+        let send = reply.clone();
+        std::thread::spawn_detached(move || {
+            let result = storage::run(&id, &seq, request);
+            *send.lock() = Some(result);
+        });
+        self.devices.work = Some(Work { device, action, message, reply });
+        self.status();
+    }
+
+    pub fn check_device_work(&mut self) {
+        let Some(work) = &self.devices.work else { return; };
+        let response = work.reply.lock().take();
+        let Some(response) = response else {
+            if self.ticks % 8 == 0 {
+                let message = work.message.clone();
+                self.notify(&message);
+            }
+            return;
+        };
+        let Some(work) = self.devices.work.take() else { return; };
+        self.update_devices();
+        self.status();
+        self.notify("");
+        match response {
+            Err(message) => self.error("Device operation failed", &message),
+            Ok(Some(volume)) => {
+                if work.action == PROPERTIES { self.device_properties(&volume); return; }
+                if let Err(message) = volume.writable() { self.error("Volume unavailable", &message); return; }
+                if work.action == RENAME_VOLUME && !volume.filesystem {
+                    self.error("Cannot rename volume", "This volume has no file system label.");
+                    return;
+                }
+                if let Some(request) = self.volume_dialog(&volume, work.action == FORMAT_VOLUME) {
+                    self.start_device_work(work.device, work.action, request);
+                }
+            }
+            Ok(None) => {
+                let status = match work.action {
+                    UNMOUNT => "Volume unmounted",
+                    REMOVE => "Drive can be safely removed",
+                    RENAME_VOLUME => "Volume renamed",
+                    FORMAT_VOLUME => "Volume formatted",
+                    _ => "Partition editor launched",
+                };
+                let message = format!("{}   ·   {}", status, work.device.id);
+                self.activity.record(message.clone());
+                self.notify(&message);
+            }
+        }
+    }
+}
+
+fn heading(volume: &Volume) -> String {
+    let v = &volume.key;
+    let name = if v.label.is_empty() { "Unlabelled" } else { v.label.as_str() };
+    let kind = if v.kind.is_empty() { "No file system" } else { v.kind.as_str() };
+    format!("{}    ·    {}    ·    {}\n{}    ·    {}", v.id, disk::bytes(v.size), kind,
+        disk::clean(name), disk::clean(&volume.model))
+}
+
+extern "C" fn confirm_device(entry: P, button: P) {
+    unsafe {
+        let expected = disk::text(gtk_entry_get_placeholder_text(entry));
+        let typed = disk::text(gtk_entry_get_text(entry));
+        gtk_widget_set_sensitive(button, (!expected.is_empty() && typed == expected) as i32);
+    }
+}
+
+impl App {
+    fn device_properties(&self, volume: &Volume) {
+        unsafe {
+            let (dialog, pane) = crate::dialogs::dialog(self.ui.win, "Device properties");
+            let v = &volume.key;
+            let mut details = heading(volume);
+            details.push_str(&format!("\n\nDrive    {}    ·    {}", v.parent, disk::bytes(volume.capacity)));
+            if !volume.table.is_empty() { details.push_str(&format!("\nPartition table    {}", volume.table)); }
+            if !v.uuid.is_empty() { details.push_str(&format!("\nUUID    {}", v.uuid)); }
+            if volume.mounted.is_empty() { details.push_str("\nUnmounted"); }
+            else { details.push_str(&format!("\nMounted at    {}", disk::clean(&volume.mounted))); }
+            if let Some((total, free)) = volume.space {
+                details.push_str(&format!("\nSpace    {} free of {}", disk::bytes(free), disk::bytes(total)));
+            }
+            if volume.readonly { details.push_str("\nRead-only or protected"); }
+            crate::dialogs::paragraph(pane, &details);
+            if !volume.partitions.is_empty() {
+                pack(pane, label("Partitions on this drive", "strong"), false);
+                let lines = volume.partitions.join("\n");
+                let list = label(&lines, "");
+                gtk_label_set_selectable(list, 1);
+                gtk_label_set_line_wrap(list, 1);
+                gtk_label_set_line_wrap_mode(list, 2);
+                let view = scroll(list);
+                gtk_widget_set_size_request(view, -1, 26 * volume.partitions.len().min(5) as i32);
+                pack(pane, view, true);
+                details.push_str(&format!("\n\n{}", lines));
+            }
+            gtk_dialog_add_button(dialog, c"Copy details".as_ptr(), 1);
+            gtk_dialog_add_button(dialog, c"Close".as_ptr(), -7);
+            gtk_dialog_set_default_response(dialog, -7);
+            gtk_widget_show_all(dialog);
+            if gtk_dialog_run(dialog) == 1 { self.copy_text(&details); }
+            gtk_widget_destroy(dialog);
+        }
+    }
+
+    fn volume_dialog(&self, volume: &Volume, format: bool) -> Option<Request> {
+        unsafe {
+            let v = &volume.key;
+            let title = if format { "Format volume" } else { "Rename volume" };
+            let (dialog, pane) = crate::dialogs::dialog(self.ui.win, title);
+            let summary = crate::dialogs::paragraph(pane, &heading(volume));
+            class(summary, "strong", true);
+            gtk_label_set_selectable(summary, 0);
+            let mut combo = nil();
+            if format {
+                let warning = format!("Formatting will erase all data on {}. Back up your files first. This cannot be undone.", v.id);
+                let text = crate::dialogs::paragraph(pane, &warning);
+                class(text, "danger", true);
+                gtk_label_set_selectable(text, 0);
+                pack(pane, label("New file system", "strong"), false);
+                combo = gtk_combo_box_text_new();
+                let mut selected = 0;
+                for (n, &index) in volume.formats.iter().enumerate() {
+                    let (kind, title) = storage::FORMATS[index];
+                    gtk_combo_box_text_append_text(combo, disk::z(title).as_ptr());
+                    if kind == v.kind.as_str() { selected = n as i32; }
+                }
+                gtk_combo_box_set_active(combo, selected);
+                pack(pane, combo, false);
+            }
+            pack(pane, label(if format { "Volume name (optional)" } else { "Volume name" }, "strong"), false);
+            let name = gtk_entry_new();
+            gtk_entry_set_text(name, disk::z(&v.label).as_ptr());
+            pack(pane, name, false);
+            if !volume.mounted.is_empty() {
+                let hint = crate::dialogs::paragraph(pane, "The volume will be unmounted. Click it in the sidebar to mount it again.");
+                class(hint, "muted", true);
+                gtk_label_set_selectable(hint, 0);
+            }
+            let mut confirm = nil();
+            let problem = crate::dialogs::paragraph(pane, "");
+            class(problem, "danger", true);
+            gtk_label_set_selectable(problem, 0);
+            gtk_widget_set_no_show_all(problem, 1);
+            if format {
+                let prompt = format!("Type {} to confirm", v.id);
+                pack(pane, label(&prompt, "strong"), false);
+                confirm = gtk_entry_new();
+                gtk_entry_set_placeholder_text(confirm, disk::z(&v.id).as_ptr());
+                pack(pane, confirm, false);
+                let go = crate::dialogs::buttons(dialog, "Erase and format", true);
+                gtk_dialog_set_default_response(dialog, -6);
+                gtk_widget_set_sensitive(go, 0);
+                hook(confirm, c"changed".as_ptr(), confirm_device, go, nil(), 0);
+            } else {
+                gtk_entry_set_activates_default(name, 1);
+                crate::dialogs::buttons(dialog, "Rename", false);
+            }
+            gtk_widget_show_all(dialog);
+            gtk_widget_grab_focus(name);
+            gtk_editable_select_region(name, 0, -1);
+            let mut result = None;
+            while gtk_dialog_run(dialog) == -5 {
+                let new_name = disk::text(gtk_entry_get_text(name));
+                let kind = if format {
+                    if disk::text(gtk_entry_get_text(confirm)) != v.id { break; }
+                    let n = gtk_combo_box_get_active(combo);
+                    let Some(&index) = volume.formats.get(n as usize) else { break; };
+                    storage::FORMATS[index].0
+                } else { v.kind.as_str() };
+                if let Err(message) = storage::validate_label(kind, &new_name) {
+                    set_label(problem, &message);
+                    gtk_widget_show(problem);
+                    gtk_widget_grab_focus(name);
+                    continue;
+                }
+                if format {
+                    result = Some(Request::Format(v.clone(), kind.to_string(), new_name));
+                } else if new_name != v.label {
+                    result = Some(Request::Rename(v.clone(), new_name));
+                }
+                break;
+            }
+            gtk_widget_destroy(dialog);
+            result
+        }
     }
 }

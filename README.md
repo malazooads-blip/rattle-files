@@ -18,6 +18,8 @@ A native Linux file manager with a built-in photo and video viewer. The applicat
 
 استخدم **Ctrl+L** ثم ابدأ كتابة المسار لرؤية الاقتراحات، و**Tab** للإكمال. يبحث **Ctrl+F** في أسماء الملفات والمجلدات، بما فيها المخفية والمتجاهلة داخل المجلدات الفرعية. اضغط **Ctrl+Shift+F** لتبديل نطاق البحث. ثبّت الملفات والمجلدات عبر **Ctrl+D** واضغط بزر الفأرة الأيمن على الاختصار لترتيبه أو إزالته. افتح **Appearance** من الشريط العلوي لتخصيص الألوان وكثافة العرض. اضغط بزر الفأرة الأيمن على ملف AppImage أو RPM لإظهار الخيارات المتاحة.
 
+انقر بزر الفأرة الأيمن على الجهاز ضمن **Removable Devices** لتغيير اسم القسم أو تهيئته أو فصله أو عرض خصائصه. يفتح **Manage partitions** القرص في مدير الأقسام. **التهيئة تمسح بيانات القسم المحدد** وتتطلب كتابة معرّفه للتأكيد.
+
 ## Run or install
 
 The release targets Linux x86-64 with AVX2. It was tested on Fedora 44 with KDE Plasma. It needs the desktop libraries above. Video requires the GStreamer [playbin](https://gstreamer.freedesktop.org/documentation/playback/playbin.html) and [gtksink](https://gstreamer.freedesktop.org/documentation/gtk/gtksink.html) plug-ins, plus decoders for your files. On Fedora the plug-ins are in `gstreamer1-plugins-base` and `gstreamer1-plugins-good-gtk`. Video thumbnails also use [gdkpixbufsink](https://gstreamer.freedesktop.org/documentation/gdkpixbuf/gdkpixbufsink.html), available in Fedora’s `gstreamer1-plugins-good`. Install the appropriate codecs for your distribution if playback fails.
@@ -114,6 +116,10 @@ Select a file and press **Space** to see its size, modification time, permission
 - Right-click a local image, video or audio file and choose **Convert format**. Video profiles include MP4 with H.264, HEVC or AV1, MKV with H.264, and WebM with VP9. Images support JPEG, PNG and WebP. Audio supports MP3, AAC in M4A, WAV, FLAC and Opus. Conversion uses `/usr/bin/ffmpeg` and its available encoders. It writes beside the original. Video uses the first video and audio tracks, and image conversion writes the first frame.
 - **Removable devices** lists connected storage volumes reported by the desktop. Click a mounted device to open it. Click an unmounted volume to ask the desktop to mount it and then open its folder.
 
+Right-click a removable volume to **Rename volume**, **Format volume**, **Unmount**, **Safely remove drive** or view **Device properties**. These operations use UDisks2 and the desktop authorization prompt. Rename and format unmount the selected volume first. Click it again to remount. Unmount other volumes on the same drive before safe removal.
+
+**Formatting erases the selected volume.** Check the device path, label and size before typing the exact path to enable **Erase and format**. The menu offers the available exFAT, FAT, NTFS, ext4 and Btrfs tools. **Manage partitions** opens the parent disk in KDE Partition Manager or GNOME Disks for creating, resizing and deleting partitions. Review the target in that editor before applying changes.
+
 ## File operations
 
 - A copy is prepared in a private directory before publication. Linux `renameat2` with `RENAME_NOREPLACE` protects moves and renames against replacing existing destinations.
@@ -139,6 +145,8 @@ export RATTLE=/path/to/rattle-compiler
 The default build uses whole-program `-O3`. Use `OPTIMIZE=0 ./build.sh` for a baseline build. Set `BUILD_DIR` to a new directory when switching compiler revisions. The tests use a temporary home and Trash and cover Unicode, name collisions, stale selections, transfers, links, cancellation and media classification.
 
 To exercise the GUI, run `./test-previews.sh` after building. It uses Xvfb, xdotool, FFmpeg and ImageMagick 7 to generate a WebM clip and a portrait, verify their thumbnails and check Ctrl+wheel in both views. The test only uses synthetic media and a temporary home.
+
+Run `./test-devices.sh` to check the removable device menu, UDisks calls and safety checks on a synthetic disk. This test uses Bubblewrap, a private D-Bus service, Python with PyGObject, GIO development headers, Xvfb and xdotool.
 
 Run `./test-places.sh` to check pinning, reordering, removal and hidden results. Run `./test-desktop.sh` to exercise drag and drop, private Trash, a simulated mounted share, path completion and search in a temporary Xvfb session. Run `./benchmark.sh` to time nested name search and the copy and rename of a 128 MiB synthetic file. The benchmark compares the copies and cleans up its temporary folder. Set `TMPDIR` to test a particular filesystem.
 

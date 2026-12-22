@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use crate::ffi::*;
 use crate::theme;
-use crate::disk::{z, text, path_z, display, bytes, clean, basename};
+use crate::disk::{z, text, display, bytes, clean, basename};
 
 pub const BACK: usize = 1;
 pub const FORWARD: usize = 2;
@@ -560,16 +560,7 @@ impl Ui {
 
     pub unsafe fn storage(&self, folder: &Path) {
         unsafe {
-            let file = g_file_new_for_path(path_z(folder).as_ptr());
-            let fs = g_file_query_filesystem_info(file, c"filesystem::size,filesystem::free".as_ptr(), nil(), nil());
-            g_object_unref(file);
-            let mut total = 0;
-            let mut free = 0;
-            if !fs.is_null() {
-                total = g_file_info_get_attribute_uint64(fs, c"filesystem::size".as_ptr());
-                free = g_file_info_get_attribute_uint64(fs, c"filesystem::free".as_ptr());
-                g_object_unref(fs);
-            }
+            let (total, free) = crate::storage::space(folder).unwrap_or((0, 0));
             if total == 0 {
                 gtk_progress_bar_set_fraction(self.usage, 0.0);
                 set_label(self.capacity, "Unavailable");
