@@ -1,0 +1,48 @@
+//! Search rules from the environment, for test-search.sh.
+#![targets("x86_64-linux")]
+mod disk;
+mod trash;
+mod undo;
+mod transfer;
+mod storage;
+mod archive;
+mod network;
+mod packages;
+mod file_tools;
+mod search;
+mod ffi;
+use search::{Criteria, Match, Rule};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+fn env(name: &str) -> String { std::env::var(name).unwrap_or_default() }
+
+#[unconfined]
+fn main() {
+    let mut c = Criteria::new();
+    c.text = env("Q");
+    c.how = match env("HOW").as_str() { "glob" => Match::Glob, "regex" => Match::Regex, _ => Match::Text };
+    c.case = env("CASE") == "1";
+    c.extensions = env("EXT");
+    c.kind = env("KIND").parse().unwrap_or(0);
+    c.least = env("LEAST"); c.most = env("MOST"); c.after = env("AFTER"); c.before = env("BEFORE");
+    // Saved searches must survive a round trip unchanged.
+    let (name, loaded) = Criteria::load(&c.save("a\tname\\n")).unwrap();
+    assert!(name == "a\tname\\n" && loaded == c);
+    let rule = match Rule::new(c) { Ok(rule) => rule, Err(e) => { println!("{}", e); std::process::exit(1); } };
+    let base = PathBuf::from(std::env::args().nth(1).unwrap());
+    let rule = Arc::new(rule);
+    // Entries of the folder itself are filtered from the loaded listing.
+    for item in disk::read(&base, true).unwrap() { if rule.accepts(&item) { println!("{}", item.path.display()); } }
+    let job = search::start(base, rule, true);
+    loop {
+        let mut out = job.lock();
+        for item in std::mem::take(&mut out.found) { println!("{}", item.path.display()); }
+        if out.finished {
+            for line in &out.missed { eprintln!("{}", line); }
+            break;
+        }
+        drop(out);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}

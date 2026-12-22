@@ -1,45 +1,264 @@
-//! Cancellable name search. The current directory is already in memory.
-//! Scan descendants only when requested and stat only matching files.
+//! File name search with optional filters. The current directory is already in
+//! memory. Scan descendants only when requested and stat only names that match.
 use crate::{disk, trash};
-use crate::disk::Item;
-use crate::ffi::g_get_monotonic_time;
+use crate::disk::{Item, z};
+use crate::ffi::*;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-const LIMIT: usize = 2000;
+// Undelivered hits, so that a huge result cannot outrun the window.
+const PENDING: usize = 8192;
+const SKIP_LIST: usize = 500;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Match { Text, Glob, Regex }
+
+// What the user asked for, in the form it is shown and saved.
+#[derive(Clone, PartialEq, Drop)]
+pub struct Criteria {
+    pub text: String,
+    pub how: Match,
+    pub case: bool,
+    pub extensions: String,
+    // 0 anything, 1 files, 2 folders.
+    pub kind: i32,
+    pub least: String,
+    pub most: String,
+    pub after: String,
+    pub before: String,
+}
+
+impl Criteria {
+    pub fn new() -> Criteria {
+        Criteria { text: String::new(), how: Match::Text, case: false, extensions: String::new(), kind: 0,
+            least: String::new(), most: String::new(), after: String::new(), before: String::new() }
+    }
+
+    // True when only the plain text search is in use.
+    pub fn plain(&self) -> bool {
+        self.how == Match::Text && !self.case && self.extensions.trim().is_empty() && self.kind == 0
+            && [&self.least, &self.most, &self.after, &self.before].iter().all(|s| s.trim().is_empty())
+    }
+
+    pub fn save(&self, name: &str) -> String {
+        let how = match self.how { Match::Text => "text", Match::Glob => "glob", Match::Regex => "regex" };
+        let kind = format!("{}", self.kind);
+        let fields = [name, self.text.as_str(), how, if self.case { "1" } else { "0" }, self.extensions.as_str(), kind.as_str(),
+            self.least.as_str(), self.most.as_str(), self.after.as_str(), self.before.as_str()];
+        fields.iter().map(|f| f.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n")).collect::<Vec<_>>().join("\t")
+    }
+
+    pub fn load(line: &str) -> Option<(String, Criteria)> {
+        let fields: Vec<String> = line.split('\t').map(|field| {
+            let mut out = String::new();
+            let mut escaped = false;
+            for c in field.chars() {
+                if escaped { out.push(match c { 't' => '\t', 'n' => '\n', other => other }); escaped = false; }
+                else if c == '\\' { escaped = true; } else { out.push(c); }
+            }
+            out
+        }).collect();
+        if fields.len() != 10 || fields[0].is_empty() { return None; }
+        let how = match fields[2].as_str() { "text" => Match::Text, "glob" => Match::Glob, "regex" => Match::Regex, _ => return None };
+        Some((fields[0].clone(), Criteria { text: fields[1].clone(), how, case: fields[3] == "1", extensions: fields[4].clone(),
+            kind: fields[5].parse::<i32>().ok()?.clamp(0, 2), least: fields[6].clone(), most: fields[7].clone(), after: fields[8].clone(), before: fields[9].clone() }))
+    }
+}
+
+#[derive(Drop)]
+struct Pattern(usize);
+
+pub struct Rule {
+    pub criteria: Criteria,
+    folded: String,
+    glob: Vec<char>,
+    regex: Option<Pattern>,
+    suffixes: Vec<String>,
+    least: Option<u64>,
+    most: Option<u64>,
+    after: Option<i64>,
+    before: Option<i64>,
+}
+
+// GRegex may be shared between threads once compiled.
+impl Drop for Rule {
+    fn drop(&mut self) { if let Some(p) = &self.regex { unsafe { g_regex_unref(p.0 as P); } } }
+}
+
+fn digits(raw: &str) -> String {
+    raw.chars().map(|c| match c {
+        '\u{660}'..='\u{669}' => (b'0' + (c as u32 - 0x660) as u8) as char,
+        '\u{6f0}'..='\u{6f9}' => (b'0' + (c as u32 - 0x6f0) as u8) as char,
+        other => other,
+    }).collect()
+}
+
+pub fn size(raw: &str) -> Result<Option<u64>, String> {
+    let text = digits(raw.trim()).to_lowercase();
+    if text.is_empty() { return Ok(None); }
+    let split = text.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(text.len());
+    let bad = || format!("“{}” is not a size. Write for example 500 KB or 1.5 GiB.", raw.trim());
+    let number = text[..split].parse::<f64>().map_err(|_| bad())?;
+    let factor = match text[split..].trim() {
+        "" | "b" | "bytes" => 1.0,
+        "k" | "kib" => 1024.0, "kb" => 1e3,
+        "m" | "mib" => 1048576.0, "mb" => 1e6,
+        "g" | "gib" => 1073741824.0, "gb" => 1e9,
+        "t" | "tib" => 1099511627776.0, "tb" => 1e12,
+        _ => return Err(bad()),
+    };
+    Ok(Some((number * factor) as u64))
+}
+
+// The first second of a local day, or of the day after it.
+pub fn day(raw: &str, next: bool) -> Result<Option<i64>, String> {
+    let text = digits(raw.trim());
+    if text.is_empty() { return Ok(None); }
+    let bad = || format!("“{}” is not a date. Write it as yyyy/mm/dd.", raw.trim());
+    let parts: Vec<i32> = text.split(|c: char| c == '/' || c == '-').map(|p| p.parse::<i32>().unwrap_or(-1)).collect();
+    if parts.len() != 3 || parts[0] < 1000 || parts[0] > 9998 || parts[1] < 1 || parts[2] < 1 { return Err(bad()); }
+    unsafe {
+        let date = g_date_time_new_local(parts[0], parts[1], parts[2], 0, 0, 0.0);
+        if date.is_null() { return Err(bad()); }
+        let date = if next { let later = g_date_time_add_days(date, 1); g_date_time_unref(date); later } else { date };
+        let stamp = g_date_time_to_unix(date);
+        g_date_time_unref(date);
+        Ok(Some(stamp))
+    }
+}
+
+impl Rule {
+    pub fn text(text: &str) -> Arc<Rule> {
+        let mut criteria = Criteria::new();
+        criteria.text = text.to_string();
+        Arc::new(Rule { folded: text.to_lowercase(), criteria, glob: Vec::new(), regex: None, suffixes: Vec::new(), least: None, most: None, after: None, before: None })
+    }
+
+    pub fn new(criteria: Criteria) -> Result<Rule, String> {
+        let mut suffixes = Vec::new();
+        for part in criteria.extensions.split(|c: char| c == ',' || c == ';' || c == '،' || c.is_whitespace()) {
+            let part = part.trim_start_matches('*').trim_start_matches('.');
+            if part.is_empty() { continue; }
+            if part.contains('/') { return Err("An extension cannot contain a slash.".to_string()); }
+            suffixes.push(format!(".{}", if criteria.case { part.to_string() } else { part.to_lowercase() }));
+        }
+        let (least, most) = (size(&criteria.least)?, size(&criteria.most)?);
+        if let (Some(a), Some(b)) = (least, most) { if a > b { return Err("The smallest size is larger than the largest.".to_string()); } }
+        let (after, before) = (day(&criteria.after, false)?, day(&criteria.before, true)?);
+        if let (Some(a), Some(b)) = (after, before) { if a >= b { return Err("The first date is later than the last.".to_string()); } }
+        let folded = if criteria.case { criteria.text.clone() } else { criteria.text.to_lowercase() };
+        let mut regex = None;
+        if criteria.how == Match::Regex && !criteria.text.is_empty() {
+            unsafe {
+                let mut err = std::ptr::null_mut::<GError>();
+                let compiled = g_regex_new(z(&criteria.text).as_ptr(), 8192 | if criteria.case { 0 } else { 1 }, 0, &mut err);
+                if compiled.is_null() { return Err(disk::gio_error(err)); }
+                regex = Some(Pattern(compiled as usize));
+            }
+        }
+        let glob = if criteria.how == Match::Glob { folded.chars().collect() } else { Vec::new() };
+        Ok(Rule { folded, glob, regex, suffixes, least, most, after, before, criteria })
+    }
+
+    fn name(&self, name: &str, lower: &str) -> bool {
+        let subject = if self.criteria.case { name } else { lower };
+        if !self.suffixes.is_empty() && !self.suffixes.iter().any(|s| subject.len() > s.len() && subject.ends_with(s.as_str())) { return false; }
+        if self.criteria.text.is_empty() { return true; }
+        match self.criteria.how {
+            Match::Text => subject.contains(self.folded.as_str()),
+            Match::Glob => glob(&self.glob, &subject.chars().collect::<Vec<char>>()),
+            Match::Regex => match &self.regex {
+                Some(p) => unsafe { g_regex_match(p.0 as P, z(name).as_ptr(), 0, std::ptr::null_mut::<P>()) != 0 },
+                None => false,
+            },
+        }
+    }
+
+    fn details(&self, item: &Item) -> bool {
+        let files_only = self.criteria.kind == 1 || !self.suffixes.is_empty() || self.least.is_some() || self.most.is_some();
+        if files_only && item.dir || self.criteria.kind == 2 && !item.dir { return false; }
+        if self.least.is_some_and(|n| item.size < n) || self.most.is_some_and(|n| item.size > n) { return false; }
+        !(self.after.is_some_and(|t| item.modified < t) || self.before.is_some_and(|t| item.modified >= t))
+    }
+
+    pub fn accepts(&self, item: &Item) -> bool { self.name(&item.name, &item.folded) && self.details(item) }
+}
+
+// Shell patterns over the whole name: * ? [abc] [a-z] [!a].
+pub fn glob(pattern: &[char], name: &[char]) -> bool {
+    let (mut p, mut n) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while n < name.len() {
+        let mut step = 0;
+        if p < pattern.len() {
+            match pattern[p] {
+                '*' => { star = p; mark = n; p += 1; continue; }
+                '?' => step = 1,
+                '[' => match set(&pattern[p..], name[n]) { Some((true, len)) => step = len, Some((false, _)) => {} None => if name[n] == '[' { step = 1; } },
+                c => if c == name[n] { step = 1; },
+            }
+        }
+        if step > 0 { p += step; n += 1; }
+        else if star != usize::MAX { p = star + 1; mark += 1; n = mark; }
+        else { return false; }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
+}
+
+// Test one bracket expression. None when it is never closed.
+fn set(pattern: &[char], c: char) -> Option<(bool, usize)> {
+    let mut i = 1usize;
+    let invert = matches!(pattern.get(1), Some('!') | Some('^'));
+    if invert { i += 1; }
+    let (first, mut found) = (i, false);
+    loop {
+        let low = *pattern.get(i)?;
+        if low == ']' && i > first { return Some((found != invert, i + 1)); }
+        if pattern.get(i + 1) == Some(&'-') && pattern.get(i + 2).is_some_and(|x| *x != ']') {
+            if low <= c && c <= pattern[i + 2] { found = true; }
+            i += 3;
+        } else { if low == c { found = true; } i += 1; }
+    }
+}
 
 #[derive(Drop)]
 pub struct Results {
     pub found: Vec<Item>,
     pub seen: usize,
     pub skipped: usize,
+    // The first skipped locations and the reasons.
+    pub missed: Vec<String>,
     pub finished: bool,
     pub cancelled: bool,
-    pub limited: bool,
     pub elapsed: i64,
 }
 
 pub type Job = Arc<Mutex<Results>>;
 
-pub fn start(base: PathBuf, query: String, root_shows_hidden: bool) -> Job {
+pub fn start(base: PathBuf, rule: Arc<Rule>, root_shows_hidden: bool) -> Job {
     let job = Arc::new(Mutex::new(Results {
-        found: Vec::new(), seen: 0, skipped: 0, finished: false, cancelled: false, limited: false, elapsed: 0,
+        found: Vec::new(), seen: 0, skipped: 0, missed: Vec::new(), finished: false, cancelled: false, elapsed: 0,
     }));
     let state = job.clone();
     std::thread::spawn_detached(move || {
         let start = unsafe { g_get_monotonic_time() };
         let bin = trash::root();
         let mut dirs = vec![base.clone()];
-        let (mut seen, mut count, mut skipped) = (0usize, 0usize, 0usize);
+        let mut seen = 0usize;
+        let miss = |path: &std::path::Path, reason: &str| {
+            let mut out = state.lock();
+            out.skipped += 1;
+            if out.missed.len() < SKIP_LIST { out.missed.push(format!("{} — {}", disk::clean(&disk::display(path)), reason)); }
+        };
         let mut batch = Vec::new();
         let mut last = start;
-        'folders: while let Some(dir) = dirs.pop() {
+        while let Some(dir) = dirs.pop() {
             if state.lock().cancelled { return; }
-            let Ok(entries) = fs::read_dir(&dir) else { skipped += 1; continue; };
+            let entries = match fs::read_dir(&dir) { Ok(e) => e, Err(e) => { miss(&dir, &e.to_string()); continue; } };
             let nested = dir != base;
             for entry in entries {
-                let Ok(entry) = entry else { skipped += 1; continue; };
+                let entry = match entry { Ok(e) => e, Err(e) => { miss(&dir, &e.to_string()); continue; } };
                 let name = entry.file_name();
                 let missing = !root_shows_hidden && name.as_bytes().starts_with(b".");
                 seen += 1;
@@ -55,22 +274,33 @@ pub fn start(base: PathBuf, query: String, root_shows_hidden: bool) -> Job {
                 }
                 if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                     let path = entry.path();
-                    if path == bin || matches!(path.to_str(), Some("/dev") | Some("/proc") | Some("/sys")) { continue; }
+                    if path == bin { continue; }
+                    if matches!(path.to_str(), Some("/dev") | Some("/proc") | Some("/sys")) { miss(&path, "System location"); continue; }
                     dirs.push(path);
                 }
-                if (nested || missing) && name.to_string_lossy().to_lowercase().contains(query.as_str()) {
-                    batch.push(disk::inspect(entry.path()));
-                    count += 1;
-                    if count >= LIMIT { break 'folders; }
+                if nested || missing {
+                    let name = name.to_string_lossy();
+                    if !rule.name(&name, &name.to_lowercase()) { continue; }
+                    let item = disk::inspect(entry.path());
+                    if !rule.details(&item) { continue; }
+                    batch.push(item);
+                    if batch.len() >= 1024 {
+                        loop {
+                            {
+                                let mut out = state.lock();
+                                if out.cancelled { return; }
+                                if out.found.len() < PENDING { out.found.append(&mut batch); out.seen = seen; break; }
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(4));
+                        }
+                    }
                 }
             }
         }
         let mut out = state.lock();
         out.found.append(&mut batch);
         out.seen = seen;
-        out.skipped = skipped;
         out.finished = true;
-        out.limited = count >= LIMIT;
         out.elapsed = unsafe { g_get_monotonic_time() } - start;
     });
     job
@@ -83,19 +313,46 @@ pub struct Search {
     pub due: i64,
     pub render_at: i64,
     pub scanned: usize,
+    pub rule: Option<Arc<Rule>>,
+    pub problem: Option<String>,
+    pub missed: Vec<String>,
+    pub skipped: usize,
 }
 
 impl Search {
     pub fn new() -> Self {
-        Self { deep: false, job: None, due: 0, render_at: 0, scanned: 0 }
+        Self { deep: false, job: None, due: 0, render_at: 0, scanned: 0, rule: None, problem: None, missed: Vec::new(), skipped: 0 }
     }
 
-    pub fn accepts(&self, item: &Item, filter: &str) -> bool { item.folded.contains(filter) }
+    pub fn accepts(&self, item: &Item, filter: &str) -> bool {
+        if self.problem.is_some() { return false; }
+        match &self.rule { Some(rule) => rule.accepts(item), None => item.folded.contains(filter) }
+    }
+
+    // Follow the text field while keeping the other filters.
+    pub fn retext(&mut self, text: &str) {
+        let Some(rule) = &self.rule else { return; };
+        let mut criteria = rule.criteria.clone();
+        criteria.text = text.to_string();
+        match Rule::new(criteria.clone()) {
+            Ok(rule) => { self.rule = Some(Arc::new(rule)); self.problem = None; }
+            Err(e) => {
+                // Remember the unfinished expression and match nothing.
+                self.problem = Some(e);
+                let mut blank = Criteria::new();
+                std::mem::swap(&mut blank.extensions, &mut criteria.extensions);
+                self.rule = Some(Arc::new(Rule { folded: String::new(), glob: Vec::new(), regex: None, suffixes: Vec::new(),
+                    least: None, most: None, after: None, before: None, criteria: Criteria { extensions: blank.extensions, ..criteria } }));
+            }
+        }
+    }
 
     pub fn cancel(&mut self) {
         if let Some(job) = self.job.take() { job.lock().cancelled = true; }
         self.due = 0;
         self.render_at = 0;
         self.scanned = 0;
+        self.missed.clear();
+        self.skipped = 0;
     }
 }

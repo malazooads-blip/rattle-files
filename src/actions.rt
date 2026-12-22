@@ -46,6 +46,8 @@ impl App {
                 self.editing(FIND);
                 self.change_search();
             }
+            FILTERS if !special(&self.v.cwd) => self.search_filters(),
+            MISSED => self.show_missed(),
             SIDEBAR => { self.settings.sidebar = !self.settings.sidebar; self.status(); self.persist(); }
             HISTORY => self.history(),
             DETAILS_PANEL => unsafe {
@@ -65,7 +67,7 @@ impl App {
                 self.refresh(&paths);
             }
             LOCATION => {
-                if self.v.search.deep || !self.v.filter.is_empty() { self.clear_search(); self.render(&[]); }
+                if self.v.search.deep || self.v.filtering() { self.clear_search(); self.render(&[]); }
                 self.choices.parent = None;
                 self.editing(LOCATION);
             }
@@ -91,8 +93,10 @@ impl App {
                 } else { self.v.search.deep = !special(&self.v.cwd); self.editing(FIND); self.change_search(); }
             }
             FILTER => {
-                let input = unsafe { text(gtk_entry_get_text(self.ui.lookup)) }.to_lowercase();
-                if input != self.v.filter {
+                let raw = unsafe { text(gtk_entry_get_text(self.ui.lookup)) };
+                let input = raw.to_lowercase();
+                if input != self.v.filter || self.v.search.rule.as_ref().is_some_and(|r| r.criteria.text != raw) {
+                    self.v.search.retext(&raw);
                     self.v.filter = input;
                     self.change_search();
                 }
@@ -169,7 +173,7 @@ impl App {
                 self.start_job(items, Operation::Restore);
             }
             PURGE | EMPTY_TRASH | TRASH if bin => {
-                if id == EMPTY_TRASH && !self.v.filter.is_empty() { return; }
+                if id == EMPTY_TRASH && self.v.filtering() { return; }
                 let items = if id == EMPTY_TRASH { self.v.files.iter().map(|i| (**i).clone()).collect() } else { self.chosen() };
                 if !items.is_empty() && self.confirm_purge(&items, id == EMPTY_TRASH) {
                     self.start_job(items, Operation::Purge);
@@ -317,7 +321,7 @@ impl App {
                     if n == 1 { actions.push((INFO, "Properties")); }
                     actions.push((COPY_PATH, "Copy original path"));
                     actions.push((PURGE, "Delete forever…"));
-                } else if !self.v.files.is_empty() && self.v.filter.is_empty() {
+                } else if !self.v.files.is_empty() && !self.v.filtering() {
                     actions.push((EMPTY_TRASH, "Empty Trash…"));
                 }
             } else if network::remote(&self.v.cwd) {
@@ -497,6 +501,7 @@ impl App {
             if ctrl && !alt && code == 119 { self.action(CLOSE_TAB); return 1; }
             if code == 0xffc0 { self.action(if shift { OTHER_PANE } else { SPLIT }); return 1; }
             if ctrl && code == 108 { self.action(LOCATION); return 1; }
+            if ctrl && alt && code == 102 { self.action(FILTERS); return 1; }
             if ctrl && code == 102 { self.action(if shift && !special(&self.v.cwd) { RECURSIVE } else { FIND }); return 1; }
             if ctrl && code == 0xff0d && !entry { self.action(REVEAL); return 1; }
             if entry {

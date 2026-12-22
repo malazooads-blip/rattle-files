@@ -14,6 +14,12 @@ unsafe extern "C" {
     pub fn g_date_time_new_from_unix_local(stamp: i64) -> P;
     pub fn g_date_time_get_hour(time: P) -> i32;
     pub fn g_date_time_format(time: P, pattern: S) -> P;
+    pub fn g_regex_new(pattern: S, flags: u32, options: u32, error: *mut *mut GError) -> P;
+    pub fn g_regex_match(regex: P, text: S, options: u32, info: *mut P) -> i32;
+    pub fn g_regex_unref(regex: P);
+    pub fn g_date_time_new_local(y: i32, m: i32, d: i32, h: i32, min: i32, s: f64) -> P;
+    pub fn g_date_time_add_days(time: P, days: i32) -> P;
+    pub fn g_date_time_to_unix(time: P) -> i64;
     pub fn g_date_time_unref(time: P);
     pub fn g_utf8_collate_key_for_filename(name: S, len: isize) -> P;
     pub fn g_object_unref(obj: P);
@@ -135,6 +141,7 @@ unsafe extern "C" {
     pub fn gtk_dialog_set_response_sensitive(dialog: P, id: i32, on: i32);
     pub fn gtk_entry_set_visibility(entry: P, on: i32);
     pub fn gtk_entry_set_input_purpose(entry: P, purpose: i32);
+    pub fn gtk_entry_set_width_chars(entry: P, n: i32);
     pub fn gtk_widget_destroy(widget: P);
     pub fn gtk_widget_grab_focus(widget: P);
     pub fn gtk_widget_set_size_request(widget: P, w: i32, h: i32);

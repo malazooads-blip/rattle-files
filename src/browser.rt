@@ -112,6 +112,9 @@ impl App {
             gtk_widget_set_visible(self.ui.lookup, if id == FIND { 1 } else { 0 });
             gtk_widget_set_visible(self.ui.recursive, (id == FIND && !special(&self.v.cwd)) as i32);
             class(self.ui.recursive, "active", self.v.search.deep);
+            if id != FIND || self.v.search.skipped == 0 { gtk_widget_hide(self.ui.missed); }
+            gtk_widget_set_visible(self.ui.filters, (id == FIND && !special(&self.v.cwd)) as i32);
+            class(self.ui.filters, "active", self.v.search.rule.is_some());
             gtk_entry_set_placeholder_text(self.ui.lookup, if self.v.search.deep { c"Search files and folders, including hidden items".as_ptr() } else { c"Filter this folder".as_ptr() });
             class(self.ui.find, "active", id == FIND);
         }
@@ -129,6 +132,8 @@ impl App {
         self.v.search.cancel();
         self.v.search.deep = false;
         self.v.filter.clear();
+        self.v.search.rule = None;
+        self.v.search.problem = None;
         if !self.background { unsafe { gtk_entry_set_text(self.ui.lookup, c"".as_ptr()); } }
         self.editing(0);
     }
@@ -178,7 +183,7 @@ impl App {
             gtk_widget_set_visible(ui.server, if network { 1 } else { 0 });
             gtk_widget_set_visible(ui.restore, if bin && selected { 1 } else { 0 });
             gtk_widget_set_visible(ui.purge, if bin && selected { 1 } else { 0 });
-            gtk_widget_set_visible(ui.empty_trash, if bin && !selected && !self.v.files.is_empty() && self.v.filter.is_empty() { 1 } else { 0 });
+            gtk_widget_set_visible(ui.empty_trash, if bin && !selected && !self.v.files.is_empty() && !self.v.filtering() { 1 } else { 0 });
             gtk_widget_set_visible(ui.tools, if local && selected { 1 } else { 0 });
             gtk_widget_set_visible(ui.rename, if n == 1 { 1 } else { 0 });
             gtk_widget_set_visible(ui.info, if n == 1 { 1 } else { 0 });
@@ -250,7 +255,7 @@ impl App {
                 let icon = if bin { "user-trash-symbolic" } else if net { "network-workgroup-symbolic" } else { "folder" };
                 gtk_image_set_from_icon_name(w.empty_icon, z(icon).as_ptr(), 6);
                 gtk_image_set_pixel_size(w.empty_icon, 64);
-                set_label(w.empty_text, if !self.v.filter.is_empty() { "No matching items" }
+                set_label(w.empty_text, if self.v.filtering() { "No matching items" }
                     else if self.v.load.is_some() { "Loading…" }
                     else if bin { "Rattle Files Trash is empty" }
                     else if net { "No connected shares. Choose Connect to server." }
@@ -266,7 +271,7 @@ impl App {
     pub fn show_count(&self) {
         if self.background { return; }
         let total = self.v.visible.len();
-        let count = if self.v.filter.is_empty() {
+        let count = if !self.v.filtering() {
             format!("{} {}", total, if total == 1 { "item" } else { "items" })
         } else if self.v.search.deep { format!("{} {}", total, if total == 1 { "match" } else { "matches" }) }
         else { format!("{} of {}", total, self.v.files.len()) };
@@ -562,6 +567,8 @@ impl App {
         }
         self.v.search.cancel();
         self.v.search.deep = false;
+        self.v.search.rule = None;
+        self.v.search.problem = None;
         self.v.cwd = folder;
         if !self.busy() { self.notify(""); }
         self.v.sorting = None;
@@ -657,10 +664,12 @@ impl App {
 
 impl App {
     pub fn change_search(&mut self) {
+        if !self.background { unsafe { gtk_widget_hide(self.ui.missed); } }
         self.v.search.cancel();
         if self.v.search.deep { self.drop_hits(); }
         let now = unsafe { g_get_monotonic_time() };
-        if self.v.search.deep && !self.v.filter.is_empty() { self.v.search.due = now + 90000; }
+        if let Some(problem) = self.v.search.problem.clone() { self.render(&[]); self.notify(&problem); return; }
+        if self.v.search.deep && self.v.filtering() { self.v.search.due = now + 90000; }
         if self.v.files.len() > 1600 { self.v.search.render_at = now + 35000; }
         else { self.render(&[]); }
     }
@@ -675,16 +684,17 @@ impl App {
         }
         if self.v.search.due != 0 && now >= self.v.search.due {
             self.v.search.due = 0;
-            self.v.search.job = Some(crate::search::start(self.v.cwd.clone(), self.v.filter.clone(), self.v.hidden));
+            let rule = match &self.v.search.rule { Some(rule) => rule.clone(), None => crate::search::Rule::text(&self.v.filter) };
+            self.v.search.job = Some(crate::search::start(self.v.cwd.clone(), rule, self.v.hidden));
             self.notify("Searching subfolders…");
         }
         let Some(job) = self.v.search.job.clone() else { return; };
         let mut result = job.lock();
         let seen = result.seen;
         let done = result.finished;
-        let limit = result.limited;
         let skipped = result.skipped;
         let elapsed = result.elapsed;
+        let missed = if done { std::mem::take(&mut result.missed) } else { Vec::new() };
         let batch = std::mem::take(&mut result.found);
         drop(result);
         if done { self.v.search.job = None; }
@@ -696,8 +706,10 @@ impl App {
         }
         if done {
             let mut line = format!("{} {}   ·   {} checked   ·   {} ms", self.v.visible.len(), if self.v.visible.len() == 1 { "hit" } else { "hits" }, seen, (elapsed / 1000).max(1));
-            if limit { line.push_str("   ·   Refine search for more"); }
-            if skipped > 0 { line.push_str(&format!("   ·   {} skipped", skipped)); }
+            if skipped > 0 { line.push_str(&format!("   ·   {} {} skipped", skipped, if skipped == 1 { "location" } else { "locations" })); }
+            self.v.search.missed = missed;
+            self.v.search.skipped = skipped;
+            if !self.background { unsafe { gtk_widget_set_visible(self.ui.missed, (skipped > 0) as i32); } }
             self.activity.record(line.clone());
             self.notify(&line);
         } else if seen != self.v.search.scanned {

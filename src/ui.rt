@@ -72,6 +72,8 @@ pub const UNDO: usize = 94;
 pub const REDO: usize = 95;
 pub const COMPRESS: usize = 53000;
 pub const BROWSE: usize = 53001;
+pub const FILTERS: usize = 53002;
+pub const MISSED: usize = 53003;
 pub const PAGE_BACK: usize = 96;
 pub const PAGE_NEXT: usize = 97;
 pub const PAGE_MINUS: usize = 98;
@@ -229,6 +231,8 @@ pub struct Ui {
     pub location: P,
     pub lookup: P,
     pub recursive: P,
+    pub filters: P,
+    pub missed: P,
     pub find: P,
     pub more: P,
     pub title: P,
@@ -338,6 +342,10 @@ pub unsafe fn build(data: P, home: &Path, settings: &crate::settings::Settings) 
         pack(bar, lookup, true);
         let recursive = button("folder-saved-search-symbolic", "All files", "Search subfolders, hidden and ignored files  ·  Ctrl+Shift+F", "tool", RECURSIVE, data);
         pack(bar, recursive, false);
+        let filters = button("preferences-other-symbolic", "Filters", "Type, size, date and pattern  ·  Ctrl+Alt+F", "tool", FILTERS, data);
+        pack(bar, filters, false);
+        let missed = button("dialog-warning-symbolic", "Skipped", "Show the locations that could not be searched", "tool", MISSED, data);
+        pack(bar, missed, false);
         let find = tool(bar, "edit-find-symbolic", "Search this folder  ·  Ctrl+F", FIND, data);
         tool(bar, "view-refresh-symbolic", "Refresh  ·  F5", REFRESH, data);
         tool(bar, "preferences-system-symbolic", "Appearance  ·  Ctrl+,", APPEARANCE, data);
@@ -453,7 +461,7 @@ pub unsafe fn build(data: P, home: &Path, settings: &crate::settings::Settings) 
         gtk_widget_hide(panel_scroll);
         gtk_widget_set_no_show_all(panel_scroll, 1);
         pack(root, panel_scroll, false);
-        Ui { preview, panel_scroll, panel_content, panel_summary, css, dark, side, insights, details, progress, largest, win, back, forward, up, crumbs, location, lookup, recursive, find, more, title, count,
+        Ui { preview, panel_scroll, panel_content, panel_summary, css, dark, side, insights, details, progress, largest, win, back, forward, up, crumbs, location, lookup, recursive, filters, missed, find, more, title, count,
             new_folder, server, restore, purge, empty_trash, list, grid, tools, cut, rename, trash, info, paste, book, transfers, smaller, larger, scale, links, device_box, places,
             trail: Vec::new(), status, notice, spinner, stop, usage, capacity }
     }

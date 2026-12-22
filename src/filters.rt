@@ -1,0 +1,163 @@
+//! The search filter dialog, saved searches and the list of skipped places.
+use crate::App;
+use crate::dialogs::{dialog, paragraph, buttons};
+use crate::disk::{self, z, text};
+use crate::ffi::*;
+use crate::search::{Criteria, Match, Rule};
+use crate::settings::{check, config_dir, option};
+use crate::ui::*;
+use std::fs;
+use std::sync::Arc;
+
+fn saved() -> Vec<(String, Criteria)> {
+    let raw = fs::read_to_string(config_dir().join("searches")).unwrap_or_default();
+    raw.lines().take(500).filter_map(|line| Criteria::load(line)).collect()
+}
+
+fn store(list: &[(String, Criteria)]) -> Result<(), String> {
+    let mut raw = String::new();
+    for (name, criteria) in list { raw.push_str(&criteria.save(name)); raw.push('\n'); }
+    let dir = config_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    unsafe {
+        let mut err = std::ptr::null_mut::<GError>();
+        if g_file_set_contents(disk::path_z(&dir.join("searches")).as_ptr(), z(&raw).as_ptr(), -1, &mut err) == 0 { return Err(disk::gio_error(err)); }
+    }
+    Ok(())
+}
+
+unsafe fn field(pane: P, caption: &str, hint: &str, value: &str) -> P {
+    unsafe {
+        let line = gtk_box_new(0, 12);
+        pack(line, label(caption, ""), true);
+        let entry = input(line, hint, value, 250);
+        pack(pane, line, false);
+        entry
+    }
+}
+
+unsafe fn input(line: P, hint: &str, value: &str, width: i32) -> P {
+    unsafe {
+        let entry = gtk_entry_new();
+        gtk_entry_set_text(entry, z(value).as_ptr());
+        gtk_entry_set_placeholder_text(entry, z(hint).as_ptr());
+        gtk_entry_set_width_chars(entry, 8);
+        gtk_entry_set_activates_default(entry, 1);
+        gtk_widget_set_size_request(entry, width, -1);
+        pack(line, entry, false);
+        entry
+    }
+}
+
+unsafe fn range(pane: P, caption: &str, hint: &str, from: &str, to: &str) -> (P, P) {
+    unsafe {
+        let line = gtk_box_new(0, 6);
+        pack(line, label(caption, ""), true);
+        let first = input(line, hint, from, 114);
+        pack(line, label("to", "muted"), false);
+        let last = input(line, hint, to, 114);
+        pack(pane, line, false);
+        (first, last)
+    }
+}
+
+impl App {
+    pub fn search_filters(&mut self) {
+        let typed = unsafe { text(gtk_entry_get_text(self.ui.lookup)) };
+        let mut now = match &self.v.search.rule { Some(rule) => rule.criteria.clone(), None => Criteria::new() };
+        now.text = typed;
+        let mut deep = self.v.search.deep || self.v.bar != FIND;
+        let mut warning = String::new();
+        loop {
+            let list = saved();
+            unsafe {
+                let (dialog, pane) = dialog(self.ui.win, "Search filters");
+                let mut names = vec!["Choose…"];
+                for (name, _) in &list { names.push(name.as_str()); }
+                let stored = option(pane, "Saved searches", &names, 0);
+                gtk_dialog_add_button(dialog, c"Load saved".as_ptr(), 1);
+                gtk_dialog_add_button(dialog, c"Forget saved".as_ptr(), 2);
+                gtk_dialog_set_response_sensitive(dialog, 1, !list.is_empty() as i32);
+                gtk_dialog_set_response_sensitive(dialog, 2, !list.is_empty() as i32);
+                pack(pane, gtk_separator_new(0), false);
+                let name = field(pane, "Name", "Any name", &now.text);
+                let how = option(pane, "Match", &["Contains text", "Pattern with * and ?", "Regular expression"], match now.how { Match::Text => 0, Match::Glob => 1, Match::Regex => 2 });
+                let case = check(pane, "Match upper and lower case exactly", now.case);
+                let extensions = field(pane, "Extensions", "mp4, mkv, tar.gz", &now.extensions);
+                let kind = option(pane, "Type", &["Files and folders", "Files", "Folders"], now.kind);
+                let (least, most) = range(pane, "Size", "500 KB", &now.least, &now.most);
+                let (after, before) = range(pane, "Modified", "yyyy/mm/dd", &now.after, &now.before);
+                let below = check(pane, "Search subfolders, including hidden and ignored files", deep);
+                let keep = field(pane, "Save this search as", "Optional name", "");
+                let note = paragraph(pane, &warning);
+                class(note, "danger", true);
+                gtk_dialog_add_button(dialog, c"Clear".as_ptr(), 3);
+                buttons(dialog, "Search", false);
+                gtk_widget_show_all(dialog);
+                gtk_widget_set_visible(note, !warning.is_empty() as i32);
+                gtk_widget_grab_focus(name);
+                let response = gtk_dialog_run(dialog);
+                let value = |entry: P| text(gtk_entry_get_text(entry));
+                let picked = gtk_combo_box_get_active(stored);
+                let asked = Criteria {
+                    text: value(name), how: match gtk_combo_box_get_active(how) { 1 => Match::Glob, 2 => Match::Regex, _ => Match::Text },
+                    case: gtk_toggle_button_get_active(case) != 0, extensions: value(extensions), kind: gtk_combo_box_get_active(kind).max(0),
+                    least: value(least), most: value(most), after: value(after), before: value(before),
+                };
+                deep = gtk_toggle_button_get_active(below) != 0;
+                let title = value(keep).trim().to_string();
+                gtk_widget_destroy(dialog);
+                warning.clear();
+                match response {
+                    1 | 2 => {
+                        now = asked;
+                        if picked < 1 { warning = "Choose a saved search first.".to_string(); continue; }
+                        let index = picked as usize - 1;
+                        if response == 1 { if let Some((_, criteria)) = list.get(index) { now = criteria.clone(); } }
+                        else {
+                            let mut left = list;
+                            if index < left.len() { left.remove(index); }
+                            if let Err(e) = store(&left) { warning = e; }
+                        }
+                    }
+                    3 => { now = Criteria::new(); }
+                    -5 => {
+                        now = asked;
+                        let rule = match Rule::new(now.clone()) { Ok(rule) => rule, Err(e) => { warning = e; continue; } };
+                        if !title.is_empty() {
+                            let mut all = list;
+                            all.retain(|s| s.0 != title);
+                            all.push((title, now.clone()));
+                            if let Err(e) = store(&all) { warning = e; continue; }
+                        }
+                        self.apply_rule(rule, deep);
+                        return;
+                    }
+                    _ => return,
+                }
+            }
+        }
+    }
+
+    fn apply_rule(&mut self, rule: Rule, deep: bool) {
+        // Leave the previous recursive results before changing the scope.
+        self.v.search.cancel();
+        if self.v.search.deep && !deep { self.v.search.deep = false; let kept = self.paths(); self.refresh(&kept); }
+        let criteria = rule.criteria.clone();
+        self.v.search.problem = None;
+        self.v.search.rule = if criteria.plain() { None } else { Some(Arc::new(rule)) };
+        self.v.search.deep = deep;
+        self.v.filter = criteria.text.to_lowercase();
+        unsafe { gtk_entry_set_text(self.ui.lookup, z(&criteria.text).as_ptr()); }
+        self.editing(FIND);
+        self.change_search();
+        self.show_bar();
+    }
+
+    pub fn show_missed(&self) {
+        let list = &self.v.search.missed;
+        let mut message = list[..list.len().min(12)].join("\n");
+        if self.v.search.skipped > 12 { message.push_str(&format!("\n\nand {} more", self.v.search.skipped - 12)); }
+        self.message("Locations that were not searched", &message);
+    }
+}

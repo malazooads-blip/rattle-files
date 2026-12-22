@@ -30,7 +30,7 @@ fn main() {
         for j in 0..100 { fs::File::create_new(folder.join(format!("name-{}-{}.txt", i, j))).unwrap(); }
     }
     for _ in 0..3 {
-        let worker = search::start(dir.clone(), "name-37-29.txt".to_string(), false);
+        let worker = search::start(dir.clone(), search::Rule::text("name-37-29.txt"), false);
         while !worker.lock().finished { std::thread::sleep(Duration::from_millis(1)); }
         let result = worker.lock();
         assert_eq!(result.found.len(), 1);

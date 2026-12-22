@@ -398,12 +398,14 @@ impl View {
         match self.item(row) { Some(item) => self.thumbs.picture(item), None => nil() }
     }
 
+    pub fn filtering(&self) -> bool { !self.filter.is_empty() || self.search.rule.is_some() }
+
     // Apply the quick filter. Entries stay in their sorted order.
     pub fn refill(&mut self) {
-        let mut visible = Vec::with_capacity(if self.filter.is_empty() { self.files.len() } else { 0 });
+        let mut visible = Vec::with_capacity(if self.filtering() { 0 } else { self.files.len() });
         let mut totals = Totals::new();
         for (idx, item) in self.files.iter().enumerate() {
-            if !self.filter.is_empty() && !self.search.accepts(item, &self.filter) { continue; }
+            if self.filtering() && !self.search.accepts(item, &self.filter) { continue; }
             totals.add(item);
             visible.push(idx);
         }
@@ -415,7 +417,7 @@ impl View {
     // Without a filter the rows match the entries, so a merged batch only
     // extends the index and the totals.
     pub fn count_added(&mut self, batch: &loader::Entries) {
-        if !self.filter.is_empty() || self.visible.len() != self.files.len() { return; }
+        if self.filtering() || self.visible.len() != self.files.len() { return; }
         for item in batch { self.totals.add(item); }
         self.added = true;
     }

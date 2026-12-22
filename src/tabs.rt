@@ -104,7 +104,8 @@ impl App {
                 }
             }
             gtk_notebook_set_show_tabs(self.ui.book, (self.tabs.len() > 1) as i32);
-            if text_of(self.ui.lookup) != self.v.filter { gtk_entry_set_text(self.ui.lookup, z(&self.v.filter).as_ptr()); }
+            let wanted = match &self.v.search.rule { Some(rule) => rule.criteria.text.clone(), None => self.v.filter.clone() };
+            if text_of(self.ui.lookup) != wanted { gtk_entry_set_text(self.ui.lookup, z(&wanted).as_ptr()); }
         }
         self.choices.parent = None;
         self.show_place();

@@ -7,6 +7,7 @@ mod transfer;
 mod archive;
 mod tasks;
 mod packing;
+mod filters;
 mod content;
 mod preview;
 mod network;
