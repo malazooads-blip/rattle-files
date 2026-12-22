@@ -39,7 +39,7 @@ pub struct Task {
 }
 
 fn quick(op: Operation) -> bool {
-    matches!(op, Operation::Rename | Operation::Trash | Operation::Restore | Operation::Purge | Operation::Delete | Operation::Undo | Operation::Redo)
+    matches!(op, Operation::Rename | Operation::Mode | Operation::Trash | Operation::Restore | Operation::Purge | Operation::Delete | Operation::Undo | Operation::Redo)
 }
 
 // Present participle, past tense and the name used in the Undo menu.
@@ -54,6 +54,7 @@ fn words(op: Operation) -> (&'static str, &'static str, &'static str) {
         Operation::Install => ("Installing AppImage", "Added to Applications", "installation"),
         Operation::Rpm => ("Installing RPM", "RPM installed", "installation"),
         Operation::Rename => ("Renaming", "Renamed", "rename"),
+        Operation::Mode => ("Changing permissions", "Changed permissions", "permissions"),
         Operation::Trash => ("Moving to Trash", "Moved to Trash", "move to Trash"),
         Operation::Restore => ("Restoring", "Restored", "restore"),
         Operation::Purge | Operation::Delete => ("Deleting permanently", "Deleted", "deletion"),

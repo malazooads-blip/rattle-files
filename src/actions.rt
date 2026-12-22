@@ -46,6 +46,7 @@ impl App {
                 self.editing(FIND);
                 self.change_search();
             }
+            DISKS => self.disks(),
             FILTERS if !special(&self.v.cwd) => self.search_filters(),
             MISSED => self.show_missed(),
             SIDEBAR => { self.settings.sidebar = !self.settings.sidebar; self.status(); self.persist(); }
@@ -196,6 +197,7 @@ impl App {
             INFO => {
                 let items = self.chosen();
                 if items.len() == 1 { self.properties(&items[0]); }
+                else if items.len() > 1 && !special(&self.v.cwd) { self.properties_many(items); }
                 else if items.is_empty() && !special(&self.v.cwd) { self.properties(&disk::inspect(self.v.cwd.clone())); }
             }
             ALL => unsafe {
@@ -370,7 +372,7 @@ impl App {
                     actions.push((COPY_PATH, "Copy path"));
                     actions.push((RENAME, "Rename…"));
                     actions.push((TRASH, "Move to Trash…"));
-                    if n == 1 { actions.push((INFO, "Properties")); }
+                    actions.push((INFO, "Properties"));
                     actions.push((0, ""));
                 }
                 if !self.clip.is_empty() || gtk_clipboard_wait_is_uris_available(clipboard::board()) != 0 { actions.push((PASTE, "Paste here")); }
@@ -383,6 +385,7 @@ impl App {
             if !special(&self.v.cwd) { actions.push((HIDDEN, if self.v.hidden { "Hide hidden files" } else { "Show hidden files" })); }
             if !context || n == 0 {
                 actions.push((LOCATION, "Go to location…"));
+                actions.push((DISKS, "Disks and partitions…"));
                 actions.push((REFRESH, "Refresh"));
                 if n == 0 && !special(&self.v.cwd) { actions.push((INFO, "Folder properties")); }
                 actions.push((0, ""));

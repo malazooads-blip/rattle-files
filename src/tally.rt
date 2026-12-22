@@ -1,0 +1,144 @@
+//! Folder sizes and permission changes. Neither follows symbolic links.
+use crate::disk::{self, Job};
+use crate::transfer::hold;
+use std::collections::HashSet;
+use std::fs;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const LISTED: usize = 40;
+const DEPTH: usize = 700;
+
+#[derive(Clone, Drop)]
+pub struct Tally {
+    pub files: usize,
+    pub folders: usize,
+    pub links: usize,
+    pub others: usize,
+    // Bytes in regular files, with hard links counted once.
+    pub logical: u64,
+    // Disk blocks of every entry, folders included.
+    pub allocated: u64,
+    pub skipped: usize,
+    pub missed: Vec<String>,
+    pub done: bool,
+    pub cancel: bool,
+}
+
+pub type Count = Arc<Mutex<Tally>>;
+
+pub fn start(paths: Vec<PathBuf>) -> Count {
+    let shared: Count = Arc::new(Mutex::new(Tally { files: 0, folders: 0, links: 0, others: 0, logical: 0, allocated: 0, skipped: 0, missed: Vec::new(), done: false, cancel: false }));
+    let state = shared.clone();
+    std::thread::spawn_detached(move || {
+        let mut t = state.lock().clone();
+        let mut twins: HashSet<(u64, u64)> = HashSet::new();
+        // The folders being counted themselves, so overlapping ones count once.
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let mut stack: Vec<PathBuf> = Vec::new();
+        let miss = |t: &mut Tally, path: &Path, why: &str| {
+            t.skipped += 1;
+            if t.missed.len() < LISTED { t.missed.push(format!("{} — {}", disk::clean(&disk::display(path)), why)); }
+        };
+        for path in paths.into_iter().rev() { if seen.insert(path.clone()) { stack.push(path); } }
+        let roots = seen;
+        let mut steps = 0usize;
+        while let Some(path) = stack.pop() {
+            steps += 1;
+            if steps % 512 == 0 {
+                let mut out = state.lock();
+                if out.cancel { return; }
+                *out = t.clone();
+            }
+            let m = match fs::symlink_metadata(&path) { Ok(m) => m, Err(e) => { miss(&mut t, &path, &e.to_string()); continue; } };
+            let kind = m.file_type();
+            if !kind.is_dir() && m.nlink() > 1 && !twins.insert((m.dev(), m.ino())) {
+                if kind.is_file() { t.files += 1; }
+                continue;
+            }
+            t.allocated += m.blocks() * 512;
+            if kind.is_file() { t.files += 1; t.logical += m.len(); }
+            else if kind.is_symlink() { t.links += 1; }
+            else if kind.is_dir() {
+                t.folders += 1;
+                if matches!(path.to_str(), Some("/dev") | Some("/proc") | Some("/sys")) { miss(&mut t, &path, "System location"); continue; }
+                match fs::read_dir(&path) {
+                    Ok(entries) => for entry in entries {
+                        match entry {
+                            Ok(entry) => { let inner = entry.path(); if !roots.contains(&inner) { stack.push(inner); } }
+                            Err(e) => miss(&mut t, &path, &e.to_string()),
+                        }
+                    },
+                    Err(e) => miss(&mut t, &path, &e.to_string()),
+                }
+            } else { t.others += 1; }
+        }
+        t.done = true;
+        let mut out = state.lock();
+        if !out.cancel { *out = t; }
+    });
+    shared
+}
+
+#[derive(Clone, Copy, PartialEq, Drop)]
+pub struct Change { pub set: u32, pub clear: u32, pub deep: bool }
+
+pub fn symbolic(mode: u32) -> String {
+    let mut text = String::new();
+    for (i, c) in "rwxrwxrwx".chars().enumerate() { text.push(if mode & (256 >> i) != 0 { c } else { '-' }); }
+    text
+}
+
+// Special bits and everything the user did not touch stay as they are.
+pub fn altered(mode: u32, change: &Change) -> u32 { (mode & 0o7777 & !change.clear) | change.set }
+
+fn adjust(path: &Path, name: &Path, change: &Change, top: bool, depth: usize, job: &Job, failures: &mut Vec<String>, count: &mut usize) {
+    if hold(job).is_err() { return; }
+    let mut fail = |why: String| failures.push(format!("{}: {}", disk::clean(&name.to_string_lossy()), why));
+    // O_PATH with O_NOFOLLOW pins the entry itself, never a link's target.
+    let file = match fs::OpenOptions::new().read(true).custom_flags(0x220000).open(path) { Ok(f) => f, Err(e) => { fail(e.to_string()); return; } };
+    let Ok(m) = file.metadata() else { fail("It could not be read.".to_string()); return; };
+    if m.file_type().is_symlink() { if top { fail("Permissions belong to the target of a link.".to_string()); } return; }
+    let dir = m.is_dir();
+    let mut change = *change;
+    if !top && !dir {
+        // Inside a folder, only files that already run gain execute bits.
+        if m.mode() & 0o111 == 0 { change.set &= !0o111; }
+    } else if !top { change.clear &= !0o111; }
+    let handle = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let set = |mode: u32| -> Result<(), String> { fs::set_permissions(&handle, fs::Permissions::from_mode(mode)).map_err(|e| e.to_string()) };
+    let old = m.mode() & 0o7777;
+    let wanted = altered(old, &change);
+    let deep = change.deep && dir;
+    // Open a folder up before entering it and close it down afterwards.
+    let first = if deep { old | change.set } else { wanted };
+    if first != old { if let Err(e) = set(first) { fail(e); return; } }
+    if deep {
+        if depth > DEPTH { fail("The folder is nested too deeply.".to_string()); return; }
+        match fs::read_dir(&handle) {
+            Ok(entries) => for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                adjust(&handle.join(&file_name), &name.join(&file_name), &change, false, depth + 1, job, failures, count);
+            },
+            Err(e) => failures.push(format!("{}: {}", disk::clean(&name.to_string_lossy()), e)),
+        }
+        if wanted != first { if let Err(e) = set(wanted) { failures.push(format!("{}: {}", disk::clean(&name.to_string_lossy()), e)); return; } }
+    }
+    if wanted != old { *count += 1; }
+    job.lock().name = disk::clean(&name.to_string_lossy());
+}
+
+pub fn apply(path: &Path, change: Change, job: &Job) -> Result<usize, String> {
+    if (change.set | change.clear) & !0o777 != 0 || change.set & change.clear != 0 { return Err("Invalid permissions.".to_string()); }
+    let mut failures = Vec::new();
+    let mut count = 0;
+    let name = PathBuf::from(disk::basename(path));
+    adjust(path, &name, &change, true, 0, job, &mut failures, &mut count);
+    if job.lock().cancel { return Err(crate::transfer::CANCELLED.to_string()); }
+    if failures.is_empty() { return Ok(count); }
+    let mut text = failures[..failures.len().min(4)].join("\n");
+    if failures.len() > 4 { text.push_str(&format!("\nand {} more", failures.len() - 4)); }
+    Err(text)
+}

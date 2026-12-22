@@ -1,0 +1,39 @@
+//! Sizes, permission changes and the disk overview, for test-properties.sh.
+#![targets("x86_64-linux")]
+mod disk;
+mod trash;
+mod undo;
+mod transfer;
+mod storage;
+mod archive;
+mod bulk;
+mod tally;
+mod network;
+mod packages;
+mod file_tools;
+mod ffi;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+#[unconfined]
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args[0].as_str() {
+        "size" => {
+            let count = tally::start(args[1..].iter().map(PathBuf::from).collect());
+            loop {
+                let t = count.lock().clone();
+                if t.done { println!("{} {} {} {} {} {}", t.files, t.folders, t.links, t.logical, t.allocated, t.skipped); return; }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        "mode" => {
+            let change = tally::Change { set: u32::from_str_radix(&args[2], 8).unwrap(), clear: u32::from_str_radix(&args[3], 8).unwrap(), deep: args[4] == "1" };
+            let job = Arc::new(Mutex::new(disk::Progress::new(1)));
+            match tally::apply(&PathBuf::from(&args[1]), change, &job) { Ok(n) => println!("{}", n), Err(e) => { println!("{}", e); std::process::exit(1); } }
+        }
+        _ => for p in storage::overview().unwrap() {
+            println!("{}|{}|{}|{}|{}|{}|{}", if p.removable { "removable" } else { "internal" }, p.whole, p.device, p.label, p.kind, p.size, p.state());
+        },
+    }
+}

@@ -8,6 +8,7 @@ mod transfer;
 mod storage;
 mod archive;
 mod bulk;
+mod tally;
 mod network;
 mod packages;
 mod file_tools;

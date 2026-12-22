@@ -145,6 +145,7 @@ unsafe extern "C" {
     pub fn gtk_entry_set_input_purpose(entry: P, purpose: i32);
     pub fn gtk_entry_set_width_chars(entry: P, n: i32);
     pub fn gtk_box_set_spacing(container: P, px: i32);
+    pub fn gtk_toggle_button_set_inconsistent(button: P, on: i32);
     pub fn gtk_widget_destroy(widget: P);
     pub fn gtk_widget_grab_focus(widget: P);
     pub fn gtk_widget_set_size_request(widget: P, w: i32, h: i32);

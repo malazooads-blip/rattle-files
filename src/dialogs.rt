@@ -142,7 +142,7 @@ impl App {
         }
     }
 
-    pub fn properties(&self, item: &Item) {
+    pub fn properties(&mut self, item: &Item) {
         unsafe {
             let (dialog, pane) = dialog(self.ui.win, "Properties");
             let row = gtk_box_new(0, 13);
@@ -169,6 +169,8 @@ impl App {
                 info.push_str(&format!("\nMIME type   {}", mime));
             }
             paragraph(pane, &info);
+            let local = item.path.is_absolute() && item.valid && item.original.is_none();
+            let meter = if item.dir && !item.link && local { crate::properties::meter(pane, vec![item.path.clone()]) } else { std::ptr::null_mut::<crate::properties::Meter>() };
             let mut probe = nil();
             let mut details = nil();
             if let Some(tool) = crate::metadata::tool(item) {
@@ -180,6 +182,7 @@ impl App {
                 pack(pane, viewport, true);
                 probe = crate::metadata::start(item, tool, details);
             }
+            if local && !item.link { gtk_dialog_add_button(dialog, c"Permissions…".as_ptr(), 3); }
             gtk_dialog_add_button(dialog, c"Copy path".as_ptr(), 1);
             gtk_dialog_add_button(dialog, c"Copy details".as_ptr(), 2);
             gtk_dialog_add_button(dialog, c"Close".as_ptr(), -7);
@@ -191,12 +194,14 @@ impl App {
                 g_subprocess_force_exit(probe);
                 g_object_unref(probe);
             }
+            if !meter.is_null() { info.push_str(&format!("\n{}", crate::properties::finish(meter))); }
             if result == 1 { self.copy_text(&display(path)); }
             if result == 2 {
                 if !details.is_null() { info.push_str(&format!("\n\n{}", text(gtk_label_get_text(details)))); }
                 self.copy_text(&info);
             }
             gtk_widget_destroy(dialog);
+            if result == 3 { self.permissions(vec![item.clone()]); }
         }
     }
 

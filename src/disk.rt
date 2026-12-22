@@ -265,7 +265,7 @@ pub fn launch(path: &Path) -> Result<(), String> {
 
 // Work on a separate thread so the window stays usable during large transfers.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Operation { Copy, Move, Trash, Restore, Purge, Delete, Extract, Install, Rpm, Zip(bool), Pack, Rename, Convert(crate::file_tools::Format), Undo, Redo }
+pub enum Operation { Copy, Move, Trash, Restore, Purge, Delete, Extract, Install, Rpm, Zip(bool), Pack, Rename, Mode, Convert(crate::file_tools::Format), Undo, Redo }
 
 #[derive(Drop)]
 pub struct Progress {
@@ -295,6 +295,7 @@ pub struct Progress {
     pub policy: Vec<(Clash, Choice)>,
     pub archive: Option<crate::archive::Plan>,
     pub renames: Vec<crate::bulk::Row>,
+    pub mode: Option<crate::tally::Change>,
 }
 
 impl Progress {
@@ -302,7 +303,7 @@ impl Progress {
         Progress {
             completed: 0, total, skipped: 0, bytes: 0, expected: 0, known: false, name: String::new(), cancel: false, pause: false,
             idle: 0, child: 0, download: 0, finished: false, errors: Vec::new(), failures: Vec::new(), written: Vec::new(),
-            steps: Vec::new(), ask: false, conflict: None, answer: None, policy: Vec::new(), archive: None, renames: Vec::new(),
+            steps: Vec::new(), ask: false, conflict: None, answer: None, policy: Vec::new(), archive: None, renames: Vec::new(), mode: None,
         }
     }
 }
@@ -329,6 +330,10 @@ pub fn perform(item: &Item, base: &Path, op: Operation, progress: &Job) -> Resul
             p.steps.extend(steps);
             p.written.extend(names);
             Ok(None)
+        }
+        Operation::Mode => {
+            let Some(change) = progress.lock().mode else { return Ok(None); };
+            crate::tally::apply(&item.path, change, progress).map(|_| None)
         }
         Operation::Pack => crate::archive::create(item, progress).map(Some),
         Operation::Convert(format) => crate::file_tools::convert(item, format, progress).map(|p| made(p, progress)),

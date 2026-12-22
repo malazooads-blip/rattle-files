@@ -32,7 +32,23 @@ def report():
     props = {k: V('b',True) for k in ('MediaAvailable','CanPowerOff','Ejectable')}
     props.update({'Removable': V('b',not enabled('internal')), 'Optical':V('b',False),
                   'TimeMediaDetected':V('t',34), 'Model': V('s','Test Drive')})
-    return {drive:{service+'.Drive':props},parent:disk,
+    extra = {}
+    if enabled('inside'):
+        # An internal disk with a system volume, a swap area and a locked one.
+        inner = root + '/drives/inner'
+        def fixed(name, size, usage, kind, label, mounts=None, part=True):
+            info = block(name, size, kind, label)
+            info[service+'.Block'].update({'Drive': V('o', inner), 'IdUsage': V('s', usage), 'HintSystem': V('b', True), 'ReadOnly': V('b', enabled('inner_readonly'))})
+            if part: info[service+'.Partition'] = {'Table': V('o', root+'/block_devices/nvme0n1'), 'UUID': V('s', name), 'Offset': V('t', 0)}
+            if mounts is not None: info[service+'.Filesystem'] = {'MountPoints': V('aay', mounts)}
+            return info
+        extra = {inner: {service+'.Drive': {'Model': V('s', 'Inner SSD'), 'Removable': V('b', False), 'MediaRemovable': V('b', False)}},
+            root+'/block_devices/nvme0n1': fixed('/dev/nvme0n1', 512*1024**3, '', '', '', None, False),
+            root+'/block_devices/nvme0n1p1': fixed('/dev/nvme0n1p1', 1024**3, 'other', 'swap', ''),
+            root+'/block_devices/nvme0n1p2': fixed('/dev/nvme0n1p2', 300*1024**3, 'filesystem', 'btrfs', 'system', [b'/usr\0', b'/\0']),
+            root+'/block_devices/nvme0n1p10': fixed('/dev/nvme0n1p10', 100*1024**3, 'crypto', 'crypto_LUKS', ''),
+            root+'/block_devices/loop0': fixed('/dev/loop0', 1024, 'filesystem', 'squashfs', 'snap', [], False)}
+    return {**extra, drive:{service+'.Drive':props},parent:disk,
             target:volume('/dev/test1','DEMO',enabled('mounted')),
             sibling:volume('/dev/test2','BACKUP',enabled('other'))}
 def handle(conn, sender, path, interface, method, params, invocation):

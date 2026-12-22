@@ -254,6 +254,55 @@ impl Bus {
     }
 }
 
+// One block device for the read-only overview of all disks.
+#[derive(Clone, Drop, PartialEq)]
+pub struct Part {
+    pub device: String, pub label: String, pub kind: String, pub size: u64, pub mount: String, pub drive: String,
+    pub removable: bool, pub whole: bool, pub readonly: bool, pub usage: String, pub space: Option<(u64, u64)>,
+}
+
+impl Part {
+    pub fn state(&self) -> String {
+        let mut text = if !self.mount.is_empty() { format!("Mounted at {}", disk::clean(&self.mount)) }
+            else if self.usage == "crypto" { "Encrypted".to_string() }
+            else if self.usage == "filesystem" { "Not mounted".to_string() }
+            else if self.kind == "swap" { "Swap".to_string() }
+            else if self.whole { "Disk".to_string() } else { String::new() };
+        if self.readonly { text.push_str("   ·   Read-only"); }
+        text
+    }
+}
+
+pub fn overview() -> Result<Vec<Part>, String> {
+    let bus = Bus::open()?;
+    let objects = bus.call(ROOT, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", &[], "(a{oa{sa{sv}}})", false)?.child(0);
+    let mut parts = Vec::new();
+    for n in 0..objects.count() {
+        let interfaces = objects.child(n).child(1);
+        let block = interfaces.get(BLOCK);
+        let device = block.device();
+        if !block.present() || block.size("Size") == 0 || ["/dev/loop", "/dev/ram", "/dev/zram"].iter().any(|p| device.starts_with(p)) { continue; }
+        let hardware = objects.get(&block.reference("Drive")).get(DRIVE);
+        let whole = !interfaces.get(PART).present();
+        let mounts = interfaces.get(FS).lookup("MountPoints", c"aay".as_ptr());
+        // Subvolumes share one file system. The shortest path names it best.
+        let mut mount = String::new();
+        for i in 0..mounts.count() { let at = mounts.child(i).bytes(); if mount.is_empty() || at.len() < mount.len() { mount = at; } }
+        let model = format!("{} {}", hardware.name("Vendor"), hardware.name("Model")).trim().to_string();
+        let mut label = disk::clean(&block.name("IdLabel"));
+        if label.is_empty() && whole { label = disk::clean(&model); }
+        parts.push(Part {
+            label, kind: block.name("IdType"), size: block.size("Size"), space: if mount.is_empty() { None } else { space(Path::new(&mount)) }, mount,
+            // Mapped volumes have no drive of their own and are never removable.
+            removable: hardware.flag("Removable", false) || hardware.flag("MediaRemovable", false),
+            drive: block.reference("Drive"), whole, readonly: block.flag("ReadOnly", false), usage: block.name("IdUsage"), device,
+        });
+    }
+    parts.sort_by(|a, b| (a.drive == "/").cmp(&(b.drive == "/")).then_with(|| a.drive.cmp(&b.drive)).then_with(|| b.whole.cmp(&a.whole))
+        .then_with(|| a.device.len().cmp(&b.device.len())).then_with(|| a.device.cmp(&b.device)));
+    Ok(parts)
+}
+
 pub fn validate_label(kind: &str, label: &str) -> Result<(), String> {
     if label.contains('/') || label.chars().any(|c| c.is_control()) {
         return Err("Labels cannot contain slashes or control characters.".to_string());

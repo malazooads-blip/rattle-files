@@ -1,0 +1,277 @@
+//! Folder sizes in the Properties dialog, the permission editor and the list
+//! of disks. Long work runs elsewhere; a dialog timer shows its progress.
+use crate::{App, Item, Operation, disk};
+use crate::dialogs::{dialog, paragraph, buttons};
+use crate::disk::{z, Progress};
+use crate::ffi::*;
+use crate::settings::check;
+use crate::storage::{self, Part};
+use crate::tally::{self, altered, symbolic, Change, Count};
+use crate::ui::*;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+#[derive(Drop)]
+pub struct Meter { label: P, count: Count, timer: u32, pub text: String }
+
+extern "C" fn measured(data: P) -> i32 {
+    unsafe {
+        let meter = &mut *(data as *mut Meter);
+        let t = meter.count.lock().clone();
+        let each = |n: usize, one: &str, many: &str| format!("{} {}", n, if n == 1 { one } else { many });
+        let mut text = format!("{}   ·   {}", each(t.files, "file", "files"), each(t.folders, "folder", "folders"));
+        if t.links > 0 { text.push_str(&format!("   ·   {}", each(t.links, "link", "links"))); }
+        if t.others > 0 { text.push_str(&format!("   ·   {} special", t.others)); }
+        text.push_str(&format!("\nSize   {} ({} bytes)\nOn disk   {}", disk::bytes(t.logical), t.logical, disk::bytes(t.allocated)));
+        if !t.done { text.push_str("\nCounting…"); }
+        if t.skipped > 0 {
+            text.push_str(&format!("\n{} could not be read", each(t.skipped, "location", "locations")));
+            tip(meter.label, &t.missed.join("\n"));
+        }
+        if meter.text != text { set_label(meter.label, &text); meter.text = text; }
+        if t.done { meter.timer = 0; return 0; }
+        1
+    }
+}
+
+pub unsafe fn meter(pane: P, paths: Vec<PathBuf>) -> *mut Meter {
+    unsafe {
+        pack(pane, label("Contents", "strong"), false);
+        let line = paragraph(pane, "Counting…");
+        let meter = Box::into_raw(Box::new(Meter { label: line, count: tally::start(paths), timer: 0, text: String::new() }));
+        (*meter).timer = g_timeout_add(100, measured, meter as P);
+        meter
+    }
+}
+
+// Stop counting and return the last text.
+pub unsafe fn finish(meter: *mut Meter) -> String {
+    unsafe {
+        let meter = Box::from_raw(meter);
+        meter.count.lock().cancel = true;
+        if meter.timer != 0 { g_source_remove(meter.timer); }
+        meter.text.clone()
+    }
+}
+
+#[derive(Drop)]
+struct Modes { toggles: Vec<P>, first: Vec<Option<bool>>, moved: Vec<bool>, sample: u32, count: usize, deep: P, line: P, dialog: P }
+
+impl Modes {
+    unsafe fn change(&mut self) -> Change {
+        unsafe {
+            let mut change = Change { set: 0, clear: 0, deep: !self.deep.is_null() && gtk_toggle_button_get_active(self.deep) != 0 };
+            for (i, toggle) in self.toggles.iter().enumerate() {
+                let on = gtk_toggle_button_get_active(*toggle) != 0;
+                if self.first[i].is_none() && on && !self.moved[i] { self.moved[i] = true; gtk_toggle_button_set_inconsistent(*toggle, 0); }
+                let touched = match self.first[i] { Some(old) => old != on, None => self.moved[i] };
+                // Recursion applies the whole pattern of the touched bits only.
+                if touched { if on { change.set |= 256 >> i; } else { change.clear |= 256 >> i; } }
+            }
+            change
+        }
+    }
+}
+
+extern "C" fn modes_changed(data: P) -> i32 {
+    unsafe {
+        let m = &mut *(data as *mut Modes);
+        let change = m.change();
+        let new = altered(m.sample, &change);
+        let mut text = format!("{}  {:04o}   →   {}  {:04o}", symbolic(m.sample), m.sample, symbolic(new), new);
+        if m.count > 1 { text = format!("Set {}   ·   Clear {}   ·   {} items", symbolic(change.set), symbolic(change.clear), m.count); }
+        if change.set | change.clear == 0 { text = format!("{}  {:04o}   ·   No change", symbolic(m.sample), m.sample); if m.count > 1 { text = "No change".to_string(); } }
+        set_label(m.line, &text);
+        gtk_dialog_set_response_sensitive(m.dialog, -5, (change.set | change.clear != 0) as i32);
+        1
+    }
+}
+
+impl App {
+    pub fn permissions(&mut self, items: Vec<Item>) {
+        let modes: Vec<u32> = items.iter().filter(|i| !i.link).filter_map(|i| std::fs::symlink_metadata(&i.path).ok()).map(|m| m.mode() & 0o7777).collect();
+        if modes.is_empty() { self.error("Permissions", "Select the target of the link to change its permissions."); return; }
+        let folders = items.iter().any(|i| i.dir && !i.link);
+        let mut chosen = None;
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, "Permissions");
+            let mut state = Modes { toggles: Vec::new(), first: Vec::new(), moved: vec![false; 9], sample: modes[0], count: modes.len(), deep: nil(), line: nil(), dialog };
+            for (row, who) in ["Owner", "Group", "Others"].iter().enumerate() {
+                let line = gtk_box_new(0, 14);
+                let name = label(who, "");
+                gtk_widget_set_size_request(name, 90, -1);
+                pack(line, name, false);
+                for (column, right) in ["Read", "Write", "Execute"].iter().enumerate() {
+                    let bit = 256u32 >> (row * 3 + column);
+                    let on = modes.iter().filter(|m| **m & bit != 0).count();
+                    let first = if on == 0 { Some(false) } else if on == modes.len() { Some(true) } else { None };
+                    let toggle = gtk_check_button_new_with_label(z(right).as_ptr());
+                    gtk_widget_set_size_request(toggle, 96, -1);
+                    gtk_toggle_button_set_active(toggle, (first == Some(true)) as i32);
+                    gtk_toggle_button_set_inconsistent(toggle, first.is_none() as i32);
+                    pack(line, toggle, false);
+                    state.toggles.push(toggle);
+                    state.first.push(first);
+                }
+                pack(pane, line, false);
+            }
+            if folders {
+                state.deep = check(pane, "Also apply the changes to everything inside", false);
+                tip(state.deep, "Files inside gain Execute only if they already have it. Links are never followed.");
+            }
+            state.line = label("", "strong");
+            gtk_label_set_selectable(state.line, 1);
+            pack(pane, state.line, false);
+            pack(pane, label("Only the boxes you change are applied. Other bits stay as they are.", "muted"), false);
+            buttons(dialog, "Apply", false);
+            gtk_widget_show_all(dialog);
+            let state = Box::into_raw(Box::new(state));
+            modes_changed(state as P);
+            let timer = g_timeout_add(90, modes_changed, state as P);
+            if gtk_dialog_run(dialog) == -5 {
+                let change = (*state).change();
+                if change.set | change.clear != 0 { chosen = Some(change); }
+            }
+            g_source_remove(timer);
+            gtk_widget_destroy(dialog);
+            drop(Box::from_raw(state));
+        }
+        if let Some(change) = chosen {
+            let work: Vec<(Item, Option<PathBuf>)> = items.into_iter().filter(|i| !i.link).map(|i| (i, None)).collect();
+            let mut progress = Progress::new(work.len());
+            progress.mode = Some(change);
+            let base = self.v.cwd.clone();
+            self.submit_with(work, base, Operation::Mode, "permissions".to_string(), Vec::new(), progress);
+        }
+    }
+
+    pub fn properties_many(&mut self, items: Vec<Item>) {
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, "Properties");
+            pack(pane, label(&format!("{} selected items", items.len()), "strong"), false);
+            let meter = meter(pane, items.iter().map(|i| i.path.clone()).collect());
+            gtk_dialog_add_button(dialog, c"Permissions…".as_ptr(), 3);
+            gtk_dialog_add_button(dialog, c"Copy details".as_ptr(), 2);
+            gtk_dialog_add_button(dialog, c"Close".as_ptr(), -7);
+            gtk_dialog_set_default_response(dialog, -7);
+            gtk_widget_show_all(dialog);
+            let result = gtk_dialog_run(dialog);
+            let text = finish(meter);
+            gtk_widget_destroy(dialog);
+            if result == 2 { self.copy_text(&format!("{} items\n{}", items.len(), text)); }
+            if result == 3 { self.permissions(items); }
+        }
+    }
+
+    pub fn disks(&mut self) {
+        let mut target = None;
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, "Disks and partitions");
+            gtk_window_set_default_size(dialog, 780, 470);
+            let mut types = [24usize, 64, 64, 64, 64, 64];
+            let model = gtk_list_store_newv(6, types.as_mut_ptr());
+            let view = gtk_tree_view_new();
+            gtk_tree_view_set_model(view, model);
+            g_object_unref(model);
+            gtk_tree_view_set_enable_search(view, 0);
+            for (index, title) in ["Volume", "Capacity", "File system", "State", "Free"].iter().enumerate() {
+                let column = gtk_tree_view_column_new();
+                gtk_tree_view_column_set_title(column, z(title).as_ptr());
+                let cell = gtk_cell_renderer_text_new();
+                gtk_tree_view_column_pack_start(column, cell, 1);
+                gtk_tree_view_column_add_attribute(column, cell, c"text".as_ptr(), index as i32 + 1);
+                gtk_tree_view_column_set_expand(column, (index == 0 || index == 3) as i32);
+                gtk_tree_view_column_set_resizable(column, 1);
+                gtk_tree_view_append_column(view, column);
+            }
+            let frame = scroll(view);
+            gtk_scrolled_window_set_policy(frame, 1, 1);
+            class(frame, "preview", true);
+            gtk_widget_set_size_request(frame, -1, 300);
+            pack(pane, frame, true);
+            let note = label("Reading disks…", "muted");
+            gtk_label_set_line_wrap(note, 1);
+            pack(pane, note, false);
+            let open = gtk_dialog_add_button(dialog, c"Open".as_ptr(), 1);
+            class(open, "action", true);
+            gtk_dialog_add_button(dialog, c"Close".as_ptr(), -7);
+            gtk_dialog_set_default_response(dialog, 1);
+            gtk_widget_show_all(dialog);
+            let state = Box::into_raw(Box::new(Disks { model, note, parts: Vec::new(), rows: Vec::new(), reply: ask_disks(), shown: false, wait: 0 }));
+            let timer = g_timeout_add(150, disks_ready, state as P);
+            let selection = gtk_tree_view_get_selection(view);
+            while gtk_dialog_run(dialog) == 1 {
+                let rows = gtk_tree_selection_get_selected_rows(selection, nil());
+                if rows.is_null() { continue; }
+                let index = *gtk_tree_path_get_indices((*rows).data) as usize;
+                gtk_tree_path_free((*rows).data);
+                g_list_free(rows);
+                let s = &*state;
+                let mount = s.rows.get(index).and_then(|n| *n).and_then(|n| s.parts.get(n)).map(|p| p.mount.clone()).unwrap_or_default();
+                if mount.is_empty() { set_label(note, "This volume is not mounted."); continue; }
+                target = Some(PathBuf::from(mount));
+                break;
+            }
+            g_source_remove(timer);
+            gtk_widget_destroy(dialog);
+            drop(Box::from_raw(state));
+        }
+        if let Some(path) = target { self.browse(&path, OPEN); }
+    }
+}
+
+type Reply = Arc<Mutex<Option<Result<Vec<Part>, String>>>>;
+
+#[derive(Drop)]
+struct Disks { model: P, note: P, parts: Vec<Part>, rows: Vec<Option<usize>>, reply: Reply, shown: bool, wait: i32 }
+
+fn ask_disks() -> Reply {
+    let reply: Reply = Arc::new(Mutex::new(None));
+    let out = reply.clone();
+    std::thread::spawn_detached(move || { let result = storage::overview(); *out.lock() = Some(result); });
+    reply
+}
+
+extern "C" fn disks_ready(data: P) -> i32 {
+    unsafe {
+        let s = &mut *(data as *mut Disks);
+        if s.wait > 0 { s.wait -= 1; if s.wait == 0 { s.reply = ask_disks(); } return 1; }
+        let ready = s.reply.lock().take();
+        let Some(ready) = ready else { return 1; };
+        // Ask again after a moment so that changes appear by themselves.
+        s.wait = 8;
+        match ready {
+            Err(e) => { set_label(s.note, &format!("Disk information is unavailable. {}", e)); }
+            Ok(parts) => {
+                if s.shown && parts == s.parts { return 1; }
+                gtk_list_store_clear(s.model);
+                s.rows.clear();
+                let mut add = |cells: [String; 5], row: Option<usize>| {
+                    let text: Vec<_> = cells.iter().map(|c| z(c)).collect();
+                    let mut iter = Iter { stamp: 0, a: nil(), b: nil(), c: nil() };
+                    gtk_list_store_append(s.model, &mut iter);
+                    fill(s.model, &mut iter, 0, 0, 1, text[0].as_ptr(), 2, text[1].as_ptr(), 3, text[2].as_ptr(), 4, text[3].as_ptr(), 5, text[4].as_ptr(), -1);
+                    s.rows.push(row);
+                };
+                let none = String::new;
+                for removable in [false, true] {
+                    let mut drive = String::new();
+                    let mut any = false;
+                    for (n, part) in parts.iter().enumerate() {
+                        if part.removable != removable { continue; }
+                        if !any { add([(if removable { "REMOVABLE" } else { "INTERNAL" }).to_string(), none(), none(), none(), none()], None); any = true; }
+                        if part.drive != drive || part.whole { drive = part.drive.clone(); }
+                        let name = if part.label.is_empty() { part.device.clone() } else { format!("{}   ·   {}", part.label, part.device) };
+                        add([format!("{}{}", if part.whole { "   " } else { "         " }, name), disk::bytes(part.size), part.kind.clone(), part.state(),
+                            part.space.map(|s| disk::bytes(s.1)).unwrap_or_default()], Some(n));
+                    }
+                }
+                set_label(s.note, if parts.is_empty() { "No disks were reported." } else { "Internal volumes are shown for information. Manage removable drives from the sidebar." });
+                s.parts = parts;
+                s.shown = true;
+            }
+        }
+        1
+    }
+}
