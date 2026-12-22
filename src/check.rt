@@ -33,9 +33,11 @@ fn main() {
     // test.sh uses UTC so these timestamps are independent of the host zone.
     for (seconds, expected) in [(0, "12:00 AM"), (10440, "02:54 AM"), (43200, "12:00 PM"),
                                 (55860, "03:31 PM"), (86399, "11:59 PM")] {
-        assert!(date(seconds).ends_with(expected));
+        assert_eq!(date(seconds), format!("1970/01/01   {}", expected));
     }
-    println!("12-hour file timestamps passed");
+    assert_eq!(date(1772897460), "2026/03/07   03:31 PM");
+    assert_eq!(date(1709208000), "2024/02/29   12:00 PM");
+    println!("YYYY/MM/DD dates and 12-hour file timestamps passed");
     assert!(network::valid("smb://nas/share"));
     assert!(network::valid("sftp://name@server/home"));
     assert!(!network::valid("sftp://name:secret@server/home"));
