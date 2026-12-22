@@ -8,6 +8,8 @@ mod search;
 mod trash;
 mod undo;
 mod transfer;
+mod storage;
+mod archive;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::fs;

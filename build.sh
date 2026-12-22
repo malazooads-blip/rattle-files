@@ -60,7 +60,7 @@ done
 build rattle_files "$PWD/src/${ENTRY:-main}.rt" core std
 common+=(--crate-name rattle_files)
 "$compiler" imports "${common[@]}" --output "$out/imports.o" "${objects[@]}"
-cc "$out/imports.o" -o "$out/image" -Wl,-z,noexecstack -l:libgstreamer-1.0.so.0 -l:libgstaudio-1.0.so.0 -l:libcairo.so.2 -l:libgtk-3.so.0 -l:libgdk-3.so.0 \
+cc "$out/imports.o" -o "$out/image" -Wl,-z,noexecstack -l:libgstreamer-1.0.so.0 -l:libgstaudio-1.0.so.0 -l:libcairo.so.2 -l:libarchive.so.13 -l:libgtk-3.so.0 -l:libgdk-3.so.0 \
     -l:libgdk_pixbuf-2.0.so.0 -l:libgio-2.0.so.0 -l:libgobject-2.0.so.0 -l:libglib-2.0.so.0 -pthread
 # Native UI callbacks use Rattle's unproved FFI mode.
 "$compiler" link --unproved "${common[@]}" --foreign-stack 2097152 --image "$out/image" \

@@ -5,6 +5,8 @@ mod disk;
 mod trash;
 mod undo;
 mod transfer;
+mod storage;
+mod archive;
 mod network;
 mod packages;
 mod file_tools;

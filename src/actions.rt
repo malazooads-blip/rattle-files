@@ -141,9 +141,15 @@ impl App {
                     if let Some(format) = self.choose_conversion(&items[0]) {
                         self.start_job(items, Operation::Convert(format));
                     }
-                } else if items[0].folded.ends_with(".zip") {
+                } else if crate::archive::supported(&items[0]) {
                     self.start_job(items, Operation::Zip(id == ZIP_TRASH));
                 }
+            }
+            COMPRESS | BROWSE => {
+                if self.connection.is_some() || special(&self.v.cwd) { return; }
+                let items = self.chosen();
+                if id == COMPRESS { self.compress(items); }
+                else if items.len() == 1 && crate::archive::supported(&items[0]) { self.browse_archive(&items[0]); }
             }
             EXTRACT | INSTALL | RPM => {
                 if self.connection.is_some() || special(&self.v.cwd) { return; }
@@ -326,9 +332,11 @@ impl App {
                         actions.push((OPEN, "Open"));
                         let selected = self.chosen();
                         if let Some(item) = selected.first() {
-                            if item.valid && !item.dir && !item.link && item.folded.ends_with(".zip") {
-                                actions.push((ZIP_KEEP, "Extract ZIP to folder"));
-                                actions.push((ZIP_TRASH, "Extract ZIP and move archive to Trash"));
+                            if crate::archive::supported(item) {
+                                let zip = item.folded.ends_with(".zip");
+                                actions.push((ZIP_KEEP, if zip { "Extract ZIP to folder" } else { "Extract to folder" }));
+                                actions.push((ZIP_TRASH, if zip { "Extract ZIP and move archive to Trash" } else { "Extract and move archive to Trash" }));
+                                actions.push((BROWSE, "Browse and extract…"));
                                 actions.push((0, ""));
                             } else if item.valid && !item.link && !crate::file_tools::formats(item.kind).is_empty() {
                                 actions.push((CONVERT, "Convert format…"));
@@ -352,6 +360,7 @@ impl App {
                         actions.push((MOVE_PANE, "Move to other pane"));
                         actions.push((COPY_PANE, "Copy to other pane"));
                     }
+                    actions.push((COMPRESS, "Compress…"));
                     actions.push((CUT, "Cut"));
                     actions.push((COPY, "Copy"));
                     actions.push((COPY_PATH, "Copy path"));

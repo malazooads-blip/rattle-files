@@ -47,7 +47,8 @@ fn words(op: Operation) -> (&'static str, &'static str, &'static str) {
     match op {
         Operation::Copy => ("Copying", "Copied", "copy"),
         Operation::Move => ("Moving", "Moved", "move"),
-        Operation::Zip(_) => ("Extracting ZIP", "Extracted ZIP", "extraction"),
+        Operation::Zip(_) => ("Extracting", "Extracted", "extraction"),
+        Operation::Pack => ("Compressing", "Compressed", "compression"),
         Operation::Convert(_) => ("Converting", "Converted", "conversion"),
         Operation::Extract => ("Extracting AppImage", "Extracted AppImage", "extraction"),
         Operation::Install => ("Installing AppImage", "Added to Applications", "installation"),
@@ -96,7 +97,11 @@ impl App {
 
     pub fn submit(&mut self, work: Vec<(Item, Option<PathBuf>)>, base: PathBuf, op: Operation, label: String, steps: Vec<Step>) {
         if work.is_empty() && steps.is_empty() { return; }
-        let mut progress = Progress::new(if work.is_empty() { steps.len() } else { work.len() });
+        let progress = Progress::new(if work.is_empty() { steps.len() } else { work.len() });
+        self.submit_with(work, base, op, label, steps, progress);
+    }
+
+    pub fn submit_with(&mut self, work: Vec<(Item, Option<PathBuf>)>, base: PathBuf, op: Operation, label: String, steps: Vec<Step>, mut progress: Progress) {
         progress.ask = true;
         self.next_id += 1;
         self.tasks.push(Task {
@@ -219,6 +224,7 @@ impl App {
     fn finish_task(&mut self, task: Task) {
         if let Some(row) = &task.row { unsafe { gtk_widget_destroy(row.line); } }
         let elapsed = if task.running { (unsafe { g_get_monotonic_time() }) - task.started } else { 0 };
+        let plan = task.job.lock().archive.take();
         let (completed, skipped, cancelled, amount, errors, failures, written, steps) = {
             let mut p = task.job.lock();
             (p.completed, p.skipped, p.cancel, p.bytes, p.errors.clone(), std::mem::take(&mut p.failures),
@@ -264,6 +270,21 @@ impl App {
                 if let Some(entry) = dropped { release(&entry); }
             }
             summary = title;
+        } else if let (Operation::Zip(_), Some(failure), false) = (task.op, failures.first(), cancelled) {
+            let locked = failure.message == crate::archive::LOCKED;
+            if locked || failure.message == crate::archive::WRONG {
+                let item = disk::inspect(failure.source.clone());
+                if let Some(password) = self.ask_password(&item.name, !locked) {
+                    let mut plan = plan.unwrap_or(crate::archive::Plan::new());
+                    plan.password = password;
+                    self.submit_archive(item, task.op, plan);
+                    return;
+                }
+                summary = "Extraction stopped".to_string();
+            } else {
+                summary = "Extraction failed".to_string();
+                self.error(&summary, &errors[0]);
+            }
         } else if !errors.is_empty() {
             let failed = errors.len();
             let mut message = errors[..failed.min(5)].join("\n\n");

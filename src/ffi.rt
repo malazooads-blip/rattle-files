@@ -131,6 +131,10 @@ unsafe extern "C" {
     pub fn g_bytes_get_data(bytes: P, size: *mut usize) -> P;
     pub fn g_bytes_unref(bytes: P);
     pub fn gtk_widget_set_focus_on_click(widget: P, on: i32);
+    pub fn gtk_dialog_response(dialog: P, id: i32);
+    pub fn gtk_dialog_set_response_sensitive(dialog: P, id: i32, on: i32);
+    pub fn gtk_entry_set_visibility(entry: P, on: i32);
+    pub fn gtk_entry_set_input_purpose(entry: P, purpose: i32);
     pub fn gtk_widget_destroy(widget: P);
     pub fn gtk_widget_grab_focus(widget: P);
     pub fn gtk_widget_set_size_request(widget: P, w: i32, h: i32);
@@ -466,6 +470,8 @@ unsafe extern "C" {
     pub fn gtk_editable_set_position(entry: P, position: i32);
     pub fn gtk_editable_get_selection_bounds(entry: P, start: *mut i32, end: *mut i32) -> i32;
     #[link_name = "gtk_list_store_set"]
+    pub fn set_entry(model: P, iter: *mut Iter, c0: i32, name: S, c1: i32, size: S, c2: i32, date: S, end: i32);
+    #[link_name = "gtk_list_store_set"]
     pub fn set_choice(model: P, iter: *mut Iter, column: i32, name: S, end: i32);
 }
 
@@ -598,4 +604,61 @@ unsafe extern "C" {
     pub fn gtk_widget_set_has_tooltip(widget: P, value: i32);
     pub fn gtk_check_menu_item_new_with_label(label: S) -> P;
     pub fn gtk_check_menu_item_set_active(item: P, value: i32);
+}
+
+// libarchive
+unsafe extern "C" {
+    pub fn archive_entry_filetype(entry: P) -> u32;
+    pub fn archive_entry_free(entry: P);
+    pub fn archive_entry_hardlink(entry: P) -> S;
+    pub fn archive_entry_hardlink_utf8(entry: P) -> S;
+    pub fn archive_entry_mtime(entry: P) -> i64;
+    pub fn archive_entry_mtime_is_set(a: P) -> i32;
+    pub fn archive_entry_new() -> P;
+    pub fn archive_entry_pathname(entry: P) -> S;
+    pub fn archive_entry_pathname_utf8(entry: P) -> S;
+    pub fn archive_entry_perm(entry: P) -> u32;
+    pub fn archive_entry_set_filetype(entry: P, value: u32);
+    pub fn archive_entry_set_mtime(entry: P, seconds: i64, nanos: i64);
+    pub fn archive_entry_set_pathname(entry: P, value: S);
+    pub fn archive_entry_set_pathname_utf8(entry: P, value: S);
+    pub fn archive_entry_set_perm(entry: P, value: u32);
+    pub fn archive_entry_set_size(entry: P, value: i64);
+    pub fn archive_entry_set_symlink(entry: P, value: S);
+    pub fn archive_entry_set_symlink_utf8(entry: P, value: S);
+    pub fn archive_entry_size(entry: P) -> i64;
+    pub fn archive_entry_symlink(entry: P) -> S;
+    pub fn archive_entry_symlink_utf8(entry: P) -> S;
+    pub fn archive_errno(a: P) -> i32;
+    pub fn archive_error_string(a: P) -> S;
+    pub fn archive_filter_bytes(a: P, which: i32) -> i64;
+    pub fn archive_read_add_passphrase(a: P, value: S) -> i32;
+    pub fn archive_read_data(a: P, buffer: *mut u8, size: usize) -> isize;
+    pub fn archive_read_free(a: P) -> i32;
+    pub fn archive_read_new() -> P;
+    pub fn archive_read_next_header(a: P, entry: *mut P) -> i32;
+    pub fn archive_read_open_filename(a: P, path: S, block: usize) -> i32;
+    pub fn archive_read_support_filter_bzip2(a: P) -> i32;
+    pub fn archive_read_support_filter_gzip(a: P) -> i32;
+    pub fn archive_read_support_filter_xz(a: P) -> i32;
+    pub fn archive_read_support_filter_zstd(a: P) -> i32;
+    pub fn archive_read_support_format_7zip(a: P) -> i32;
+    pub fn archive_read_support_format_rar(a: P) -> i32;
+    pub fn archive_read_support_format_rar5(a: P) -> i32;
+    pub fn archive_read_support_format_tar(a: P) -> i32;
+    pub fn archive_read_support_format_zip(a: P) -> i32;
+    pub fn archive_write_add_filter_gzip(a: P) -> i32;
+    pub fn archive_write_add_filter_xz(a: P) -> i32;
+    pub fn archive_write_close(a: P) -> i32;
+    pub fn archive_write_data(a: P, buffer: *const u8, size: usize) -> isize;
+    pub fn archive_write_free(a: P) -> i32;
+    pub fn archive_write_header(a: P, entry: P) -> i32;
+    pub fn archive_write_new() -> P;
+    pub fn archive_write_open_filename(a: P, value: S) -> i32;
+    pub fn archive_write_set_bytes_in_last_block(a: P, bytes: i32) -> i32;
+    pub fn archive_write_set_format_7zip(a: P) -> i32;
+    pub fn archive_write_set_format_pax_restricted(a: P) -> i32;
+    pub fn archive_write_set_format_zip(a: P) -> i32;
+    pub fn archive_write_set_options(a: P, value: S) -> i32;
+    pub fn archive_write_set_passphrase(a: P, value: S) -> i32;
 }

@@ -1,0 +1,69 @@
+//! Command-line access to the archive engine for test-archives.sh.
+#![targets("x86_64-linux")]
+mod disk;
+mod trash;
+mod undo;
+mod transfer;
+mod storage;
+mod archive;
+mod network;
+mod packages;
+mod file_tools;
+mod ffi;
+use archive::{Format, Plan};
+use disk::{Operation, Progress};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+unsafe extern "C" { fn setlocale(kind: i32, name: ffi::S) -> ffi::S; }
+
+#[unconfined]
+fn main() {
+    unsafe { setlocale(6, c"".as_ptr()); }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let word = |i: usize| args.get(i).cloned().unwrap_or_default();
+    // The password comes from the environment so tests can check argv.
+    let mut plan = Plan::new();
+    plan.password = std::env::var("ARCHIVE_PASSWORD").unwrap_or_default();
+    let path = std::path::absolute(word(1)).unwrap();
+    let mut progress = Progress::new(1);
+    let op = match word(0).as_str() {
+        "create" => {
+            plan.format = [Format::Zip, Format::Seven, Format::Tar, Format::Gzip, Format::Xz, Format::Rar].into_iter().find(|f| f.title() == word(2)).unwrap();
+            plan.level = word(3).parse().unwrap();
+            plan.folder = Some(path.file_name().unwrap().to_string_lossy().to_string());
+            plan.inputs = args.iter().skip(4).map(|p| disk::inspect(std::path::absolute(p).unwrap())).collect();
+            Operation::Pack
+        }
+        "list" => {
+            let job = Arc::new(Mutex::new(progress));
+            match archive::list(&disk::inspect(path), &plan.password, &job) {
+                Ok(entries) => for e in entries { println!("{} {} {}", if e.dir { "d" } else { "f" }, e.size, e.path.display()); },
+                Err(e) => { println!("{}", e); std::process::exit(1); }
+            }
+            return;
+        }
+        name => {
+            if !word(2).is_empty() { plan.folder = Some(word(2)); }
+            plan.selection = args.iter().skip(3).map(PathBuf::from).collect();
+            Operation::Zip(name == "discard")
+        }
+    };
+    let first = if op == Operation::Pack { plan.inputs[0].clone() } else { disk::inspect(path.clone()) };
+    progress.archive = Some(plan);
+    let job = Arc::new(Mutex::new(progress));
+    disk::run(vec![(first, None)], path.parent().unwrap().to_path_buf(), op, job.clone());
+    let delay = std::env::var("ARCHIVE_CANCEL").ok().and_then(|v| v.parse::<u64>().ok());
+    if let Some(ms) = delay {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        let mut p = job.lock();
+        p.cancel = true;
+        if p.child != 0 { unsafe { ffi::g_subprocess_force_exit(p.child as ffi::P); } }
+    }
+    while !job.lock().finished { std::thread::sleep(std::time::Duration::from_millis(3)); }
+    let p = job.lock();
+    if p.cancel { println!("Cancelled"); std::process::exit(2); }
+    for e in &p.errors { println!("{}", e); }
+    if !p.errors.is_empty() { std::process::exit(1); }
+    println!("{} steps", p.steps.len());
+}

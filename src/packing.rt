@@ -1,0 +1,271 @@
+//! Dialogs for creating, browsing and unlocking archives.
+use crate::{App, Item, Operation, disk};
+use crate::archive::{self, Entry, Format, Plan};
+use crate::dialogs::{dialog, paragraph, buttons};
+use crate::disk::{z, text, Job, Progress};
+use crate::ffi::*;
+use crate::settings::option;
+use crate::transfer::free_name;
+use crate::ui::*;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+const ROWS: usize = 20000;
+const LEVELS: [i32; 4] = [6, 1, 9, 0];
+
+type Answer = Arc<Mutex<Option<Result<Vec<Entry>, String>>>>;
+
+// Lives as long as its dialog. The timer reads it on the GTK thread.
+#[derive(Drop)]
+struct Browser { model: P, note: P, dialog: P, answer: Answer, entries: Vec<Entry>, problem: Option<String>, done: bool }
+
+extern "C" fn listed(data: P) -> i32 {
+    unsafe {
+        let b = &mut *(data as *mut Browser);
+        let ready = b.answer.lock().take();
+        let Some(ready) = ready else { return 1; };
+        b.done = true;
+        match ready {
+            Ok(entries) => {
+                let size: u64 = entries.iter().map(|e| e.size).sum();
+                for entry in entries.iter().take(ROWS) {
+                    let mut name = disk::clean(&entry.path.to_string_lossy());
+                    if entry.dir { name.push('/'); }
+                    let (name, size, date) = (z(&name), z(&if entry.dir { String::new() } else { disk::bytes(entry.size) }),
+                        z(&if entry.modified > 0 { disk::date(entry.modified) } else { String::new() }));
+                    let mut iter = Iter { stamp: 0, a: nil(), b: nil(), c: nil() };
+                    gtk_list_store_append(b.model, &mut iter);
+                    set_entry(b.model, &mut iter, 0, name.as_ptr(), 1, size.as_ptr(), 2, date.as_ptr(), -1);
+                }
+                let files = entries.iter().filter(|e| !e.dir).count();
+                let mut line = format!("{} files   ·   {}   ·   Select items to extract only those.", files, disk::bytes(size));
+                if entries.len() > ROWS { line.push_str(&format!("   The first {} entries are listed.", ROWS)); }
+                set_label(b.note, &line);
+                gtk_dialog_set_response_sensitive(b.dialog, -5, 1);
+                b.entries = entries;
+            }
+            Err(problem) => {
+                // The caller asks for a password when that is what is missing.
+                let locked = problem == archive::LOCKED || problem == archive::WRONG;
+                set_label(b.note, &problem);
+                b.problem = Some(problem);
+                if locked { gtk_dialog_response(b.dialog, 7); }
+            }
+        }
+        0
+    }
+}
+
+unsafe fn secret(pane: P, caption: &str) -> P {
+    unsafe {
+        let line = gtk_box_new(0, 12);
+        pack(line, label(caption, ""), true);
+        let entry = gtk_entry_new();
+        gtk_entry_set_visibility(entry, 0);
+        gtk_entry_set_input_purpose(entry, 8);
+        gtk_entry_set_activates_default(entry, 1);
+        gtk_widget_set_size_request(entry, 187, -1);
+        pack(line, entry, false);
+        pack(pane, line, false);
+        entry
+    }
+}
+
+impl App {
+    pub fn ask_password(&self, name: &str, again: bool) -> Option<String> {
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, "Archive password");
+            paragraph(pane, &format!("{} “{}”.", if again { "That password did not work. Enter the password for" } else { "Enter the password for" }, disk::clean(name)));
+            let entry = secret(pane, "Password");
+            buttons(dialog, "Unlock", false);
+            gtk_widget_show_all(dialog);
+            gtk_widget_grab_focus(entry);
+            let ok = gtk_dialog_run(dialog) == -5;
+            let password = text(gtk_entry_get_text(entry));
+            gtk_widget_destroy(dialog);
+            if ok && !password.is_empty() { Some(password) } else { None }
+        }
+    }
+
+    pub fn submit_archive(&mut self, item: Item, op: Operation, plan: Plan) {
+        let verb = if op == Operation::Pack { "compression" } else { "extraction" };
+        let name = if op == Operation::Pack { plan.folder.clone().unwrap_or_default() } else { item.name.clone() };
+        let mut progress = Progress::new(1);
+        progress.archive = Some(plan);
+        let base = item.path.parent().map(|p| p.to_path_buf()).unwrap_or(self.v.cwd.clone());
+        self.submit_with(vec![(item, None)], base, op, format!("{} of “{}”", verb, disk::clean(&name)), Vec::new(), progress);
+    }
+
+    pub fn compress(&mut self, items: Vec<Item>) {
+        if items.is_empty() || items.iter().any(|i| !i.path.is_absolute()) { return; }
+        let writers = archive::writers();
+        let first = &items[0];
+        let base = if items.len() == 1 { if first.dir { first.name.clone() } else { archive::stem(first.path.file_stem().and_then(|n| n.to_str()).unwrap_or("Archive")) } }
+            else { first.path.parent().map(|p| disk::basename(p)).filter(|n| !n.is_empty() && n != "/").unwrap_or("Archive".to_string()) };
+        let mut chosen = None;
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, "Compress");
+            let line = gtk_box_new(0, 12);
+            pack(line, label("Name", ""), true);
+            let entry = gtk_entry_new();
+            gtk_entry_set_text(entry, z(&base).as_ptr());
+            gtk_entry_set_activates_default(entry, 1);
+            gtk_widget_set_size_request(entry, 187, -1);
+            pack(line, entry, false);
+            pack(pane, line, false);
+            let titles: Vec<&str> = writers.iter().map(|f| f.title()).collect();
+            let format = option(pane, "Format", &titles, 0);
+            let level = option(pane, "Compression", &["Normal", "Fast", "Maximum", "Store only"], 0);
+            let password = secret(pane, "Password (ZIP and 7z)");
+            let repeat = secret(pane, "Repeat password");
+            let warning = paragraph(pane, "");
+            class(warning, "danger", true);
+            buttons(dialog, "Compress", false);
+            gtk_widget_show_all(dialog);
+            gtk_widget_hide(warning);
+            gtk_widget_grab_focus(entry);
+            while gtk_dialog_run(dialog) == -5 {
+                let format = writers.get(gtk_combo_box_get_active(format).max(0) as usize).copied().unwrap_or(Format::Zip);
+                let mut name = text(gtk_entry_get_text(entry)).trim().to_string();
+                if !name.to_lowercase().ends_with(format.suffix()) && !name.is_empty() { name.push_str(format.suffix()); }
+                let (one, two) = (text(gtk_entry_get_text(password)), text(gtk_entry_get_text(repeat)));
+                let target = first.path.parent().map(|p| p.join(&name)).unwrap_or_default();
+                let problem = if let Err(e) = disk::check_name(&name) { e }
+                    else if std::fs::symlink_metadata(&target).is_ok() { "This name is already in use.".to_string() }
+                    else if one != two { "The passwords are different.".to_string() }
+                    else if !one.is_empty() && !format.secret() { format!("{} does not support passwords.", format.title()) }
+                    else { String::new() };
+                if !problem.is_empty() { set_label(warning, &problem); gtk_widget_show(warning); continue; }
+                let mut plan = Plan::new();
+                plan.format = format;
+                plan.level = LEVELS[gtk_combo_box_get_active(level).clamp(0, 3) as usize];
+                plan.password = one;
+                plan.folder = Some(name);
+                chosen = Some(plan);
+                break;
+            }
+            gtk_widget_destroy(dialog);
+        }
+        if let Some(mut plan) = chosen {
+            let first = first.clone();
+            plan.inputs = items;
+            self.submit_archive(first, Operation::Pack, plan);
+        }
+    }
+
+    pub fn browse_archive(&mut self, item: &Item) {
+        let mut password = String::new();
+        let mut again = false;
+        loop {
+            match self.archive_page(item, &password) {
+                Some(Ok((folder, selection, discard))) => {
+                    let mut plan = Plan::new();
+                    plan.password = password;
+                    plan.folder = Some(folder);
+                    plan.selection = selection;
+                    self.submit_archive(item.clone(), Operation::Zip(discard), plan);
+                    return;
+                }
+                Some(Err(())) => {
+                    let Some(next) = self.ask_password(&item.name, again) else { return; };
+                    password = next;
+                    again = true;
+                }
+                None => return,
+            }
+        }
+    }
+
+    // Ok: extract. Err: a password is needed. None: closed.
+    fn archive_page(&self, item: &Item, password: &str) -> Option<Result<(String, Vec<PathBuf>, bool), ()>> {
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, "Archive contents");
+            gtk_window_set_default_size(dialog, 640, 520);
+            pack(pane, short_label(&disk::clean(&item.name), "strong", 60), false);
+            let mut types = [64usize, 64, 64];
+            let model = gtk_list_store_newv(3, types.as_mut_ptr());
+            let view = gtk_tree_view_new();
+            gtk_tree_view_set_model(view, model);
+            g_object_unref(model);
+            for (index, title) in ["Name", "Size", "Modified"].iter().enumerate() {
+                let column = gtk_tree_view_column_new();
+                gtk_tree_view_column_set_title(column, z(title).as_ptr());
+                let cell = gtk_cell_renderer_text_new();
+                gtk_tree_view_column_pack_start(column, cell, 1);
+                gtk_tree_view_column_add_attribute(column, cell, c"text".as_ptr(), index as i32);
+                gtk_tree_view_column_set_expand(column, (index == 0) as i32);
+                gtk_tree_view_column_set_resizable(column, 1);
+                gtk_tree_view_append_column(view, column);
+            }
+            let selection = gtk_tree_view_get_selection(view);
+            gtk_tree_selection_set_mode(selection, 3);
+            let frame = scroll(view);
+            gtk_scrolled_window_set_policy(frame, 1, 1);
+            class(frame, "preview", true);
+            gtk_widget_set_size_request(frame, -1, 260);
+            pack(pane, frame, true);
+            let note = label("Reading the archive…", "muted");
+            gtk_label_set_line_wrap(note, 1);
+            pack(pane, note, false);
+            let line = gtk_box_new(0, 12);
+            pack(line, label("Extract to folder", ""), false);
+            let entry = gtk_entry_new();
+            let wanted = item.path.with_file_name(archive::stem(&item.name));
+            let free = if std::fs::symlink_metadata(&wanted).is_ok() { free_name(&wanted, true).unwrap_or(wanted) } else { wanted };
+            gtk_entry_set_text(entry, z(&disk::basename(&free)).as_ptr());
+            gtk_entry_set_activates_default(entry, 1);
+            pack(line, entry, true);
+            pack(pane, line, false);
+            let discard = crate::settings::check(pane, "Move the archive to Trash after extraction", false);
+            let warning = paragraph(pane, "");
+            class(warning, "danger", true);
+            buttons(dialog, "Extract", false);
+            gtk_dialog_set_response_sensitive(dialog, -5, 0);
+            gtk_widget_show_all(dialog);
+            gtk_widget_hide(warning);
+
+            let answer: Answer = Arc::new(Mutex::new(None));
+            let job: Job = Arc::new(Mutex::new(Progress::new(1)));
+            let (out, state, source, secret) = (answer.clone(), job.clone(), item.clone(), password.to_string());
+            std::thread::spawn_detached(move || {
+                let result = archive::list(&source, &secret, &state);
+                *out.lock() = Some(result);
+            });
+            let browser = Box::into_raw(Box::new(Browser { model, note, dialog, answer, entries: Vec::new(), problem: None, done: false }));
+            let timer = g_timeout_add(60, listed, browser as P);
+            let mut result = None;
+            loop {
+                let response = gtk_dialog_run(dialog);
+                if response == 7 { result = Some(Err(())); break; }
+                if response != -5 { break; }
+                let folder = text(gtk_entry_get_text(entry));
+                let problem = if let Err(e) = disk::check_name(&folder) { e }
+                    else if std::fs::symlink_metadata(item.path.with_file_name(&folder)).is_ok() { "This name is already in use.".to_string() }
+                    else { String::new() };
+                if !problem.is_empty() { set_label(warning, &problem); gtk_widget_show(warning); continue; }
+                let mut picked = Vec::new();
+                let rows = gtk_tree_selection_get_selected_rows(selection, nil());
+                let mut link = rows;
+                while !link.is_null() {
+                    let path = (*link).data;
+                    let index = *gtk_tree_path_get_indices(path) as usize;
+                    if let Some(entry) = (&(*browser).entries).get(index) { picked.push(entry.path.clone()); }
+                    gtk_tree_path_free(path);
+                    link = (*link).next;
+                }
+                if !rows.is_null() { g_list_free(rows); }
+                result = Some(Ok((folder, picked, gtk_toggle_button_get_active(discard) != 0)));
+                break;
+            }
+            {
+                let mut p = job.lock();
+                p.cancel = true;
+                if p.child != 0 { g_subprocess_force_exit(p.child as P); }
+            }
+            if !(*browser).done { g_source_remove(timer); }
+            gtk_widget_destroy(dialog);
+            drop(Box::from_raw(browser));
+            result
+        }
+    }
+}

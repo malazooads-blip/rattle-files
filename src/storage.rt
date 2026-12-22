@@ -2,7 +2,7 @@
 //! No privileged helper, shell command, or device path from a text field.
 use crate::disk::{self, z, text};
 use crate::ffi::*;
-use crate::ui::nil;
+fn nil() -> P { std::ptr::null_mut::<u8>() }
 use std::path::Path;
 use std::fs;
 

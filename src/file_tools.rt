@@ -1,5 +1,5 @@
 //! Produce files in a private staging directory and publish without overwriting.
-use crate::{disk, ffi::*, trash};
+use crate::{disk, ffi::*};
 use crate::disk::{Item, Job, path_z};
 use std::fs;
 use std::os::unix::fs::DirBuilderExt;
@@ -90,59 +90,6 @@ fn stage(parent: &Path) -> Result<PathBuf, String> {
     let dir = parent.join(format!(".rattle-work-{}-{}", std::process::id(), unsafe { g_get_monotonic_time() }));
     fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
-}
-
-const ZIP_SCRIPT: &str = r#"
-import pathlib, shutil, stat, sys, zipfile
-root = pathlib.Path(sys.argv[2])
-try:
-    with zipfile.ZipFile(sys.argv[1]) as archive:
-        for entry in archive.infolist():
-            parts = entry.orig_filename.rstrip('/').split('/')
-            if any(not p or p in ('.', '..') or '\\' in p or '\0' in p for p in parts):
-                raise ValueError('Unsafe ZIP entry path')
-            mode = stat.S_IFMT(entry.external_attr >> 16) if entry.create_system == 3 else 0
-            if mode not in (0, stat.S_IFREG, stat.S_IFDIR):
-                raise ValueError('ZIP contains a symbolic link or special file')
-            target = root.joinpath(*parts)
-            if entry.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(entry) as source, target.open('xb') as output:
-                    shutil.copyfileobj(source, output, 1024 * 1024)
-except (OSError, RuntimeError, ValueError, zipfile.BadZipFile, NotImplementedError) as error:
-    print(error, file=sys.stderr)
-    sys.exit(1)
-"#;
-
-pub fn extract(item: &Item, discard: bool, job: &Job) -> Result<PathBuf, String> {
-    if item.link || item.dir || !item.folded.ends_with(".zip") || !item.path.is_file() {
-        return Err("Choose a local ZIP archive.".to_string());
-    }
-    let parent = item.path.parent().unwrap();
-    let dest = parent.join(item.path.file_stem().unwrap());
-    if fs::symlink_metadata(&dest).is_ok() { return Err("A file or folder already has the archive's name.".to_string()); }
-    let staged = stage(parent)?;
-    let source = path_z(&item.path);
-    let output = path_z(&staged);
-    let script = disk::z(ZIP_SCRIPT);
-    let result = run(&[c"/usr/bin/python3".as_ptr(), c"-I".as_ptr(), c"-c".as_ptr(),
-        script.as_ptr(), source.as_ptr(), output.as_ptr(), std::ptr::null::<i8>()], job)
-        .and_then(|_| {
-            let state = job.lock();
-            if state.cancel { return Err("Cancelled.".to_string()); }
-            disk::move_to(&staged, &dest)
-        });
-    if result.is_err() { let _ = fs::remove_dir_all(&staged); }
-    result?;
-    let step = crate::undo::appeared(&dest);
-    job.lock().steps.push(step);
-    if discard {
-        let payload = trash::put(item).map_err(|e| format!("Extracted successfully, but the original ZIP was kept. {}", e))?;
-        job.lock().steps.push(crate::undo::Step::Stashed { path: item.path.clone(), payload });
-    }
-    Ok(dest)
 }
 
 pub fn convert(item: &Item, format: Format, job: &Job) -> Result<PathBuf, String> {
