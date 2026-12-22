@@ -51,6 +51,11 @@ case "$1" in
     list) cat "$STATE/flatpak" ;;
     remote-ls) if [[ $* == *--user* && -f $STATE/flatpak-updates ]]; then cat "$STATE/flatpak-updates"; fi ;;
     install) [[ -f $STATE/fail ]] && { echo 'error: Permission denied' >&2; exit 1; }
+             # One attempt that stops moving without failing.
+             if [[ -f $STATE/hang ]]; then
+                 rm "$STATE/hang"; echo "Installing 1/1… ██  20%  1.0 MB/s  00:30"
+                 sleep 90; exit 1
+             fi
              # Progress in the form the real tool writes it.
              for percent in 5 25 45 65 85; do
                  echo "Installing 1/1… ███▌  $percent%  2.5 MB/s  00:0$((percent % 7))"

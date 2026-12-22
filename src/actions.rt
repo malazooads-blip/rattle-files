@@ -317,7 +317,7 @@ impl App {
             self.notify("Finish or cancel the transfer before closing.");
             return;
         }
-        if self.software.current.is_some() {
+        if !self.software.lanes.is_empty() {
             self.notify("Wait for the software operation to finish, or cancel it, before closing.");
             return;
         }

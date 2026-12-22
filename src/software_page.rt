@@ -17,6 +17,10 @@ const PAUSE: usize = 23;
 const RESUME: usize = 50;
 const DISCARD: usize = 70;
 const CATEGORY: usize = 30;
+const TASKS: usize = 3;
+const LANE: usize = 2000;
+const QUEUED: usize = 2400;
+const AGAIN: usize = 2800;
 const ROW: usize = 100;
 const STEP: usize = 60;
 
@@ -33,7 +37,10 @@ pub struct Page {
     pause: P,
     bar: P,
     held: P,
+    filters: P,
     groups: P,
+    // Live rows of the running tasks: source, text, bar, pause and cancel.
+    live: Vec<(u8, P, P, P, P)>,
     tabs: Vec<P>,
     sources: Vec<P>,
     categories: Vec<P>,
@@ -49,7 +56,7 @@ pub struct Page {
 
 impl Page {
     pub fn new() -> Self {
-        Self { root: nil(), entry: nil(), list: nil(), status: nil(), stop: nil(), pause: nil(), bar: nil(), held: nil(), groups: nil(), tabs: Vec::new(), sources: Vec::new(), categories: Vec::new(),
+        Self { root: nil(), entry: nil(), list: nil(), status: nil(), stop: nil(), pause: nil(), bar: nil(), held: nil(), filters: nil(), groups: nil(), live: Vec::new(), tabs: Vec::new(), sources: Vec::new(), categories: Vec::new(),
             tab: 0, source: 0, category: 0, shown: STEP, open: None, rows: Vec::new(), seen: 0 }
     }
 }
@@ -77,7 +84,7 @@ fn build(page: &mut Page, view: usize, query: &str, data: P) {
         gtk_entry_set_text(page.entry, z(query).as_ptr());
         connect(page.entry, "changed", ID + TYPED, data);
         pack(top, page.entry, true);
-        for (i, name) in ["Discover", "Installed", "Updates"].iter().enumerate() {
+        for (i, name) in ["Discover", "Installed", "Updates", "Tasks"].iter().enumerate() {
             let w = command(name, "", "", "tool", TAB + i, view, data);
             pack(top, w, false);
             page.tabs.push(w);
@@ -90,6 +97,7 @@ fn build(page: &mut Page, view: usize, query: &str, data: P) {
             pack(filters, w, false);
             page.sources.push(w);
         }
+        page.filters = filters;
         pack(page.root, filters, false);
         page.groups = gtk_box_new(0, 0);
         margin(page.groups, 21, 0);
@@ -170,6 +178,7 @@ impl App {
         for e in &soft.catalog { known.insert((e.source, e.id.as_str()), e); }
         for e in &soft.feed { known.insert((e.source, e.id.as_str()), e); }
         let mut found: Vec<(u8, &str, &Entry)> = Vec::new();
+        if page.tab == TASKS { return Vec::new(); }
         let linked = query.contains("github.com/");
         if page.tab == 0 {
             let lists: [&Vec<Entry>; 3] = [&soft.catalog, &soft.feed, &soft.found];
@@ -317,6 +326,8 @@ impl App {
             let mut node = children;
             while !node.is_null() { gtk_widget_destroy((*node).data); node = (*node).next; }
             g_list_free(children);
+            self.v.page.live.clear();
+            if self.v.page.tab == TASKS { self.software_tasks(); }
             for (i, entry) in list.iter().enumerate() { self.software_row(i, entry); }
             self.software_held();
             if total > list.len() {
@@ -324,7 +335,7 @@ impl App {
                 gtk_widget_show_all(w);
                 pack(self.v.page.list, w, false);
             }
-            if list.is_empty() {
+            if list.is_empty() && self.v.page.tab != TASKS {
                 let waiting = self.software.loading() || (self.v.page.tab == 0 && !self.software.catalog_ready);
                 let none = if waiting { "Loading…" } else if self.v.page.tab == 2 { "No updates found" } else if self.v.page.tab == 1 { "No applications found" } else { "Nothing matches" };
                 let w = label(none, "muted");
@@ -340,17 +351,21 @@ impl App {
             let strip = gtk_widget_get_parent(gtk_widget_get_parent(page.groups));
             gtk_widget_set_visible(strip, (page.tab == 0 && self.software.query.trim().is_empty()) as i32);
             let waiting = self.software.installed.iter().filter(|e| self.software.update(e.source, &e.id).is_some()).count();
-            if let Some(&w) = page.tabs.get(2) {
-                let caption = if waiting == 0 { "Updates".to_string() } else { format!("Updates ({})", waiting) };
+            let tasks = self.software.lanes.len() + self.software.queue.len() + self.software.paused.len();
+            for (i, name, number) in [(2usize, "Updates", waiting), (TASKS, "Tasks", tasks)] {
+                let Some(&w) = page.tabs.get(i) else { continue; };
+                let caption = if number == 0 { name.to_string() } else { format!("{} ({})", name, number) };
                 let inner = gtk_container_get_children(w);
-                if !inner.is_null() {
-                    let parts = gtk_container_get_children((*inner).data);
-                    if !parts.is_null() { set_label((*parts).data, &caption); g_list_free(parts); }
-                    g_list_free(inner);
-                }
+                if inner.is_null() { continue; }
+                let parts = gtk_container_get_children((*inner).data);
+                if !parts.is_null() { set_label((*parts).data, &caption); g_list_free(parts); }
+                g_list_free(inner);
             }
+            gtk_widget_set_visible(page.filters, (page.tab != TASKS) as i32);
+            gtk_widget_set_visible(page.held, (page.tab != TASKS) as i32);
             if !self.background {
-                set_label(self.ui.count, &format!("{} {}", total, if total == 1 { "application" } else { "applications" }));
+                let (number, noun) = if self.v.page.tab == TASKS { (tasks + self.software.done.len(), "task") } else { (total, "application") };
+                set_label(self.ui.count, &format!("{} {}{}", number, noun, if number == 1 { "" } else { "s" }));
             }
         }
         self.software_status();
@@ -380,19 +395,102 @@ impl App {
         }
     }
 
+    // Everything that runs, waits or has ended.
+    fn software_tasks(&mut self) {
+        let view = self.v.id;
+        let data = self.data;
+        let soft = &self.software;
+        let mut live = Vec::new();
+        unsafe {
+            let list = self.v.page.list;
+            let heading = |caption: &str| {
+                let w = label(caption, "muted");
+                gtk_widget_set_margin_top(w, 10);
+                pack(list, w, false);
+            };
+            let row = |caption: &str, buttons: &[(&str, &str, usize)]| {
+                let line = gtk_box_new(0, 6);
+                let words = label(&clean(caption), "sub");
+                gtk_label_set_line_wrap(words, 1);
+                gtk_label_set_max_width_chars(words, 60);
+                pack(line, words, true);
+                for b in buttons { pack(line, command(b.0, b.1, "", "tool", b.2, view, data), false); }
+                pack(list, line, false);
+            };
+            if !soft.lanes.is_empty() { heading("Running"); }
+            for lane in &soft.lanes {
+                let source = lane.op.entry.source;
+                let base = LANE + source as usize * 8;
+                let line = gtk_box_new(0, 6);
+                let words = label("", "sub");
+                gtk_label_set_line_wrap(words, 1);
+                gtk_label_set_max_width_chars(words, 60);
+                pack(line, words, true);
+                let pause = command("Pause", "media-playback-pause-symbolic", "Stop now and continue later", "tool", base, view, data);
+                pack(line, pause, false);
+                let later = command("Run later", "", "Let the waiting tasks go first", "tool", base + 1, view, data);
+                if soft.queue.iter().any(|op| op.entry.source == source) { pack(line, later, false); }
+                let cancel = command("Cancel", "process-stop-symbolic", "", "tool", base + 2, view, data);
+                pack(line, cancel, false);
+                pack(list, line, false);
+                let bar = gtk_progress_bar_new();
+                gtk_progress_bar_set_pulse_step(bar, 0.02);
+                pack(list, bar, false);
+                live.push((source, words, bar, pause, cancel));
+            }
+            if !soft.queue.is_empty() { heading("Waiting"); }
+            for (i, op) in soft.queue.iter().enumerate() {
+                if i >= 30 { break; }
+                let source = SOURCES.get(op.entry.source as usize).copied().unwrap_or("");
+                row(&format!("{}  ·  {}", op.entry.name, source), &[("Run first", "", QUEUED + i * 2), ("Remove", "", QUEUED + i * 2 + 1)]);
+            }
+            if !soft.paused.is_empty() { heading("Paused"); }
+            for (i, op) in soft.paused.iter().enumerate() {
+                if i >= 20 { break; }
+                row(&format!("{}  ·  {}", op.entry.name, op.why), &[("Resume", "media-playback-start-symbolic", RESUME + i), ("Discard", "", DISCARD + i)]);
+            }
+            if !soft.done.is_empty() { heading("Finished"); }
+            for (i, done) in soft.done.iter().enumerate() {
+                let text: String = done.text.replace('\n', " ").chars().take(220).collect();
+                if done.ok { row(&format!("✓  {}", text), &[]); }
+                else { row(&format!("✗  {}", text), &[("Try again", "", AGAIN + i)]); }
+            }
+            if soft.lanes.is_empty() && soft.queue.is_empty() && soft.paused.is_empty() && soft.done.is_empty() {
+                let w = label("No tasks", "muted");
+                gtk_label_set_xalign(w, 0.5);
+                gtk_widget_set_margin_top(w, 40);
+                pack(list, w, false);
+            }
+            gtk_widget_show_all(list);
+        }
+        self.v.page.live = live;
+    }
+
     fn software_status(&self) {
         if self.v.page.root.is_null() { return; }
         let soft = &self.software;
-        let mut lines = Vec::new();
-        if let Some((op, _)) = &soft.current {
+        let describe = |lane: &software::Lane| {
+            let op = &lane.op;
             let what = match op.action { INSTALL => "Installing", UPDATE => "Updating", REMOVE => "Removing", _ => "Downloading" };
             let mut line = format!("{} {}…", what, op.entry.name);
-            if soft.percent >= 0 { line.push_str(&format!("  {}%", soft.percent)); }
-            if !soft.progress.is_empty() { line.push_str(&format!("   ·   {}", soft.progress)); }
+            if lane.percent >= 0 { line.push_str(&format!("  {}%", lane.percent)); }
+            if !lane.progress.is_empty() { line.push_str(&format!("   ·   {}", lane.progress)); }
             if op.entry.system && op.action != DOWNLOAD && op.entry.source != IMAGE { line.push_str("   ·   The system may ask for your password."); }
+            line
+        };
+        let fill = |bar: P, percent: i32| unsafe {
+            if percent >= 0 { gtk_progress_bar_set_fraction(bar, percent as f64 / 100.0); }
+            else { gtk_progress_bar_pulse(bar); }
+        };
+        let tasks = self.v.page.tab == TASKS;
+        let first = if tasks { None } else { soft.lanes.first() };
+        let mut lines = Vec::new();
+        if let Some(lane) = first {
+            let mut line = describe(lane);
+            if soft.lanes.len() > 1 { line.push_str(&format!("   ·   {} more running", soft.lanes.len() - 1)); }
             if !soft.queue.is_empty() { line.push_str(&format!("   ·   {} waiting", soft.queue.len())); }
             lines.push(line);
-        } else if !soft.message.is_empty() { lines.push(soft.message.clone()); }
+        } else if !soft.message.is_empty() && !tasks { lines.push(soft.message.clone()); }
         for (i, note) in soft.notes.iter().enumerate() {
             let relevant = self.v.page.source == 0 || self.v.page.source == i + 1;
             if relevant && !note.is_empty() { lines.push(format!("{}: {}", SOURCES.get(i).copied().unwrap_or(""), note.replace('\n', " ").chars().take(160).collect::<String>())); }
@@ -402,14 +500,20 @@ impl App {
             lines.push(if only_feed { "Still downloading the AppImage list. Everything else is ready." } else { "Reading application lists…" }.to_string());
         }
         let message = lines.join("\n");
+        let source = first.map(|l| l.op.entry.source);
         unsafe {
             if crate::disk::text(gtk_label_get_text(self.v.page.status)) != message { set_label(self.v.page.status, &message); }
-            gtk_widget_set_visible(self.v.page.stop, (soft.cancellable() || !soft.queue.is_empty()) as i32);
-            gtk_widget_set_visible(self.v.page.pause, soft.pausable() as i32);
-            gtk_widget_set_visible(self.v.page.bar, soft.current.is_some() as i32);
-            if soft.current.is_some() {
-                if soft.percent >= 0 { gtk_progress_bar_set_fraction(self.v.page.bar, soft.percent as f64 / 100.0); }
-                else { gtk_progress_bar_pulse(self.v.page.bar); }
+            gtk_widget_set_visible(self.v.page.stop, source.is_some_and(|s| soft.cancellable(s)) as i32);
+            gtk_widget_set_visible(self.v.page.pause, source.is_some_and(|s| soft.pausable(s)) as i32);
+            gtk_widget_set_visible(self.v.page.bar, first.is_some() as i32);
+            if let Some(lane) = first { fill(self.v.page.bar, lane.percent); }
+            for row in &self.v.page.live {
+                let Some(lane) = soft.lanes.iter().find(|l| l.op.entry.source == row.0) else { continue; };
+                let line = describe(lane);
+                if crate::disk::text(gtk_label_get_text(row.1)) != line { set_label(row.1, &clean(&line)); }
+                fill(row.2, lane.percent);
+                gtk_widget_set_sensitive(row.3, soft.pausable(row.0) as i32);
+                gtk_widget_set_sensitive(row.4, soft.cancellable(row.0) as i32);
             }
         }
     }
@@ -506,8 +610,21 @@ impl App {
             self.software.search(&query);
             return;
         }
-        if code == STOP { self.software.cancel(); return; }
-        if code == PAUSE { self.software.pause(); return; }
+        // The buttons beside the status line act on the task it shows.
+        let first = self.software.lanes.first().map(|l| l.op.entry.source);
+        if code == STOP { if let Some(s) = first { self.software.cancel(s); } return; }
+        if code == PAUSE { if let Some(s) = first { self.software.pause(s); } return; }
+        if code >= AGAIN { self.software.again(code - AGAIN); return; }
+        if code >= QUEUED {
+            let (index, kind) = ((code - QUEUED) / 2, (code - QUEUED) % 2);
+            if kind == 0 { self.software.run_first(index); } else { self.software.unqueue(index); }
+            return;
+        }
+        if code >= LANE {
+            let (source, kind) = (((code - LANE) / 8) as u8, (code - LANE) % 8);
+            match kind { 0 => self.software.pause(source), 1 => self.software.later(source), _ => self.software.cancel(source) }
+            return;
+        }
         if code >= ROW {
             let (row, kind) = ((code - ROW) / 8, (code - ROW) % 8);
             let Some(entry) = self.v.page.rows.get(row).map(|e| e.clone()) else { return; };

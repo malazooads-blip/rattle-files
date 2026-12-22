@@ -9,9 +9,9 @@ calls="$STATE/calls"
 called() { grep -qF -- "$1" "$calls"; }
 never() { ! grep -qF -- "$1" "$calls"; }
 shot() { [[ -z $OUT ]] || import -window "$win" "$OUT/$1.png"; }
-discover() { click 883 142; }
-installed_tab() { click 963 142; }
-updates_tab() { click 1053 142; }
+discover() { click 825 142; }
+installed_tab() { click 900 142; }
+updates_tab() { click 995 142; }
 search() { click 500 142; key ctrl+a; typed "$1"; sleep 1.6; }
 cleared() { click 500 142; key ctrl+a BackSpace; sleep .5; }
 

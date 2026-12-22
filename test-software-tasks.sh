@@ -53,7 +53,7 @@ sleep 1
 
 # A paused download keeps what it has.
 sed -i 's/v2.0/v3.0/' "$STATE/release"
-key F5; sleep 2; click 1053 142; sleep .5
+key F5; sleep 2; click 995 142; sleep .5
 : >"$STATE/stall"
 click 1060 341; sleep 2; shot update
 click 956 222; sleep 1.5; shot image-paused
@@ -90,7 +90,7 @@ until_true test -e "$STATE/rpm-updated"
 sleep 1
 
 # Snap: progress comes from snapd and pausing aborts the change.
-click 883 142; click 500 142; typed foo; sleep 1.8
+click 825 142; click 500 142; typed foo; sleep 1.8
 : >"$STATE/snap-slow"
 click 1060 283; answer 'Install application'; sleep 2.5; shot snap
 called 'http://localhost/v2/changes/7'

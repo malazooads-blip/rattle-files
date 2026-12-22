@@ -143,7 +143,15 @@ fn packagekit(action: u8, running: &Running) {
         // Once packages are being written, stopping would leave them half done.
         let fixed = !flag("AllowCancel") || matches!(status, 6 | 9 | 10 | 11 | 16);
         note(running, percent, stage, fixed);
+        // Waiting in line or for a password is not a stall.
+        if matches!(status, 1 | 30 | 31) { running.lock().moved = now(); }
         return;
+    }
+    // pkcon is still waiting for PackageKit to take the request.
+    let idle = { let state = running.lock(); state.percent < 0 && (state.stage.is_empty() || state.stage.starts_with("Waiting")) };
+    if idle {
+        note(running, -1, "Waiting for the package manager".to_string(), false);
+        running.lock().moved = now();
     }
 }
 

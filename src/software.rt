@@ -73,6 +73,30 @@ impl Op {
     }
 }
 
+// Why a running task was told to stop.
+const PAUSE: u8 = 1;
+const STALLED: u8 = 2;
+const LATER: u8 = 3;
+const DROP: u8 = 4;
+
+// One running task. Each source has at most one, so a slow download from one
+// does not hold the others.
+#[derive(Drop)]
+pub struct Lane {
+    pub op: Op,
+    pub running: Running,
+    pub percent: i32,
+    pub progress: String,
+    sample: (i64, u64),
+    speed: u64,
+    stop: u8,
+    asked: i64,
+}
+
+// A task that ended, newest first.
+#[derive(Drop)]
+pub struct Done { pub op: Op, pub ok: bool, pub text: String }
+
 #[derive(Drop)]
 pub struct Handle {
     pub child: usize,
@@ -107,6 +131,16 @@ pub fn kill(running: &Running) {
     if state.child != 0 {
         unsafe {
             if state.gentle { g_subprocess_send_signal(state.child as P, 2); return; }
+            g_subprocess_force_exit(state.child as P);
+            g_cancellable_cancel(state.cancel as P);
+        }
+    }
+}
+
+fn end(running: &Running) {
+    let state = running.lock();
+    if state.child != 0 {
+        unsafe {
             g_subprocess_force_exit(state.child as P);
             g_cancellable_cancel(state.cancel as P);
         }
@@ -234,8 +268,10 @@ pub struct Software {
     due: i64,
     searching: Vec<Running>,
     pub queue: Vec<Op>,
-    pub current: Option<(Op, Running)>,
-    pub progress: String,
+    pub lanes: Vec<Lane>,
+    pub done: Vec<Done>,
+    // Seconds without progress before a download is started again, for tests.
+    stall: i64,
     pub removal: Option<(Entry, Result<Vec<String>, String>)>,
     // The outcome of the last finished operation.
     pub message: String,
@@ -244,13 +280,8 @@ pub struct Software {
     pub feeding: bool,
     // Stopped, interrupted or waiting to be tried again.
     pub paused: Vec<Op>,
-    pausing: bool,
     restored: bool,
     pruned: bool,
-    // Percentage of the running task, or -1.
-    pub percent: i32,
-    sample: (i64, u64),
-    speed: u64,
     pub news: HashMap<(u8, String), String>,
 }
 
@@ -259,9 +290,9 @@ impl Software {
         Self { inbox: Arc::new(Mutex::new(Vec::new())), running: Vec::new(), pending: 0, revision: 1, catalog: Vec::new(), catalog_ready: false,
             feed: Vec::new(), found: Vec::new(), installed: Vec::new(), updates: Vec::new(),
             notes: vec![String::new(), String::new(), String::new(), String::new()], user_flathub: false, system_flathub: false, checked: 0,
-            query: String::new(), due: 0, searching: Vec::new(), queue: Vec::new(), current: None, progress: String::new(), removal: None,
+            query: String::new(), due: 0, searching: Vec::new(), queue: Vec::new(), lanes: Vec::new(), done: Vec::new(), stall: std::env::var("RATTLE_STALL_SECONDS").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0), removal: None,
             message: String::new(), announce: false, feeding: false,
-            paused: Vec::new(), pausing: false, restored: false, pruned: false, percent: -1, sample: (0, 0), speed: 0, news: HashMap::new() }
+            paused: Vec::new(), restored: false, pruned: false, news: HashMap::new() }
     }
 
     pub fn loading(&self) -> bool { self.pending > 0 }
@@ -377,10 +408,8 @@ impl Software {
     }
 
     pub fn state(&self, source: u8, id: &str) -> Option<&'static str> {
-        if let Some((op, _)) = &self.current {
-            if op.entry.source == source && op.entry.id == id {
-                return Some(match op.action { INSTALL => "Installing…", UPDATE => "Updating…", REMOVE => "Removing…", _ => "Downloading…" });
-            }
+        if let Some(lane) = self.lanes.iter().find(|l| l.op.entry.source == source && l.op.entry.id == id) {
+            return Some(match lane.op.action { INSTALL => "Installing…", UPDATE => "Updating…", REMOVE => "Removing…", _ => "Downloading…" });
         }
         if self.queue.iter().any(|op| op.entry.source == source && op.entry.id == id) { return Some("Waiting…"); }
         if self.paused.iter().any(|op| op.entry.source == source && op.entry.id == id) { return Some("Paused"); }
@@ -390,6 +419,7 @@ impl Software {
     pub fn submit(&mut self, action: u8, entry: Entry, purge: bool) {
         if self.state(entry.source, &entry.id).is_some() { return; }
         self.queue.push(Op::new(action, entry, purge));
+        self.message.clear();
         self.revision += 1;
         self.advance();
         self.remember();
@@ -397,53 +427,88 @@ impl Software {
 
     fn remember(&self) {
         let mut tasks = Vec::new();
-        if let Some((op, _)) = &self.current { tasks.push(op.clone()); }
+        for lane in &self.lanes { tasks.push(lane.op.clone()); }
         for op in self.queue.iter().chain(self.paused.iter()) { tasks.push(op.clone()); }
         operation::remember(&tasks);
     }
 
+    // Start the first waiting task of every source that is free.
     fn advance(&mut self) {
-        if self.current.is_some() || self.queue.is_empty() { return; }
-        let op = self.queue.remove(0);
-        let running = handle(0);
-        running.lock().moved = unsafe { g_get_monotonic_time() };
-        let (shared, inbox, work) = (running.clone(), self.inbox.clone(), op.clone());
-        let user = self.user_flathub || !self.system_flathub;
-        self.progress.clear();
-        self.percent = -1;
-        self.sample = (0, 0);
-        self.speed = 0;
-        self.message.clear();
-        self.current = Some((op, running));
-        std::thread::spawn_detached(move || {
-            let result = operation::perform(&work, user, &shared);
-            post(&inbox, Reply::Finished(work, result));
-        });
-        self.revision += 1;
+        loop {
+            let lanes = &self.lanes;
+            let Some(index) = self.queue.iter().position(|op| !lanes.iter().any(|l| l.op.entry.source == op.entry.source)) else { return; };
+            let op = self.queue.remove(index);
+            let running = handle(0);
+            running.lock().moved = unsafe { g_get_monotonic_time() };
+            let (shared, inbox, work) = (running.clone(), self.inbox.clone(), op.clone());
+            let user = self.user_flathub || !self.system_flathub;
+            self.lanes.push(Lane { op, running, percent: -1, progress: String::new(), sample: (0, 0), speed: 0, stop: 0, asked: 0 });
+            std::thread::spawn_detached(move || {
+                let result = operation::perform(&work, user, &shared);
+                post(&inbox, Reply::Finished(work, result));
+            });
+            self.revision += 1;
+        }
     }
 
-    // Whether the running task can stop now and continue later.
-    pub fn pausable(&self) -> bool {
-        let Some((op, running)) = &self.current else { return false; };
-        if op.action == REMOVE || self.pausing { return false; }
-        let state = running.lock();
+    fn lane(&self, source: u8) -> Option<usize> { self.lanes.iter().position(|l| l.op.entry.source == source) }
+
+    // Whether a running task can stop now and continue later.
+    pub fn pausable(&self, source: u8) -> bool {
+        let Some(lane) = self.lane(source).and_then(|i| self.lanes.get(i)) else { return false; };
+        let op = &lane.op;
+        if op.action == REMOVE || lane.stop != 0 { return false; }
+        let state = lane.running.lock();
         if state.cancelled || state.fixed { return false; }
         match op.entry.source {
-            // Only once PackageKit has said that it can still stop.
+            // Only once it is known that nothing is being written.
             RPM => op.action == DOWNLOAD || state.percent >= 0 || !state.stage.is_empty(),
             SNAP => op.action == DOWNLOAD || !state.change.is_empty(),
             _ => true,
         }
     }
 
-    pub fn cancellable(&self) -> bool {
-        self.pausable() || self.current.as_ref().is_some_and(|c| c.0.action == REMOVE && (c.0.entry.source == FLATPAK || c.0.entry.source == IMAGE))
+    pub fn cancellable(&self, source: u8) -> bool {
+        self.pausable(source) || self.lane(source).and_then(|i| self.lanes.get(i)).is_some_and(|l| l.op.action == REMOVE && (source == FLATPAK || source == IMAGE))
     }
 
-    pub fn pause(&mut self) {
-        if !self.pausable() { return; }
-        self.pausing = true;
-        if let Some((_, running)) = &self.current { kill(running); }
+    fn stop_lane(&mut self, source: u8, why: u8) {
+        let Some(index) = self.lane(source) else { return; };
+        let Some(lane) = self.lanes.get_mut(index) else { return; };
+        lane.stop = why;
+        lane.asked = unsafe { g_get_monotonic_time() };
+        kill(&lane.running);
+        self.revision += 1;
+    }
+
+    pub fn pause(&mut self, source: u8) { if self.pausable(source) { self.stop_lane(source, PAUSE); } }
+
+    // Let the other waiting tasks go first.
+    pub fn later(&mut self, source: u8) { if self.pausable(source) { self.stop_lane(source, LATER); } }
+
+    pub fn cancel(&mut self, source: u8) { if self.cancellable(source) { self.stop_lane(source, DROP); } }
+
+    pub fn run_first(&mut self, index: usize) {
+        if index >= self.queue.len() { return; }
+        let op = self.queue.remove(index);
+        self.queue.insert(0, op);
+        self.revision += 1;
+        self.advance();
+        self.remember();
+    }
+
+    pub fn unqueue(&mut self, index: usize) {
+        if index >= self.queue.len() { return; }
+        let op = self.queue.remove(index);
+        forget(&op);
+        self.revision += 1;
+        self.remember();
+    }
+
+    pub fn again(&mut self, index: usize) {
+        if index >= self.done.len() || self.done.get(index).is_some_and(|d| d.ok) { return; }
+        let done = self.done.remove(index);
+        self.submit(done.op.action, done.op.entry.clone(), done.op.purge);
         self.revision += 1;
     }
 
@@ -463,13 +528,6 @@ impl Software {
         if index >= self.paused.len() { return; }
         let op = self.paused.remove(index);
         forget(&op);
-        self.revision += 1;
-        self.remember();
-    }
-
-    pub fn cancel(&mut self) {
-        self.queue.clear();
-        if self.cancellable() { if let Some((_, running)) = &self.current { kill(running); } }
         self.revision += 1;
         self.remember();
     }
@@ -552,39 +610,56 @@ impl Software {
         self.advance();
     }
 
-    // Keep the progress line of the running task current.
+    // Keep the progress of the running tasks current, and start again the ones
+    // that stopped moving.
     fn measure(&mut self, now: i64) {
-        let Some((op, running)) = &mut self.current else { return; };
-        let (watch, total, mut percent, mut stage, change, moved) = {
-            let state = running.lock();
-            (state.watch.clone(), state.total, state.percent, state.stage.clone(), state.change.clone(), state.moved)
-        };
-        if let Some(path) = watch {
-            let done = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            if self.sample.0 == 0 { self.sample = (now, done); }
-            if now - self.sample.0 >= SECOND {
-                self.speed = (done.saturating_sub(self.sample.1) as i64 * SECOND / (now - self.sample.0)) as u64;
-                if done != self.sample.1 { running.lock().moved = now; }
-                self.sample = (now, done);
+        let mut changed = false;
+        let mut stuck = Vec::new();
+        for lane in &mut self.lanes {
+            let (watch, total, mut percent, mut stage, change, moved) = {
+                let state = lane.running.lock();
+                (state.watch.clone(), state.total, state.percent, state.stage.clone(), state.change.clone(), state.moved)
+            };
+            if let Some(path) = watch {
+                let done = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if lane.sample.0 == 0 { lane.sample = (now, done); }
+                if now - lane.sample.0 >= SECOND {
+                    lane.speed = (done.saturating_sub(lane.sample.1) as i64 * SECOND / (now - lane.sample.0)) as u64;
+                    if done != lane.sample.1 { lane.running.lock().moved = now; }
+                    lane.sample = (now, done);
+                }
+                stage = if total > 0 { format!("{} of {}", disk::bytes(done), disk::bytes(total)) } else { disk::bytes(done) };
+                if total > 0 { percent = (done.min(total) * 100 / total) as i32; }
+                if lane.speed > 0 {
+                    stage.push_str(&format!("  ·  {}/s", disk::bytes(lane.speed)));
+                    let seconds = total.saturating_sub(done) / lane.speed;
+                    if total > 0 { stage.push_str(&format!("  ·  {:02}:{:02} left", seconds / 60, seconds % 60)); }
+                }
             }
-            stage = if total > 0 { format!("{} of {}", disk::bytes(done), disk::bytes(total)) } else { disk::bytes(done) };
-            if total > 0 { percent = (done.min(total) * 100 / total) as i32; }
-            if self.speed > 0 {
-                stage.push_str(&format!("  ·  {}/s", disk::bytes(self.speed)));
-                let seconds = total.saturating_sub(done) / self.speed;
-                if total > 0 { stage.push_str(&format!("  ·  {:02}:{:02} left", seconds / 60, seconds % 60)); }
+            let quiet = if moved == 0 { 0 } else { now - moved };
+            // curl gives up on its own and snapd retries by itself. Reading a
+            // repository may rightly take long.
+            let limit = match lane.op.entry.source {
+                FLATPAK => 240,
+                RPM => if stage.starts_with("Reading") { 600 } else { 240 },
+                _ => 0,
+            };
+            let limit = if limit > 0 && self.stall > 0 { self.stall } else { limit };
+            if lane.stop == 0 && limit > 0 && quiet > limit * SECOND && lane.op.action != REMOVE { stuck.push(lane.op.entry.source); }
+            if quiet > 60 * SECOND {
+                if !stage.is_empty() { stage.push_str("  ·  "); }
+                stage.push_str(&format!("No progress for {} min", quiet / (60 * SECOND)));
+            }
+            if lane.stop != 0 && now - lane.asked > 20 * SECOND { end(&lane.running); }
+            lane.percent = percent;
+            lane.progress = stage;
+            if change != lane.op.change && !change.is_empty() {
+                lane.op.change = change;
+                changed = true;
             }
         }
-        if moved != 0 && now - moved > 120 * SECOND {
-            if !stage.is_empty() { stage.push_str("  ·  "); }
-            stage.push_str(&format!("No progress for {} min", (now - moved) / (60 * SECOND)));
-        }
-        self.percent = percent;
-        self.progress = stage;
-        if change != op.change && !change.is_empty() {
-            op.change = change;
-            self.remember();
-        }
+        for source in stuck { if self.pausable(source) { self.stop_lane(source, STALLED); } }
+        if changed { self.remember(); }
     }
 
     // After a lost connection, go again once the network is back.
@@ -603,19 +678,26 @@ impl Software {
     }
 
     fn finished(&mut self, mut op: Op, result: Result<String, String>) {
-        let stopped = self.current.as_ref().is_some_and(|c| c.1.lock().cancelled);
-        if let Some((now_running, _)) = &self.current { op.change = now_running.change.clone(); }
-        let paused = self.pausing && result.is_err();
-        self.pausing = false;
-        self.current = None;
-        self.progress.clear();
-        self.percent = -1;
+        let Some(index) = self.lane(op.entry.source) else { return; };
+        let lane = self.lanes.remove(index);
+        let stopped = lane.running.lock().cancelled;
+        op.change = lane.running.lock().change.clone();
         let what = match op.action { INSTALL => "installed", UPDATE => "updated", REMOVE => "removed", _ => "downloaded" };
-        if paused {
+        if result.is_err() && matches!(lane.stop, PAUSE | STALLED | LATER) {
             // An aborted snapd change cannot be continued.
             op.change.clear();
-            op.why = "Paused.".to_string();
-            self.paused.push(op);
+            if lane.stop == STALLED { op.tries += 1; }
+            if lane.stop == PAUSE {
+                op.why = "Paused.".to_string();
+                self.paused.push(op);
+            } else if op.tries < 3 {
+                if lane.stop == STALLED { self.message = format!("{} made no progress and will be tried again.", op.entry.name); }
+                self.queue.push(op);
+            } else {
+                self.message.clear();
+                op.why = "No progress three times. Check the connection, then resume.".to_string();
+                self.paused.push(op);
+            }
             self.remember();
             return;
         }
@@ -630,19 +712,23 @@ impl Software {
                 return;
             }
         }
-        self.message = match result {
-            Ok(extra) => if extra.is_empty() { format!("{} {}.", op.entry.name, what) } else { format!("{} {}. {}", op.entry.name, what, extra) },
+        let (ok, text) = match result {
+            Ok(extra) => (true, if extra.is_empty() { format!("{} {}.", op.entry.name, what) } else { format!("{} {}. {}", op.entry.name, what, extra) }),
             Err(error) => {
                 if stopped { forget(&op); }
-                format!("{} was not {}.\n{}", op.entry.name, what, error)
+                (false, format!("{} was not {}.\n{}", op.entry.name, what, error))
             }
         };
+        self.message = text.clone();
         self.announce = true;
+        let (source, id, action) = (op.entry.source, op.entry.id.clone(), op.action);
+        self.done.insert(0, Done { op, ok, text });
+        self.done.truncate(20);
         self.remember();
-        if op.action != DOWNLOAD {
-            self.updates.retain(|u| u.0 != op.entry.source || u.1 != op.entry.id);
-            self.news.remove(&(op.entry.source, op.entry.id.clone()));
-            self.reload(op.entry.source, false);
+        if action != DOWNLOAD {
+            self.updates.retain(|u| u.0 != source || u.1 != id);
+            self.news.remove(&(source, id));
+            self.reload(source, false);
         }
     }
 

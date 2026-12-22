@@ -168,6 +168,8 @@ Right-click a removable volume to **Rename volume**, **Format volume**, **Unmoun
 
 **Discover** lists the catalogs by category, **Installed** and **Updates** list what is on the computer. A row opens its description. Removing an RPM first lists the installed packages that depend on it, and protected system packages are refused. There is no whole system update.
 
+**Tasks** lists what is running, waiting, paused and finished. Each source runs its own task, so a slow RPM download does not hold Flathub or AppImage. RPM updates still go one at a time because PackageKit holds one lock. A waiting task can be run first or removed, and a finished failure can be tried again. A Flathub or RPM download that makes no progress for four minutes is stopped and put at the back of the queue, and after three times it is paused. Nothing is interrupted while packages are being written.
+
 A running task shows its percentage, speed and time left as far as its tool reports them: Flatpak writes them out, PackageKit and snapd publish them, and for AppImages the program measures them. `dnf5 download` and `snap download` show only that they are working.
 
 - **Pause** stops a task and **Resume** continues it. An AppImage continues from the last byte, and Flatpak reuses what it already fetched until the computer restarts. A paused snap change is aborted and starts again. An RPM can be paused only while PackageKit says it can stop, not while packages are being written.
@@ -198,7 +200,7 @@ To exercise the GUI, run `./test-previews.sh` after building. It uses Xvfb, xdot
 
 Run `./test-devices.sh` to check the removable device menu, UDisks calls and safety checks on a synthetic disk. This test uses Bubblewrap, a private D-Bus service, Python with PyGObject, GIO development headers, Xvfb and xdotool.
 
-Each further script covers one area: `test-loading.sh`, `test-tabs.sh`, `test-transfer.sh`, `test-undo.sh`, `test-preview-pane.sh`, `test-archives.sh`, `test-archive-ui.sh`, `test-search.sh`, `test-search-ui.sh`, `test-rename.sh`, `test-properties.sh`, `test-software.sh`, `test-software-tasks.sh` and `test-integration.sh`. `ENTRY=check_software ./build.sh` checks the catalog readers and download safety rules. The Software tests use stand-in package tools, so nothing is installed or downloaded. `test-latency.sh` measures how fast large folders appear. They use temporary homes, private X servers and test programs only.
+Each further script covers one area: `test-loading.sh`, `test-tabs.sh`, `test-transfer.sh`, `test-undo.sh`, `test-preview-pane.sh`, `test-archives.sh`, `test-archive-ui.sh`, `test-search.sh`, `test-search-ui.sh`, `test-rename.sh`, `test-properties.sh`, `test-software.sh`, `test-software-tasks.sh`, `test-software-queue.sh` and `test-integration.sh`. `ENTRY=check_software ./build.sh` checks the catalog readers and download safety rules. The Software tests use stand-in package tools, so nothing is installed or downloaded. `test-latency.sh` measures how fast large folders appear. They use temporary homes, private X servers and test programs only.
 
 Run `./test-places.sh` to check pinning, reordering, removal and hidden results. Run `./test-desktop.sh` to exercise drag and drop, private Trash, a simulated mounted share, path completion and search in a temporary Xvfb session. Run `./benchmark.sh` to time nested name search and the copy and rename of a 128 MiB synthetic file. The benchmark compares the copies and cleans up its temporary folder. Set `TMPDIR` to test a particular filesystem.
 
