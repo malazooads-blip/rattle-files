@@ -224,6 +224,7 @@ impl App {
     }
 
     fn finish_task(&mut self, task: Task) {
+        crate::sizes::again(&self.sizes);
         if let Some(row) = &task.row { unsafe { gtk_widget_destroy(row.line); } }
         let elapsed = if task.running { (unsafe { g_get_monotonic_time() }) - task.started } else { 0 };
         let plan = task.job.lock().archive.take();

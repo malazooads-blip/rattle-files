@@ -15,6 +15,7 @@ export GDK_BACKEND=x11 GTK_THEME=Adwaita GDK_SCALE=1 G_DEBUG=fatal-criticals
 export GSETTINGS_BACKEND=memory GIO_USE_VFS=local NO_AT_BRIDGE=1 LANG=C.UTF-8
 mkdir -p "$temp"/{Desktop,Documents,Music,Downloads,Pictures,Videos,Incoming,Sample/Archive,Sample/Basket}
 mkdir -m 700 "$temp/run" "$temp/config"
+mkdir -p "$XDG_CONFIG_HOME/rattle-files"; printf 'sort=0\ndescending=0\n' >"$XDG_CONFIG_HOME/rattle-files/appearance.conf"  # rows are clicked by position
 mkdir -p "$temp/run/gvfs/smb-share:server=demo,share=Photos"
 printf 'XDG_DESKTOP_DIR="$HOME/Desktop"\n' >"$temp/config/user-dirs.dirs"
 printf 'first' >"$temp/Sample/One.txt"

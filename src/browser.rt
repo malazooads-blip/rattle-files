@@ -2,7 +2,7 @@
 //! those entries. Filtering never changes the identity of a selected file.
 //! Folders are read by the loader. This module applies its results in short
 //! steps and drops anything that belongs to a location the user has left.
-use crate::{App, Item, disk, loader};
+use crate::{App, Item, disk, loader, sizes};
 use crate::disk::{z, display};
 use crate::ffi::*;
 use crate::ui::*;
@@ -469,6 +469,7 @@ impl App {
             let target = self.chosen();
             if target.len() == 1 && crate::media::supported(&target[0]) { self.open(&target[0]); }
         }
+        if self.v.sort == 1 && self.fill_sizes() { self.reorder(); }
     }
 
     // A refreshed listing. An unchanged one leaves the view entirely alone.
@@ -500,6 +501,31 @@ impl App {
         }
         self.status();
         self.error("Could not open folder", &format!("{}\n{}", display(&load.requested), message));
+    }
+
+    // Counted folders redraw as they arrive. A list ordered by size moves
+    // once, when the last one is in.
+    pub fn poll_sizes(&mut self) {
+        let (fresh, done) = sizes::news(&self.sizes);
+        if !fresh { return; }
+        self.each_view(|app| {
+            unsafe { gtk_widget_queue_draw(app.v.w.rows); }
+            if done && app.v.sort == 1 && app.v.load.is_none() && app.v.sorting.is_none() && !app.drag.active() && app.fill_sizes() { app.reorder(); }
+        });
+    }
+
+    pub fn fill_sizes(&mut self) -> bool {
+        let mut changed = false;
+        for slot in &mut self.v.files {
+            if !slot.dir { continue; }
+            let Some(total) = sizes::total(&self.sizes, &slot.path) else { continue; };
+            if slot.folder == total { continue; }
+            let mut copy = (**slot).clone();
+            copy.folder = total;
+            *slot = Arc::new(copy);
+            changed = true;
+        }
+        changed
     }
 
     // Change the order. Sort small lists at once and large ones on a worker.
@@ -548,6 +574,7 @@ impl App {
     // Make a readable folder current and clear the previous listing.
     fn commit(&mut self, folder: PathBuf, how: usize) {
         if folder != self.v.cwd {
+            sizes::leave(&self.sizes);
             if self.v.cwd.parent() == Some(folder.as_path()) {
                 let child = self.v.cwd.clone();
                 if let Some(load) = &mut self.v.load {

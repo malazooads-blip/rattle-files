@@ -7,6 +7,7 @@ mod transfer;
 mod archive;
 mod bulk;
 mod tally;
+mod sizes;
 mod tasks;
 mod packing;
 mod filters;
@@ -53,6 +54,7 @@ struct App {
     ui: Ui,
     settings: settings::Settings,
     activity: activity::Activity,
+    sizes: sizes::Sizes,
     devices: devices::Devices,
     details_panel: metadata::Panel,
     preview: preview::Preview,
@@ -143,7 +145,7 @@ extern "C" fn delete_release(_w: P, e: P, data: P) -> i32 {
     0
 }
 extern "C" fn previews(data: P) -> i32 {
-    dispatch(data, |app| { app.close_requested(); app.drag_scroll(); app.poll_loads(false); app.warm_icons(); app.poll_preview(); app.each_view(|app| { app.poll_search(); app.restore_anchor(); app.thumbnails(); }); 1 });
+    dispatch(data, |app| { app.close_requested(); app.drag_scroll(); app.poll_loads(false); app.poll_sizes(); app.warm_icons(); app.poll_preview(); app.each_view(|app| { app.poll_search(); app.restore_anchor(); app.thumbnails(); }); 1 });
     1
 }
 extern "C" fn tick(data: P) -> i32 {
@@ -175,12 +177,13 @@ fn main() -> u8 {
         let widgets = build(data, &home, &settings);
         let win = widgets.win;
         let icons = thumbnails::Icons::new();
-        let first = view::create(1, data, &home, &settings, icons);
+        let sizes = sizes::new();
+        let first = view::create(1, data, &home, &settings, icons, &sizes);
         first.apply_columns(&settings.columns);
         let outer = first.w.outer;
         let explicit = std::env::args_os().nth(1).is_some();
         let mut app = App {
-            ui: widgets, settings, devices: devices::Devices::new(), details_panel: metadata::Panel::new(), preview: preview::Preview::new(), activity: activity::Activity::new(),
+            ui: widgets, settings, sizes, devices: devices::Devices::new(), details_panel: metadata::Panel::new(), preview: preview::Preview::new(), activity: activity::Activity::new(),
             viewer: None, drag: drag::Drag::new(), choices: complete::Choices::new(), connection: None, icons, data, home,
             v: first, rest: Vec::new(), tabs: Vec::new(), tab: 0, closed: Vec::new(), background: false, next_id: 1,
             session_dirty: false, owns_session: !explicit, column_drag: None, closing: Vec::new(),

@@ -66,6 +66,7 @@ impl App {
                 if let Some(dir) = path { self.browse(&dir, id); }
             }
             REFRESH => {
+                crate::sizes::again(&self.sizes);
                 let paths = self.paths();
                 self.refresh(&paths);
             }
@@ -242,6 +243,10 @@ impl App {
                     let field = (id - SORT) as i32;
                     self.v.descending = if field == self.v.sort { !self.v.descending } else { field == 3 };
                     self.v.sort = field;
+                    self.settings.sort = field;
+                    self.settings.descending = self.v.descending;
+                    self.persist();
+                    if field == 1 { self.fill_sizes(); }
                     self.reorder();
                 }
             }

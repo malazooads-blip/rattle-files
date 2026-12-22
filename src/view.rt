@@ -5,6 +5,7 @@
 //! they are drawn. Large folders therefore cost no text formatting up front,
 //! and a new order needs no new model. Entries are always addressed by their
 //! file identity outside a single drawing pass.
+use crate::sizes;
 use crate::{App, Item, browser, disk, dispatch, loader, network, search, thumbnails, zoom};
 use crate::disk::{z, clean, display};
 use crate::ffi::*;
@@ -88,6 +89,7 @@ pub struct View {
     pub hidden: bool,
     pub sort: i32,
     pub descending: bool,
+    pub sizes: sizes::Sizes,
     pub last_change: (i64, i64),
     pub search: search::Search,
     pub scan: Option<network::Scan>,
@@ -113,7 +115,7 @@ pub unsafe fn owner(w: P) -> usize {
     unsafe { g_object_get_data(w, c"rattle-view".as_ptr()) as usize }
 }
 
-pub fn create(id: usize, data: P, home: &Path, settings: &Settings, icons: *mut thumbnails::Icons) -> Box<View> {
+pub fn create(id: usize, data: P, home: &Path, settings: &Settings, icons: *mut thumbnails::Icons, sizes: &sizes::Sizes) -> Box<View> {
     unsafe {
         let mut view = Box::new(View {
             id, w: Widgets {
@@ -123,7 +125,7 @@ pub fn create(id: usize, data: P, home: &Path, settings: &Settings, icons: *mut 
             },
             cwd: home.to_path_buf(), past: Vec::new(), future: Vec::new(),
             files: Vec::new(), visible: Vec::new(), totals: Totals::new(), filter: String::new(),
-            grid: settings.grid, hidden: false, sort: 0, descending: false, last_change: (0, 0),
+            grid: settings.grid, hidden: false, sort: settings.sort, descending: settings.descending, sizes: sizes.clone(), last_change: (0, 0),
             search: search::Search::new(), scan: None, load: None, sorting: None,
             thumbs: thumbnails::Thumbnails::new(icons), zoom: zoom::Zoom::new(),
             bar: 0, fresh: true, heading: None, store: nil(), count: 0, added: false,
@@ -321,11 +323,16 @@ extern "C" fn tile_cell(_layout: P, cell: P, model: P, iter: P, data: P) {
 }
 extern "C" fn size_cell(_layout: P, cell: P, model: P, iter: P, data: P) {
     unsafe {
-        let item = entry(model, iter, data).and_then(|(view, row)| view.item(row));
-        write(cell, &match item {
-            Some(item) if !item.dir && item.valid => disk::bytes(item.size),
-            _ => "—".to_string(),
-        });
+        let value = match entry(model, iter, data) {
+            Some((view, row)) => match view.item(row) {
+                Some(item) if !item.dir && item.valid => disk::bytes(item.size),
+                Some(item) if item.valid && !item.link && item.path.is_absolute() =>
+                    sizes::label(&view.sizes, &item.path, item.modified.wrapping_mul(1000000000).wrapping_add(item.modified_ns)),
+                _ => "—".to_string(),
+            },
+            None => "—".to_string(),
+        };
+        write(cell, &value);
     }
 }
 extern "C" fn kind_cell(_layout: P, cell: P, model: P, iter: P, data: P) {

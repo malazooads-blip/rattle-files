@@ -44,6 +44,9 @@ pub struct Settings {
     pub insights: bool,
     pub session: bool,
     pub columns: [Column; 4],
+    // The last chosen column and direction. Newest first until then.
+    pub sort: i32,
+    pub descending: bool,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -55,7 +58,7 @@ pub fn config_dir() -> PathBuf {
 
 impl Settings {
     pub fn defaults() -> Self {
-        Self { scheme: 0, accent: 0, density: 1, grid: false, previews: true, sidebar: true, insights: true, session: false, columns: COLUMNS }
+        Self { scheme: 0, accent: 0, density: 1, grid: false, previews: true, sidebar: true, insights: true, session: false, columns: COLUMNS, sort: 3, descending: true }
     }
 
     pub fn load() -> Self {
@@ -77,6 +80,8 @@ impl Settings {
                         "sidebar" => s.sidebar = value == 1,
                         "insights" => s.insights = value == 1,
                         "session" => s.session = value == 1,
+                        "sort" if value >= 0 && value <= 3 => s.sort = value,
+                        "descending" => s.descending = value == 1,
                         _ => (),
                     }
                 }
@@ -87,9 +92,9 @@ impl Settings {
 
     pub fn save(&self) -> Result<(), String> {
         let columns: Vec<String> = self.columns.iter().map(|c| format!("{}:{}:{}", c.id, c.width, c.shown as i32)).collect();
-        let text = format!("theme={}\naccent={}\ndensity={}\ngrid={}\npreviews={}\nsidebar={}\ninsights={}\nsession={}\ncolumns={}\n",
+        let text = format!("theme={}\naccent={}\ndensity={}\ngrid={}\npreviews={}\nsidebar={}\ninsights={}\nsession={}\ncolumns={}\nsort={}\ndescending={}\n",
             self.scheme, self.accent, self.density, self.grid as i32, self.previews as i32, self.sidebar as i32, self.insights as i32,
-            self.session as i32, columns.join(","));
+            self.session as i32, columns.join(","), self.sort, self.descending as i32);
         let dir = config_dir();
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = disk::path_z(&dir.join("appearance.conf"));
@@ -149,6 +154,7 @@ impl App {
                     previews: gtk_toggle_button_get_active(previews) != 0, sidebar: gtk_toggle_button_get_active(sidebar) != 0,
                     insights: gtk_toggle_button_get_active(insights) != 0,
                     session: gtk_toggle_button_get_active(session) != 0, columns: s.columns,
+                    sort: s.sort, descending: s.descending,
                 };
             } else if result == 1 { self.settings = Settings::defaults(); }
             gtk_widget_destroy(dialog);
@@ -160,6 +166,11 @@ impl App {
                     app.v.apply_columns(&app.settings.columns);
                     app.v.fresh = true;
                     app.render(&paths);
+                    if result == 1 {
+                        app.v.sort = app.settings.sort;
+                        app.v.descending = app.settings.descending;
+                        app.reorder();
+                    }
                 });
                 self.persist();
                 self.save_session();

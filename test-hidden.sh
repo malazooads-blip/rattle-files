@@ -4,6 +4,7 @@ b=$(realpath "${1:-$(dirname "$0")/RattleFiles}")
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 export HOME="$t" XDG_CONFIG_HOME="$t/config" XDG_DATA_HOME="$t/data" XDG_CACHE_HOME="$t/cache" XDG_RUNTIME_DIR="$t/run" GDK_BACKEND=x11 GTK_THEME=Adwaita GDK_SCALE=1 G_DEBUG=fatal-criticals GSETTINGS_BACKEND=memory GIO_USE_VFS=local NO_AT_BRIDGE=1 LANG=C.UTF-8
+mkdir -p "$XDG_CONFIG_HOME/rattle-files"; printf 'sort=0\ndescending=0\n' >"$XDG_CONFIG_HOME/rattle-files/appearance.conf"  # rows are clicked by position
 mkdir -m 700 "$t/run" "$t/Sample" "$t/Sample/.hidden" "$t/Sample/Normal"
 magick -size 60x60 xc:red "$t/Sample/.photo.png"
 cp "$t/Sample/.photo.png" "$t/Sample/photo.png"

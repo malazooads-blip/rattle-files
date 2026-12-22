@@ -3,7 +3,7 @@
 source "$(dirname "$0")/tests/gui.sh"
 mkdir -p "$temp/Work/مجلد"; for i in 1 2 3; do echo "text $i" >"$temp/Work/ملف $i.txt"; done
 for theme in 1 2; do
-echo "theme=$theme" >"$temp/config/rattle-files/appearance.conf"
+echo "theme=$theme" >>"$temp/config/rattle-files/appearance.conf"
 THEME=$theme LIMIT=120 session <<'TEST'
 shot() { [[ -z ${SHOTS:-} ]] || import -window root "$SHOTS/$THEME-$1.png"; }
 # A dialog must fit on a small screen and close without side effects.

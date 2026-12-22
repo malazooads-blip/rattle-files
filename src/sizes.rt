@@ -1,0 +1,155 @@
+//! Folder sizes for the list. One low priority thread counts the folders that
+//! are on screen, one after another. Links and mounted folders are not entered.
+use crate::disk;
+use crate::ffi::{g_get_monotonic_time, nice};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+// A count is repeated after this long, when the folder itself changed, or
+// after a refresh or a file operation.
+const MAX_AGE: i64 = 300000000;
+const UNKNOWN: u64 = u64::MAX;
+
+#[derive(Clone, Copy)]
+struct Known { total: u64, changed: i64, round: u64, at: i64 }
+
+#[derive(Drop)]
+pub struct State {
+    known: HashMap<PathBuf, Known>,
+    queue: Vec<(PathBuf, i64)>,
+    waiting: HashSet<PathBuf>,
+    round: u64,
+    // Raised to abandon the walk under way.
+    left: u64,
+    running: bool,
+    fresh: bool,
+}
+
+pub type Sizes = Arc<Mutex<State>>;
+
+pub fn new() -> Sizes {
+    Arc::new(Mutex::new(State { known: HashMap::new(), queue: Vec::new(), waiting: HashSet::new(), round: 0, left: 0, running: false, fresh: false }))
+}
+
+// The text for one row. An older count stays visible while it is repeated.
+pub fn label(sizes: &Sizes, path: &Path, changed: i64) -> String {
+    let mut s = sizes.lock();
+    let known = match s.known.get(path) { Some(k) => Some(*k), None => None };
+    let now = unsafe { g_get_monotonic_time() };
+    let current = match known { Some(k) => k.changed == changed && k.round == s.round && now - k.at < MAX_AGE, None => false };
+    if !current && !s.waiting.contains(path) {
+        s.waiting.insert(path.to_path_buf());
+        s.queue.push((path.to_path_buf(), changed));
+        if !s.running {
+            s.running = true;
+            let shared = sizes.clone();
+            std::thread::spawn_detached(move || work(shared));
+        }
+    }
+    match known {
+        Some(k) if k.total == UNKNOWN => "—".to_string(),
+        Some(k) => disk::bytes(k.total),
+        None => "…".to_string(),
+    }
+}
+
+pub fn total(sizes: &Sizes, path: &Path) -> Option<u64> {
+    match sizes.lock().known.get(path) { Some(k) if k.total != UNKNOWN => Some(k.total), _ => None }
+}
+
+// Count again on the next drawing.
+pub fn again(sizes: &Sizes) {
+    let mut s = sizes.lock();
+    s.round += 1;
+    s.fresh = true;
+}
+
+// The user moved on. Rows that are still shown ask again when redrawn.
+pub fn leave(sizes: &Sizes) {
+    let mut s = sizes.lock();
+    s.queue.clear();
+    s.waiting.clear();
+    s.left += 1;
+    s.fresh = true;
+}
+
+// Whether rows need drawing and whether every requested count is done.
+pub fn news(sizes: &Sizes) -> (bool, bool) {
+    let mut s = sizes.lock();
+    let fresh = s.fresh;
+    s.fresh = false;
+    (fresh, s.waiting.is_empty())
+}
+
+// Mount points, and whether counting on that file system is wanted.
+fn mounts() -> Vec<(PathBuf, bool)> {
+    let text = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let mut list = Vec::new();
+    for line in text.lines() {
+        let Some((head, tail)) = line.split_once(" - ") else { continue; };
+        let Some(point) = head.split(' ').nth(4) else { continue; };
+        let point = point.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\");
+        let kind = tail.split(' ').next().unwrap_or("");
+        let away = matches!(kind, "proc" | "sysfs" | "devtmpfs" | "nfs" | "nfs4" | "cifs" | "smb3" | "9p" | "ceph" | "autofs") || kind.starts_with("fuse.");
+        list.push((PathBuf::from(point), !away));
+    }
+    list
+}
+
+fn count(root: &Path, points: &HashSet<PathBuf>, sizes: &Sizes, left: u64) -> Option<u64> {
+    let mut total = 0u64;
+    let mut twins: HashSet<(u64, u64)> = HashSet::new();
+    let mut stack: Vec<PathBuf> = Vec::new();
+    let mut steps = 0usize;
+    let Ok(first) = fs::read_dir(root) else { return Some(UNKNOWN); };
+    let mut entries = first;
+    loop {
+        for entry in entries.flatten() {
+            steps += 1;
+            if steps % 1024 == 0 && sizes.lock().left != left { return None; }
+            let Ok(kind) = entry.file_type() else { continue; };
+            if kind.is_dir() {
+                let inner = entry.path();
+                if !points.contains(&inner) { stack.push(inner); }
+            } else if kind.is_file() {
+                let Ok(m) = entry.metadata() else { continue; };
+                if m.nlink() > 1 && !twins.insert((m.dev(), m.ino())) { continue; }
+                total = total.saturating_add(m.len());
+            }
+        }
+        loop {
+            let Some(folder) = stack.pop() else { return Some(total); };
+            if let Ok(next) = fs::read_dir(&folder) { entries = next; break; }
+        }
+    }
+}
+
+fn work(sizes: Sizes) {
+    // Linux gives each thread its own priority. Everything else comes first.
+    unsafe { nice(19); }
+    let list = mounts();
+    let points: HashSet<PathBuf> = list.iter().map(|m| m.0.clone()).collect();
+    loop {
+        let (path, changed, round, left) = {
+            let mut s = sizes.lock();
+            if s.queue.is_empty() { s.running = false; return; }
+            let (path, changed) = s.queue.remove(0);
+            (path, changed, s.round, s.left)
+        };
+        let mut local = true;
+        let mut longest = 0;
+        for (point, wanted) in &list {
+            let length = point.as_os_str().len();
+            if length >= longest && path.starts_with(point) { longest = length; local = *wanted; }
+        }
+        let total = if local { count(&path, &points, &sizes, left) } else { Some(UNKNOWN) };
+        let Some(total) = total else { continue; };
+        let mut s = sizes.lock();
+        s.waiting.remove(&path);
+        s.known.insert(path, Known { total, changed, round, at: unsafe { g_get_monotonic_time() } });
+        s.fresh = true;
+    }
+}

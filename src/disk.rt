@@ -23,6 +23,8 @@ pub struct Item {
     pub dir: bool,
     pub link: bool,
     pub size: u64,
+    // Counted contents of a folder, filled in only for ordering by size.
+    pub folder: u64,
     pub modified: i64,
     pub modified_ns: i64,
     pub valid: bool,
@@ -146,7 +148,7 @@ pub fn inspect(path: PathBuf) -> Item {
         Err(_) => (false, false, false, 0, 0, 0, false, (0, 0)),
     };
     let (kind, icon) = category(&path, dir, link, regular);
-    Item { original: None, deleted: 0, path, name, folded, sort_key, kind, icon, dir, link, size, modified, modified_ns, valid, identity }
+    Item { original: None, deleted: 0, path, name, folded, sort_key, kind, icon, dir, link, size, folder: 0, modified, modified_ns, valid, identity }
 }
 
 pub fn remote_item(path: PathBuf, name: String, ty: i32, size: u64, modified: i64) -> Item {
@@ -155,7 +157,7 @@ pub fn remote_item(path: PathBuf, name: String, ty: i32, size: u64, modified: i6
     let (kind, icon) = category(&PathBuf::from(&name), dir, link, ty == 1);
     let folded = name.to_lowercase();
     let sort_key = key_for(&folded);
-    Item { path, name, folded, sort_key, kind, icon, dir, link, size, modified, modified_ns: 0,
+    Item { path, name, folded, sort_key, kind, icon, dir, link, size, folder: 0, modified, modified_ns: 0,
         original: None, deleted: 0, valid: ty == 1 || dir, identity: (0, 0) }
 }
 
@@ -175,6 +177,7 @@ pub fn read(folder: &Path, hidden: bool) -> Result<Vec<Item>, String> {
 pub fn compare(a: &Item, b: &Item, field: i32, reverse: bool) -> Ordering {
     if a.dir != b.dir { return b.dir.cmp(&a.dir); }
     let order = match field {
+        1 if a.dir => a.folder.cmp(&b.folder),
         1 => a.size.cmp(&b.size),
         2 => a.kind.cmp(b.kind),
         3 if a.original.is_some() => a.deleted.cmp(&b.deleted),

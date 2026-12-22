@@ -6,7 +6,7 @@ for f in a b c; do echo "$f" >"$temp/One/$f.txt"; done
 echo x >"$temp/Two/x.txt"; echo '٣' >"$temp/Three/ملف.txt"; touch "$temp/Three/.dim"
 mkdir -p "$temp/Deep"
 (cd "$temp/Deep"; for i in {1..40}; do mkdir -p "$i"/{a,b,c}/{d,e,f}; done; for i in {1..40}; do touch "$i"/{a,b,c}/{d,e,f}/needle-{1..40}.txt; done)
-printf 'session=1\n' >"$temp/config/rattle-files/appearance.conf"
+printf 'session=1\n' >>"$temp/config/rattle-files/appearance.conf"
 LIMIT=150 session <<'TEST'
 settings="$XDG_CONFIG_HOME/rattle-files/appearance.conf"
 start

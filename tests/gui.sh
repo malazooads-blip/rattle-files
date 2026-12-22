@@ -17,6 +17,7 @@ export GSETTINGS_BACKEND=memory GIO_USE_VFS=local NO_AT_BRIDGE=1 LANG=C.UTF-8
 mkdir -p "$temp"/{Desktop,Documents,Music,Downloads,Pictures,Videos,config}
 mkdir -m 700 "$temp/run"
 mkdir -p "$temp/config/rattle-files"
+printf 'sort=0\ndescending=0\n' >"$temp/config/rattle-files/appearance.conf"
 
 session() {
     { sed -n '/^# --- inside ---$/,$p' "$LIB"; cat; } >"$temp/session.sh"

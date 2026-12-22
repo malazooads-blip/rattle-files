@@ -136,7 +136,7 @@ impl App {
 
     fn fresh_view(&mut self) -> Box<View> {
         self.next_id += 1;
-        let v = view::create(self.next_id, self.data, &self.home, &self.settings, self.icons);
+        let v = view::create(self.next_id, self.data, &self.home, &self.settings, self.icons, &self.sizes);
         v.apply_columns(&self.settings.columns);
         v
     }

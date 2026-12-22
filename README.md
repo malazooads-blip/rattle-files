@@ -84,7 +84,7 @@ Select several items and press **F2**. The dialog replaces literal text or a reg
 
 ## Browse and organize
 
-Pass a folder or a media file on the command line, or double-click to open it. Click column headers to sort. Ctrl and Shift select multiple items. To duplicate a file, copy and paste it into the same folder.
+Pass a folder or a media file on the command line, or double-click to open it. Lists start with the newest items first, folders before files. Click column headers to sort; the chosen column and direction are remembered. Folders show the total size of the files inside them, counted by one low priority background thread that does not follow links or enter mounted file systems. Ctrl and Shift select multiple items. To duplicate a file, copy and paste it into the same folder.
 
 | Shortcut | Action |
 | --- | --- |
