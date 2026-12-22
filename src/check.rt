@@ -30,6 +30,12 @@ fn transfer(input: &Path, base: &Path, op: Operation, ok: bool) {
 
 #[unconfined]
 fn main() {
+    // test.sh uses UTC so these timestamps are independent of the host zone.
+    for (seconds, expected) in [(0, "12:00 AM"), (10440, "02:54 AM"), (43200, "12:00 PM"),
+                                (55860, "03:31 PM"), (86399, "11:59 PM")] {
+        assert!(date(seconds).ends_with(expected));
+    }
+    println!("12-hour file timestamps passed");
     assert!(network::valid("smb://nas/share"));
     assert!(network::valid("sftp://name@server/home"));
     assert!(!network::valid("sftp://name:secret@server/home"));

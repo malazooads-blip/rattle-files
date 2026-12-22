@@ -72,7 +72,14 @@ pub fn date(seconds: i64) -> String {
     unsafe {
         let local = g_date_time_new_from_unix_local(seconds);
         if local.is_null() { return "—".to_string(); }
-        let stamp = g_date_time_format(local, c"%b %e, %Y   %H:%M".as_ptr());
+        // %p can be empty or translated. The left-to-right mark keeps the
+        // clock and its suffix together after an Arabic month name.
+        let pattern = if g_date_time_get_hour(local) < 12 {
+            c"%b %e, %Y   \u{200e}%I:%M AM"
+        } else {
+            c"%b %e, %Y   \u{200e}%I:%M PM"
+        };
+        let stamp = g_date_time_format(local, pattern.as_ptr());
         let result = text(stamp as S);
         g_free(stamp);
         g_date_time_unref(local);

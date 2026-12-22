@@ -316,7 +316,8 @@ unsafe fn table(data: P, art: P) -> (P, P, Vec<P>, P) {
             }
             let cell = gtk_cell_renderer_text_new();
             gtk_cell_renderer_set_padding(cell, if index == 0 { 0 } else { 7 }, 6);
-            set_int(cell, c"ellipsize".as_ptr(), 3, nil());
+            // Let localized timestamps request enough width for AM/PM.
+            if index != 3 { set_int(cell, c"ellipsize".as_ptr(), 3, nil()); }
             gtk_tree_view_column_pack_start(col, cell, 1);
             gtk_tree_view_column_add_attribute(col, cell, c"text".as_ptr(), index as i32 + 1);
             gtk_tree_view_append_column(rows, col);

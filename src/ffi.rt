@@ -12,6 +12,7 @@ pub struct GError {
 unsafe extern "C" {
     pub fn g_free(p: P);
     pub fn g_date_time_new_from_unix_local(stamp: i64) -> P;
+    pub fn g_date_time_get_hour(time: P) -> i32;
     pub fn g_date_time_format(time: P, pattern: S) -> P;
     pub fn g_date_time_unref(time: P);
     pub fn g_utf8_collate_key_for_filename(name: S, len: isize) -> P;
