@@ -85,6 +85,9 @@ const STYLE: &str = r#"
 .rf { font-family: "Noto Sans", "DejaVu Sans", sans-serif; font-size: 10.5pt; }
 .rf .side, .rf .side scrolledwindow, .rf .side viewport { background: @side; }
 .rf .side { border-right: 1px solid @line; }
+.rf .preview, .rf .side .preview, .rf .side .preview viewport { background: @paper; }
+.rf .preview { border: 1px solid @line; }
+.rf .preview textview, .rf .preview textview text { background: @paper; color: @ink; font-size: 11px; }
 .rf .brand { font-size: 13pt; font-weight: 700; letter-spacing: -0.3px; }
 .rf .bar { border-bottom: 1px solid @line; }
 .rf .muted, .rf .status, .rf .section { color: @soft; }

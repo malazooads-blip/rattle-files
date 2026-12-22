@@ -1,0 +1,208 @@
+//! Decoded file content for the Details sidebar. Runs away from the GTK
+//! thread, keeps every result small, and never executes what it reads.
+use crate::disk::{self, Item, path_z, z};
+use crate::ffi::*;
+use crate::thumbnails::{current, movie, photo};
+use std::io::Read;
+use std::sync::{Arc, Mutex};
+
+const TEXT_LIMIT: usize = 131072;
+const LINE_LIMIT: usize = 1000;
+const PIXEL_LIMIT: i64 = 120000000;
+const TIMEOUT: i64 = 15000000;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind { Picture, Movie, Pdf, Text }
+
+pub fn kind(item: &Item) -> Option<Kind> {
+    if !item.valid || item.link || item.dir || !item.path.is_absolute() { return None; }
+    match item.kind {
+        "Image" => Some(Kind::Picture),
+        "Video" => Some(Kind::Movie),
+        "PDF document" => Some(Kind::Pdf),
+        "Audio" | "Archive" => None,
+        _ => Some(Kind::Text),
+    }
+}
+
+#[derive(Drop)]
+pub enum Content {
+    // One owned GdkPixbuf reference and the number of PDF pages.
+    Pixels(usize, i32),
+    Text(String, bool),
+    Problem(String),
+}
+
+#[derive(Drop)]
+pub struct State { pub child: usize, pub cancelled: bool, pub started: i64, pub ready: Option<Content> }
+pub type Request = Arc<Mutex<State>>;
+
+pub fn request(item: Item, kind: Kind, page: i32, pages: i32, edge: i32, wait: u64) -> Request {
+    let state: Request = Arc::new(Mutex::new(State { child: 0, cancelled: false, started: unsafe { g_get_monotonic_time() }, ready: None }));
+    let shared = state.clone();
+    std::thread::spawn_detached(move || {
+        // A short pause skips the files passed over by a held arrow key.
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        if shared.lock().cancelled { return; }
+        let result = decode(&item, kind, page, pages, edge, &shared);
+        let mut out = shared.lock();
+        if out.cancelled { discard(result); } else { out.ready = Some(result); }
+    });
+    state
+}
+
+pub fn discard(content: Content) {
+    if let Content::Pixels(pix, _) = &content { if *pix != 0 { unsafe { g_object_unref(*pix as P); } } }
+}
+
+pub fn cancel(request: &Request) {
+    let mut state = request.lock();
+    state.cancelled = true;
+    if state.child != 0 { unsafe { g_subprocess_force_exit(state.child as P); } }
+    if let Some(content) = state.ready.take() { discard(content); }
+}
+
+// Stop a decoder that makes no progress.
+pub fn expire(request: &Request) {
+    let state = request.lock();
+    if state.child != 0 && unsafe { g_get_monotonic_time() } - state.started > TIMEOUT {
+        unsafe { g_subprocess_force_exit(state.child as P); }
+    }
+}
+
+fn problem(text: &str) -> Content { Content::Problem(text.to_string()) }
+
+pub fn decode(item: &Item, kind: Kind, page: i32, pages: i32, edge: i32, state: &Request) -> Content {
+    if !current(item) { return problem("The file is no longer available."); }
+    match kind {
+        Kind::Picture => unsafe {
+            let (mut w, mut h) = (0, 0);
+            gdk_pixbuf_get_file_info(path_z(&item.path).as_ptr(), &mut w, &mut h);
+            if w as i64 * h as i64 > PIXEL_LIMIT { return Content::Problem(format!("This {} × {} image is too large to preview.", w, h)); }
+            let pix = photo(item, edge);
+            if pix.is_null() { problem("This image is damaged or its decoder is not installed.") } else { Content::Pixels(pix as usize, 0) }
+        },
+        Kind::Movie => unsafe {
+            let pix = movie(item, edge);
+            if pix.is_null() { problem("No frame could be read. The video is damaged or its decoder is not installed.") } else { Content::Pixels(pix as usize, 0) }
+        },
+        Kind::Pdf => pdf(item, page, pages, edge, state),
+        Kind::Text => match text(item) {
+            Ok((text, cut)) => Content::Text(text, cut),
+            Err(e) => Content::Problem(e),
+        },
+    }
+}
+
+// Run one Poppler tool on a file and return its output and messages.
+fn poppler(args: &[S], state: &Request) -> Result<(P, String), String> {
+    unsafe {
+        let mut err = std::ptr::null_mut::<GError>();
+        let child = {
+            let mut s = state.lock();
+            if s.cancelled { return Err("Cancelled.".to_string()); }
+            let child = g_subprocess_newv(args.as_ptr(), 20, &mut err);
+            if child.is_null() {
+                if !err.is_null() { g_error_free(err); }
+                return Err("Install Poppler utilities to preview PDF files.".to_string());
+            }
+            s.child = child as usize;
+            child
+        };
+        let (mut out, mut messages) = (std::ptr::null_mut::<u8>(), std::ptr::null_mut::<u8>());
+        let ok = g_subprocess_communicate(child, std::ptr::null_mut::<u8>(), std::ptr::null_mut::<u8>(), &mut out, &mut messages, &mut err);
+        state.lock().child = 0;
+        let success = ok != 0 && g_subprocess_get_successful(child) != 0;
+        g_object_unref(child);
+        if !err.is_null() { g_error_free(err); }
+        let notes = String::from_utf8_lossy(slice(messages)).to_string();
+        if !messages.is_null() { g_bytes_unref(messages); }
+        if success && !out.is_null() { return Ok((out, notes)); }
+        if !out.is_null() { g_bytes_unref(out); }
+        Err(if notes.contains("Incorrect password") { "This PDF is protected by a password.".to_string() }
+            else { "This PDF is damaged or could not be read.".to_string() })
+    }
+}
+
+unsafe fn slice(bytes: P) -> &'static [u8] {
+    unsafe {
+        if bytes.is_null() { return &[]; }
+        let mut size = 0usize;
+        let data = g_bytes_get_data(bytes, &mut size);
+        if data.is_null() || size == 0 { &[] } else { std::slice::from_raw_parts(data as *const u8, size) }
+    }
+}
+
+fn pdf(item: &Item, page: i32, known: i32, edge: i32, state: &Request) -> Content {
+    unsafe {
+        let path = path_z(&item.path);
+        let mut pages = known;
+        if pages == 0 {
+            match poppler(&[c"/usr/bin/pdfinfo".as_ptr(), path.as_ptr(), std::ptr::null::<i8>()], state) {
+                Ok((out, _)) => {
+                    let info = String::from_utf8_lossy(slice(out)).to_string();
+                    g_bytes_unref(out);
+                    pages = info.lines().find_map(|l| l.strip_prefix("Pages:")).and_then(|n| n.trim().parse::<i32>().ok()).unwrap_or(0);
+                }
+                Err(e) => return Content::Problem(e),
+            }
+            if pages < 1 { return problem("This PDF has no pages."); }
+        }
+        let number = z(&format!("{}", page.clamp(1, pages)));
+        let size = z(&format!("{}", edge));
+        // The longest side is fixed, which bounds memory for any page shape.
+        let result = poppler(&[c"/usr/bin/pdftoppm".as_ptr(), c"-f".as_ptr(), number.as_ptr(), c"-l".as_ptr(), number.as_ptr(),
+            c"-singlefile".as_ptr(), c"-cropbox".as_ptr(), c"-png".as_ptr(), c"-scale-to".as_ptr(), size.as_ptr(), path.as_ptr(), std::ptr::null::<i8>()], state);
+        let out = match result { Ok((out, _)) => out, Err(e) => return Content::Problem(e) };
+        let data = slice(out);
+        let loader = gdk_pixbuf_loader_new();
+        let ok = gdk_pixbuf_loader_write(loader, data.as_ptr(), data.len(), std::ptr::null_mut::<u8>()) != 0;
+        let closed = gdk_pixbuf_loader_close(loader, std::ptr::null_mut::<u8>()) != 0;
+        let pix = if ok && closed { gdk_pixbuf_loader_get_pixbuf(loader) } else { std::ptr::null_mut::<u8>() };
+        if !pix.is_null() { g_object_ref(pix); }
+        g_object_unref(loader);
+        g_bytes_unref(out);
+        if pix.is_null() { problem("This page could not be rendered.") } else { Content::Pixels(pix as usize, pages) }
+    }
+}
+
+// The start of a text file and whether more follows.
+pub fn text(item: &Item) -> Result<(String, bool), String> {
+    let mut file = std::fs::File::open(&item.path).map_err(|e| e.to_string())?;
+    let mut data = vec![0u8; TEXT_LIMIT];
+    let mut size = 0usize;
+    while size < TEXT_LIMIT {
+        let n = file.read(&mut data[size..]).map_err(|e| e.to_string())?;
+        if n == 0 { break; }
+        size += n;
+    }
+    data.truncate(size);
+    let cut = item.size > size as u64;
+    if size == 0 { return Err("This file is empty.".to_string()); }
+    let wide = if data.starts_with(&[0xff, 0xfe]) { Some(false) } else if data.starts_with(&[0xfe, 0xff]) { Some(true) } else { None };
+    let raw = if let Some(big) = wide {
+        let units: Vec<u16> = data[2..].chunks_exact(2).map(|b| if big { u16::from_be_bytes([b[0], b[1]]) } else { u16::from_le_bytes([b[0], b[1]]) }).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        if data.contains(&0) { return Err("Binary file. No preview is available.".to_string()); }
+        let raw = String::from_utf8_lossy(&data).to_string();
+        raw.trim_start_matches('\u{feff}').to_string()
+    };
+    let mut bad = 0usize;
+    let mut total = 0usize;
+    let mut line = 0usize;
+    let mut text = String::new();
+    for c in raw.chars() {
+        total += 1;
+        if c == '\n' { line = 0; text.push(c); continue; }
+        if c == '\r' { continue; }
+        if c == '\u{fffd}' || (c.is_control() && c != '\t' && c != '\u{1b}' && c != '\u{c}') { bad += 1; }
+        line += 1;
+        // Very long lines are slow to lay out and hide the rest of the file.
+        if line == LINE_LIMIT { text.push('…'); }
+        if line >= LINE_LIMIT { continue; }
+        text.push(if c.is_control() && c != '\t' { ' ' } else { c });
+    }
+    if bad * 10 > total + 9 { return Err("Binary file. No preview is available.".to_string()); }
+    Ok((text, cut))
+}

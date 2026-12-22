@@ -206,6 +206,7 @@ impl App {
                 else if self.busy() { self.cancel_task(None); }
                 else { self.release_clipboard(); self.clip.clear(); self.status(); self.notify(""); }
             }
+            PAGE_BACK | PAGE_NEXT | PAGE_MINUS | PAGE_PLUS => self.preview_action(id),
             UNDO | REDO => self.travel(id == UNDO),
             HELP => self.shortcuts(),
             MORE => self.menu(nil(), false),
@@ -291,6 +292,7 @@ impl App {
         self.stop_connecting();
         self.save_session();
         self.each_view(|app| app.stop_view());
+        self.stop_preview();
         self.details_panel.clear();
         unsafe { gtk_main_quit(); }
     }

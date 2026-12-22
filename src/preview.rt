@@ -1,0 +1,158 @@
+//! The preview at the top of the Details sidebar. One request is current;
+//! selecting something else cancels it and ignores a late answer.
+use crate::App;
+use crate::content::{self, Content, Kind, Request};
+use crate::disk::{self, z, Item};
+use crate::ffi::*;
+use crate::ui::*;
+
+const EDGE: i32 = 340;
+const ZOOMS: [i32; 6] = [100, 150, 200, 300, 400, 600];
+
+#[derive(Drop, Clone, Copy)]
+pub struct Widgets { pane: P, frame: P, image: P, text: P, page: P, note: P, bar: P, pages: P, play: P, zoom: P }
+
+pub unsafe fn build(parent: P, data: P) -> Widgets {
+    unsafe {
+        let pane = gtk_box_new(1, 6);
+        let image = gtk_image_new();
+        let frame = scroll(image);
+        gtk_scrolled_window_set_policy(frame, 1, 1);
+        gtk_scrolled_window_set_propagate_natural_height(frame, 1);
+        gtk_scrolled_window_set_max_content_height(frame, 380);
+        class(frame, "preview", true);
+        pack(pane, frame, false);
+        let view = gtk_text_view_new();
+        gtk_text_view_set_editable(view, 0);
+        gtk_text_view_set_cursor_visible(view, 0);
+        gtk_text_view_set_monospace(view, 1);
+        gtk_text_view_set_wrap_mode(view, 3);
+        gtk_widget_set_can_focus(view, 0);
+        let page = scroll(view);
+        gtk_widget_set_size_request(page, -1, 300);
+        class(page, "preview", true);
+        pack(pane, page, false);
+        let bar = gtk_box_new(0, 2);
+        let pages = gtk_box_new(0, 2);
+        gtk_widget_set_focus_on_click(tool(pages, "go-previous-symbolic", "Previous page", PAGE_BACK, data), 0);
+        let note = label("", "muted");
+        pack(pages, note, false);
+        gtk_widget_set_focus_on_click(tool(pages, "go-next-symbolic", "Next page", PAGE_NEXT, data), 0);
+        pack(bar, pages, false);
+        let play = tool(bar, "media-playback-start-symbolic", "Play", OPEN, data);
+        let zoom = gtk_box_new(0, 2);
+        gtk_widget_set_halign(zoom, 2);
+        gtk_widget_set_focus_on_click(tool(zoom, "zoom-out-symbolic", "Zoom out", PAGE_MINUS, data), 0);
+        gtk_widget_set_focus_on_click(tool(zoom, "zoom-in-symbolic", "Zoom in", PAGE_PLUS, data), 0);
+        pack(bar, zoom, true);
+        pack(pane, bar, false);
+        let message = crate::metadata::panel_label(pane);
+        class(message, "muted", true);
+        pack(parent, pane, false);
+        gtk_widget_show_all(pane);
+        gtk_widget_set_no_show_all(pane, 1);
+        gtk_widget_hide(pane);
+        Widgets { pane, frame, image, text: view, page, note: message, bar, pages: note, play, zoom }
+    }
+}
+
+#[derive(Drop)]
+pub struct Preview { item: Option<Item>, kind: Kind, request: Option<Request>, page: i32, count: i32, zoom: usize }
+
+impl Preview {
+    pub fn new() -> Self { Self { item: None, kind: Kind::Text, request: None, page: 1, count: 0, zoom: 0 } }
+}
+
+impl App {
+    pub fn stop_preview(&mut self) {
+        if let Some(request) = self.preview.request.take() { content::cancel(&request); }
+        self.preview.item = None;
+        unsafe {
+            gtk_widget_hide(self.ui.preview.pane);
+            gtk_image_clear(self.ui.preview.image);
+            gtk_text_buffer_set_text(gtk_text_view_get_buffer(self.ui.preview.text), c"".as_ptr(), 0);
+        }
+    }
+
+    pub fn show_preview(&mut self, item: &Item) {
+        self.stop_preview();
+        let Some(kind) = content::kind(item) else { return; };
+        self.preview = Preview { item: Some(item.clone()), kind, request: None, page: 1, count: 0, zoom: 0 };
+        self.ask_preview(90);
+        unsafe {
+            let w = &self.ui.preview;
+            for part in [w.frame, w.page, w.bar] { gtk_widget_hide(part); }
+            set_label(w.note, "Loading preview…");
+            gtk_widget_show(w.note);
+            gtk_widget_show(w.pane);
+        }
+    }
+
+    fn ask_preview(&mut self, wait: u64) {
+        if let Some(request) = self.preview.request.take() { content::cancel(&request); }
+        let p = &self.preview;
+        let Some(item) = &p.item else { return; };
+        let edge = EDGE * ZOOMS[p.zoom] / 100;
+        let request = content::request(item.clone(), p.kind, p.page, p.count, edge, wait);
+        self.preview.request = Some(request);
+    }
+
+    pub fn preview_action(&mut self, id: usize) {
+        let p = &mut self.preview;
+        if p.item.is_none() { return; }
+        let old = (p.page, p.zoom);
+        match id {
+            PAGE_BACK => p.page = (p.page - 1).max(1),
+            PAGE_NEXT => p.page = (p.page + 1).min(p.count.max(1)),
+            PAGE_MINUS => p.zoom = p.zoom.saturating_sub(1),
+            _ => p.zoom = (p.zoom + 1).min(ZOOMS.len() - 1),
+        }
+        if old != (p.page, p.zoom) { self.ask_preview(0); self.preview_note(); }
+    }
+
+    fn preview_note(&self) {
+        let p = &self.preview;
+        unsafe { set_label(self.ui.preview.pages, &format!("{} / {}", p.page, p.count.max(1))); }
+    }
+
+    pub fn poll_preview(&mut self) {
+        let Some(request) = &self.preview.request else { return; };
+        content::expire(request);
+        let ready = request.lock().ready.take();
+        let Some(ready) = ready else { return; };
+        self.preview.request = None;
+        let w = self.ui.preview;
+        let kind = self.preview.kind;
+        unsafe {
+            match ready {
+                Content::Pixels(pix, count) => {
+                    gtk_image_set_from_pixbuf(w.image, pix as P);
+                    g_object_unref(pix as P);
+                    self.preview.count = count;
+                    gtk_widget_show(w.frame);
+                    gtk_widget_hide(w.page);
+                    gtk_widget_hide(w.note);
+                    gtk_widget_show(w.bar);
+                    gtk_widget_set_visible(gtk_widget_get_parent(w.pages), (kind == Kind::Pdf) as i32);
+                    gtk_widget_set_visible(w.play, (kind == Kind::Movie) as i32);
+                    gtk_widget_set_visible(w.zoom, (kind != Kind::Movie) as i32);
+                    self.preview_note();
+                }
+                Content::Text(text, cut) => {
+                    let raw = z(&text);
+                    gtk_text_buffer_set_text(gtk_text_view_get_buffer(w.text), raw.as_ptr(), -1);
+                    gtk_widget_show(w.page);
+                    gtk_widget_hide(w.frame);
+                    gtk_widget_hide(w.bar);
+                    if cut { set_label(w.note, "Only the beginning is shown."); }
+                    gtk_widget_set_visible(w.note, cut as i32);
+                }
+                Content::Problem(message) => {
+                    set_label(w.note, &disk::clean(&message));
+                    for part in [w.frame, w.page, w.bar] { gtk_widget_hide(part); }
+                    gtk_widget_show(w.note);
+                }
+            }
+        }
+    }
+}

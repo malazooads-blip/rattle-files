@@ -17,7 +17,7 @@ fn same(a: &Item, b: &Item) -> bool {
         && a.size == b.size && a.path == b.path
 }
 
-fn current(item: &Item) -> bool {
+pub fn current(item: &Item) -> bool {
     match std::fs::symlink_metadata(&item.path) {
         Ok(m) => m.is_file() && (m.dev(), m.ino()) == item.identity && m.len() == item.size
             && m.mtime() == item.modified && m.mtime_nsec() == item.modified_ns,
@@ -34,10 +34,10 @@ unsafe fn fit(pix: P, w: i32, h: i32) -> (i32, i32) {
     }
 }
 
-unsafe fn photo(item: &Item) -> P {
+pub unsafe fn photo(item: &Item, edge: i32) -> P {
     unsafe {
         let path = path_z(&item.path);
-        let source = gdk_pixbuf_new_from_file_at_scale(path.as_ptr(), EDGE, EDGE, 1, nil());
+        let source = gdk_pixbuf_new_from_file_at_scale(path.as_ptr(), edge, edge, 1, nil());
         if source.is_null() { return nil(); }
         let oriented = gdk_pixbuf_apply_embedded_orientation(source);
         g_object_unref(source);
@@ -47,7 +47,7 @@ unsafe fn photo(item: &Item) -> P {
 
 // Read the paused video stream only. The filename is a property of filesrc,
 // so quotes and other special characters cannot change the pipeline.
-unsafe fn movie(item: &Item) -> P {
+pub unsafe fn movie(item: &Item, edge: i32) -> P {
     unsafe {
         if gst_init_check(nil(), nil(), nil()) == 0 { return nil(); }
         let mut err = ptr::null_mut::<GError>();
@@ -82,7 +82,7 @@ unsafe fn movie(item: &Item) -> P {
                 }
                 let sample = if later.is_null() { first } else { later };
                 if !sample.is_null() {
-                    let (w, h) = fit(sample, EDGE, EDGE);
+                    let (w, h) = fit(sample, edge, edge);
                     result = gdk_pixbuf_scale_simple(sample, w, h, 2);
                 }
                 if !first.is_null() { g_object_unref(first); }
@@ -121,7 +121,7 @@ fn worker(shared: Shared) {
         let mut pix = nil();
         unsafe {
             if current(&item) {
-                pix = if item.kind == "Video" { movie(&item) } else { photo(&item) };
+                pix = if item.kind == "Video" { movie(&item, EDGE) } else { photo(&item, EDGE) };
                 if !pix.is_null() && !current(&item) { g_object_unref(pix); pix = nil(); }
             }
             let mut queue = shared.lock();

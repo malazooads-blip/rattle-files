@@ -58,7 +58,7 @@ pub unsafe fn start(item: &Item, tool: Tool, label: P) -> P {
                 c"-K".as_ptr(), c"Exif.Photo.ExposureTime".as_ptr(), c"-K".as_ptr(), c"Exif.Photo.ISOSpeedRatings".as_ptr(),
                 path.as_ptr(), std::ptr::null::<i8>(),
             ].as_ptr(), 36, &mut err),
-            Tool::Pdf => g_subprocess_newv([c"/usr/bin/pdfinfo".as_ptr(), path.as_ptr(), std::ptr::null::<i8>()].as_ptr(), 36, &mut err),
+            Tool::Pdf => g_subprocess_newv([c"/usr/bin/pdfinfo".as_ptr(), c"-isodates".as_ptr(), path.as_ptr(), std::ptr::null::<i8>()].as_ptr(), 36, &mut err),
         };
         if child.is_null() {
             if !err.is_null() { g_error_free(err); }
@@ -127,11 +127,29 @@ fn format_output(raw: &str) -> String {
             "CreationDate" | "TAG:creation_time" => "Created",
             _ => continue,
         };
+        let dated = if caption == "Created" { stamp(value) } else { None };
+        let value = dated.as_deref().unwrap_or(value);
         let cleaned: String = value.chars().filter(|c| !c.is_control()).take(200).collect();
         formatted.push(format!("{}   {}", caption, cleaned));
         if formatted.len() == 40 { break; }
     }
     formatted.join("\n")
+}
+
+// Rewrite 2026-12-22T16:43:01 and 2026:12:22 16:43:01 in the app's own style.
+pub fn stamp(raw: &str) -> Option<String> {
+    let numbers: Vec<u32> = raw.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).take(5).filter_map(|p| p.parse().ok()).collect();
+    if numbers.len() < 5 || !raw.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) { return None; }
+    let (y, m, d, h, min) = (numbers[0], numbers[1], numbers[2], numbers[3], numbers[4]);
+    if y < 1000 || m < 1 || m > 12 || d < 1 || d > 31 || h > 23 || min > 59 { return None; }
+    if raw.ends_with('Z') {
+        // Days since 1970 of a proleptic Gregorian date.
+        let (yy, mm) = if m > 2 { (y as i64, m as i64 - 3) } else { (y as i64 - 1, m as i64 + 9) };
+        let days = 365 * yy + yy / 4 - yy / 100 + yy / 400 + (153 * mm + 2) / 5 + d as i64 - 719469;
+        return Some(disk::date(days * 86400 + h as i64 * 3600 + min as i64 * 60));
+    }
+    let hour = if h % 12 == 0 { 12 } else { h % 12 };
+    Some(format!("{:04}/{:02}/{:02}   {:02}:{:02} {}", y, m, d, hour, min, if h < 12 { "AM" } else { "PM" }))
 }
 
 fn exif_output(raw: &str) -> String {
@@ -147,7 +165,8 @@ fn exif_output(raw: &str) -> String {
             "Exif.Photo.ISOSpeedRatings" => "ISO",
             _ => continue,
         };
-        let value: String = value.trim().chars().filter(|c| !c.is_control()).take(120).collect();
+        let dated = if name == "Captured" { stamp(value.trim()) } else { None };
+        let value: String = dated.as_deref().unwrap_or(value.trim()).chars().filter(|c| !c.is_control()).take(120).collect();
         if !value.is_empty() { rows.push(format!("{}   {}", name, value)); }
     }
     rows.join("\n")
@@ -203,7 +222,7 @@ impl crate::App {
         unsafe {
             let ui = &self.ui;
             let panel = &mut self.details_panel;
-            if gtk_widget_get_visible(ui.panel_scroll) == 0 { panel.clear(); return; }
+            if gtk_widget_get_visible(ui.panel_scroll) == 0 { if panel.key.is_some() { panel.clear(); self.stop_preview(); } return; }
             let count = self.v.selected_count();
             let rows = if count == 1 { self.v.selected() } else { Vec::new() };
             if rows.len() != 1 {
@@ -211,6 +230,7 @@ impl crate::App {
                 let text = if count == 0 { "Select a file or folder.".to_string() }
                     else { format!("{} items selected", count) };
                 set_label(ui.panel_summary, &text);
+                self.stop_preview();
                 return;
             }
             let Some(item) = self.v.item(rows[0]).cloned() else { return; };
@@ -227,6 +247,7 @@ impl crate::App {
                 panel.add(ui.panel_content, item, format);
                 if matches!(format, Tool::Image) { panel.add(ui.panel_content, item, Tool::Exif); }
             }
+            self.show_preview(item);
         }
     }
 }
