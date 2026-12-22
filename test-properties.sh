@@ -75,6 +75,8 @@ xdotool key shift+Tab shift+Tab Return; focus Permissions
 xdotool key Tab Tab Tab Tab Tab Tab space; sleep .3; shot permissions; xdotool key Return; xdotool windowfocus "$win"
 mode() { [[ $(stat -c %a "$1") == "$2" ]]; }
 until_true mode Work/one 644; mode Work/dir 755; mode Work/dir/two 600
+# The window refuses to close until it has seen the end of an operation.
+sleep .8
 stop
 passed 'Permission dialog'
 
