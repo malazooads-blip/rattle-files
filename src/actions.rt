@@ -8,13 +8,14 @@ impl App {
             self.media_action(id);
             return;
         }
+        if id >= crate::tasks::TASK { self.task_button(id - crate::tasks::TASK); return; }
         if id >= tabs::SELECT_ID { if let Some(i) = self.tab_index(id - tabs::SELECT_ID) { self.select_tab(i); } return; }
         if id >= tabs::CLOSE_ID { self.closing.push((true, id - tabs::CLOSE_ID)); return; }
         let bin = in_trash(&self.v.cwd);
         if special(&self.v.cwd) && matches!(id, CUT | PASTE | RENAME | NEW_FOLDER | NEW_FILE | UP) { return; }
         if (bin || in_network(&self.v.cwd)) && id == COPY { return; }
         if !bin && special(&self.v.cwd) && matches!(id, TRASH | PURGE) { return; }
-        if (self.job.is_some() || self.connection.is_some() || self.devices.busy()) && matches!(id, CUT | PASTE | RENAME | TRASH | NEW_FOLDER | NEW_FILE | RESTORE | PURGE | EMPTY_TRASH | CONNECT) {
+        if (self.connection.is_some() || self.devices.busy()) && matches!(id, CUT | PASTE | RENAME | TRASH | NEW_FOLDER | NEW_FILE | RESTORE | PURGE | EMPTY_TRASH | CONNECT) {
             self.notify("Wait for the current operation to finish.");
             return;
         }
@@ -133,7 +134,7 @@ impl App {
                 self.start_job(self.clip.clone(), op);
             }
             ZIP_KEEP | ZIP_TRASH | CONVERT => {
-                if self.job.is_some() || self.connection.is_some() || special(&self.v.cwd) { return; }
+                if self.connection.is_some() || special(&self.v.cwd) { return; }
                 let items = self.chosen();
                 if items.len() != 1 || items[0].dir || items[0].link || !items[0].valid { return; }
                 if id == CONVERT {
@@ -145,7 +146,7 @@ impl App {
                 }
             }
             EXTRACT | INSTALL | RPM => {
-                if self.job.is_some() || self.connection.is_some() || special(&self.v.cwd) { return; }
+                if self.connection.is_some() || special(&self.v.cwd) { return; }
                 let items = self.chosen();
                 if items.len() != 1 || items[0].link || items[0].dir { return; }
                 let item = &items[0];
@@ -200,19 +201,12 @@ impl App {
                 self.notify("Path copied to the clipboard");
             }
             CANCEL => {
-                if self.job.is_some() && self.operation == Operation::Rpm {
-                    self.notify("Use the system authorization dialog to cancel.");
-                    return;
-                }
                 if self.connection.is_some() || self.v.scan.is_some() { self.stop_connecting(); }
                 else if self.v.load.is_some() { self.stop_loading(); self.show_place(); self.render(&[]); self.notify("Loading stopped"); }
-                else if let Some(job) = &self.job {
-                    let mut state = job.lock();
-                    state.cancel = true;
-                    if state.child != 0 { unsafe { g_subprocess_force_exit(state.child as P); } }
-                }
+                else if self.busy() { self.cancel_task(None); }
                 else { self.release_clipboard(); self.clip.clear(); self.status(); self.notify(""); }
             }
+            UNDO | REDO => self.travel(id == UNDO),
             HELP => self.shortcuts(),
             MORE => self.menu(nil(), false),
             _ => {
@@ -253,16 +247,6 @@ impl App {
         self.start_transfer(items, path, if moving { Operation::Move } else { Operation::Copy });
     }
 
-    pub fn start_transfer(&mut self, items: Vec<Item>, destination: PathBuf, op: Operation) {
-        if self.devices.busy() { self.notify("Wait for the device operation to finish."); return; }
-        if items.is_empty() || self.job.is_some() { return; }
-        self.activity.begin(&items, op);
-        self.operation = op;
-        self.job = Some(disk::start(items, destination, op));
-        self.status();
-        self.notify("Working…");
-    }
-
     pub fn tick(&mut self) {
         self.ticks += 1;
         if self.ticks % 8 == 0 { self.update_devices(); }
@@ -278,66 +262,14 @@ impl App {
             self.clip.clear();
             self.status();
         }
-        if let Some(job) = self.job.clone() {
-            let state = job.lock();
-            self.activity.update(&self.ui, &state);
-            let verb = match self.operation {
-                Operation::Copy => "Copying",
-                Operation::Move => "Moving",
-                Operation::Zip(_) => "Extracting ZIP",
-                Operation::Convert(_) => "Converting",
-                Operation::Extract => "Extracting AppImage",
-                Operation::Install => "Installing AppImage",
-                Operation::Rpm => "Installing RPM",
-                Operation::Trash => "Moving to Trash",
-                Operation::Restore => "Restoring",
-                Operation::Purge | Operation::Delete => "Deleting permanently",
-            };
-            if !state.finished {
-                let size = if state.bytes > 0 { format!("   ·   {}", disk::bytes(state.bytes)) } else { String::new() };
-                let message = format!("{} {} of {}   ·   {}{}", verb, state.completed + 1, state.total, clean(&state.name), size);
-                self.notify(&message);
-                return;
-            }
-            let mut summary = if state.cancel { "Cancelled".to_string() } else {
-                let done = match self.operation {
-                    Operation::Copy => "Copied",
-                    Operation::Move => "Moved",
-                    Operation::Zip(_) => "Extracted ZIP",
-                    Operation::Convert(_) => "Converted",
-                    Operation::Extract => "Extracted AppImage",
-                    Operation::Install => "Added to Applications",
-                    Operation::Rpm => "RPM installed",
-                    Operation::Trash => "Moved to Trash",
-                    Operation::Restore => "Restored",
-                    Operation::Purge | Operation::Delete => "Deleted",
-                };
-                format!("{}   ·   {} {}", done, state.completed, if state.completed == 1 { "item" } else { "items" })
-            };
-            if self.operation == Operation::Move && self.cut {
-                self.clip.retain(|i| network::remote(&i.path) || disk::unchanged(i).is_ok());
-            }
-            if self.operation == Operation::Trash { self.clip.retain(|i| network::remote(&i.path) || disk::unchanged(i).is_ok()); }
-            if matches!(self.operation, Operation::Move | Operation::Trash) && self.owns_clipboard() { self.publish(); }
-            self.job = None;
-            let here = state.written.iter().any(|p| p.parent() == Some(self.v.cwd.as_path()));
-            if here { self.clear_search(); }
-            if here || matches!(self.operation, Operation::Move | Operation::Trash | Operation::Restore | Operation::Purge | Operation::Delete) { self.refresh(&state.written); }
-            else { self.status(); }
-            if !state.errors.is_empty() && !state.cancel {
-                let messages = &state.errors[..state.errors.len().min(5)];
-                summary = format!("{} succeeded, {} failed", state.completed, state.errors.len());
-                self.error(&summary, &messages.join("\n\n"));
-            }
-            self.activity.finish(&summary, &state);
-            self.notify(&summary);
-        } else {
+        self.poll_tasks();
+        if !self.busy() {
             if self.connection.is_none() && !self.drag.over && self.notice_until != 0 && unsafe { g_get_monotonic_time() } >= self.notice_until {
                 unsafe { set_label(self.ui.notice, ""); }
                 self.notice_until = 0;
             }
-            if self.ticks % 8 == 0 && !self.drag.active() { self.each_view(|app| app.follow_changes()); }
         }
+        if self.ticks % 8 == 0 && !self.drag.active() { self.each_view(|app| app.follow_changes()); }
     }
 
     // Reread a pane on screen after its folder changed. Hidden tabs catch up
@@ -351,10 +283,11 @@ impl App {
 
     pub fn quit(&mut self) {
         if self.devices.busy() { self.notify("Wait for the device operation to finish before closing."); return; }
-        if self.job.is_some() {
+        if self.busy() {
             self.notify("Finish or cancel the transfer before closing.");
             return;
         }
+        self.forget_history();
         self.stop_connecting();
         self.save_session();
         self.each_view(|app| app.stop_view());
@@ -367,7 +300,9 @@ impl App {
             let menu = gtk_menu_new();
             gtk_menu_attach_to_widget(menu, self.ui.win, nil());
             let n = self.v.selected().len();
-            let mut actions = Vec::new();
+            let undo_label = self.undo.last().map(|e| format!("Undo {}  ·  Ctrl+Z", e.label));
+            let redo_label = self.redo.last().map(|e| format!("Redo {}  ·  Ctrl+Shift+Z", e.label));
+            let mut actions: Vec<(usize, &str)> = Vec::new();
             if in_trash(&self.v.cwd) {
                 if n > 0 {
                     actions.push((RESTORE, "Restore"));
@@ -436,6 +371,9 @@ impl App {
                 actions.push((REFRESH, "Refresh"));
                 if n == 0 && !special(&self.v.cwd) { actions.push((INFO, "Folder properties")); }
                 actions.push((0, ""));
+                if let Some(label) = &undo_label { actions.push((UNDO, label.as_str())); }
+                if let Some(label) = &redo_label { actions.push((REDO, label.as_str())); }
+                if undo_label.is_some() || redo_label.is_some() { actions.push((0, "")); }
                 actions.push((NEW_TAB, "New tab"));
                 actions.push((DUPLICATE_TAB, "Duplicate tab"));
                 if !self.closed.is_empty() { actions.push((REOPEN_TAB, "Reopen closed tab")); }
@@ -539,7 +477,7 @@ impl App {
                     self.render(&[]);
                 } else if !self.v.selected().is_empty() {
                     self.v.clear(); self.status();
-                } else if self.job.is_none() { self.action(CANCEL); }
+                } else { self.action(CANCEL); }
                 return 1;
             }
             if ctrl && code == 113 { self.quit(); return 1; }
@@ -579,6 +517,8 @@ impl App {
                     45 | 0xffad => SMALLER,
                     48 | 0xffb0 => NORMAL,
                     97 => ALL,
+                    122 => if shift { REDO } else { UNDO },
+                    121 => REDO,
                     100 => PIN,
                     99 => if shift { COPY_PATH } else { COPY },
                     120 => CUT,
@@ -633,7 +573,7 @@ pub extern "C" fn dispose_menu(menu: P, _data: P) {
 
 impl App {
     pub fn connect_server(&mut self, address: &str) {
-        if self.connection.is_some() || self.job.is_some() { self.notify("Another operation is in progress."); return; }
+        if self.connection.is_some() { self.notify("Another operation is in progress."); return; }
         if !network::valid(address) {
             self.error("Invalid address", "Use a server address like smb://server/share or sftp://user@server. Omit passwords.");
             return;

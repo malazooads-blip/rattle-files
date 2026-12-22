@@ -185,14 +185,24 @@ pub fn scan(folder: PathBuf, how: usize, hidden: bool) -> Scan {
     Scan { folder, how, cancel, result }
 }
 
-pub fn download(item: &Item, destination: &Path) -> Result<(), String> {
+extern "C" fn received(current: i64, total: i64, data: P) {
+    let job = unsafe { &*(data as *const disk::Job) };
+    let mut p = job.lock();
+    p.bytes = p.bytes.max(current.max(0) as u64);
+    if p.total == 1 && total > 0 { p.expected = total as u64; p.known = true; }
+}
+
+pub fn download(item: &Item, destination: &Path, job: &disk::Job) -> Result<(), String> {
     if item.dir || item.link { return Err("Select regular files to download from this server.".to_string()); }
     unsafe {
         let mut err = std::ptr::null_mut::<GError>();
         let src = g_file_new_for_uri(disk::path_z(&item.path).as_ptr());
         let dst = g_file_new_for_path(disk::path_z(destination).as_ptr());
-        let nil = std::ptr::null_mut::<u8>();
-        let ok = g_file_copy(src, dst, 4, nil, nil, nil, &mut err);
+        let cancel = g_cancellable_new();
+        job.lock().download = cancel as usize;
+        let ok = g_file_copy(src, dst, 4, cancel, received, job as *const disk::Job as P, &mut err);
+        job.lock().download = 0;
+        g_object_unref(cancel);
         g_object_unref(src);
         g_object_unref(dst);
         if ok == 0 { Err(disk::gio_error(err)) } else { Ok(()) }

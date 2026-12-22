@@ -4,6 +4,7 @@ use crate::{App, Item, disk};
 use crate::ffi::*;
 use crate::ui::*;
 use crate::disk::{z, text, clean, display};
+use crate::undo::Step;
 use std::os::unix::fs::MetadataExt;
 
 pub unsafe fn dialog(parent: P, title: &str) -> (P, P) {
@@ -119,6 +120,15 @@ impl App {
                     }
                     Ok(path) => {
                         gtk_widget_destroy(dialog);
+                        let step = if is_rename {
+                            Step::Moved { from: chosen[0].path.clone(), to: path.clone(), mark: chosen[0].identity }
+                        } else if command == NEW_FOLDER {
+                            Step::MadeFolder { path: path.clone(), mode: std::fs::symlink_metadata(&path).map(|m| m.mode() & 0o777).unwrap_or(0o755) }
+                        } else { crate::undo::appeared(&path) };
+                        if !is_rename || path != chosen[0].path {
+                            let action = if is_rename { "rename" } else if command == NEW_FOLDER { "new folder" } else { "new file" };
+                            self.record_steps(format!("{} “{}”", action, clean(&name)), vec![step]);
+                        }
                         if name.starts_with('.') { self.v.hidden = true; }
                         self.clear_search();
                         self.refresh(&[path]);
@@ -241,6 +251,10 @@ impl App {
                 ("Ctrl+0", "Reset icon size"),
                 ("F5", "Refresh"),
             ]);
+            shortcut_group(left, "HISTORY", &[
+                ("Ctrl+Z", "Undo"),
+                ("Ctrl+Shift+Z / Y", "Redo"),
+            ]);
             shortcut_group(left, "TABS AND PANES", &[
                 ("Ctrl+T / W", "New / close tab"),
                 ("Ctrl+Shift+T", "Reopen closed tab"),
@@ -339,7 +353,7 @@ impl App {
         use std::ffi::{CStr, OsStr};
         use std::path::PathBuf;
         let items = self.chosen();
-        if items.is_empty() || self.job.is_some() || special(&self.v.cwd) { return; }
+        if items.is_empty() || special(&self.v.cwd) { return; }
         unsafe {
             let (dialog, pane) = dialog(self.ui.win, if moving { "Move to folder" } else { "Copy to folder" });
             gtk_window_set_default_size(dialog, 725, 480);

@@ -85,7 +85,7 @@ impl App {
     pub fn press_file(&mut self, w: P, event: P, path: P, x: i32, y: i32) {
         self.drag.pressed = None;
         unsafe {
-            if special(&self.v.cwd) || path.is_null() || gdk_event_get_event_type(event) != 4 || self.job.is_some() { return; }
+            if special(&self.v.cwd) || path.is_null() || gdk_event_get_event_type(event) != 4 { return; }
             let index = gtk_tree_path_get_indices(path);
             if index.is_null() || *index < 0 { return; }
             let row = *index as usize;
@@ -98,7 +98,7 @@ impl App {
     }
 
     fn begin_drag(&mut self, w: P, event: P) -> i32 {
-        if self.drag.pressed.is_none() || self.job.is_some() || !self.drag.source.is_null() { return 0; }
+        if self.drag.pressed.is_none() || !self.drag.source.is_null() { return 0; }
         unsafe {
             let (mut x, mut y, mut state) = (0.0, 0.0, 0u32);
             gdk_event_get_state(event, &mut state);
@@ -216,7 +216,7 @@ impl App {
     }
 
     fn drop_action(&self, local: bool, actions: u32, location: &Path, row: Option<usize>) -> u32 {
-        if self.job.is_some() || self.viewer.is_some() || self.devices.busy() || self.connection.is_some() { return 0; }
+        if self.viewer.is_some() || self.devices.busy() || self.connection.is_some() { return 0; }
         unsafe {
             if in_trash(location) { return if local { actions & MOVE } else { 0 }; }
             if !location.is_absolute() { return 0; }
@@ -247,7 +247,7 @@ impl App {
 
     fn unmark_drop(&mut self, w: P) {
         self.mark_drop(w, None, false);
-        if self.drag.over && self.job.is_none() { self.announce(""); }
+        if self.drag.over && !self.busy() { self.announce(""); }
         self.drag.over = false;
         self.drag.edge = None;
     }
@@ -292,7 +292,7 @@ impl App {
     pub fn check_trash_drop(&mut self) {
         if self.drag.trash_drop.is_empty() || !self.drag.source.is_null() { return; }
         let items = std::mem::take(&mut self.drag.trash_drop);
-        if self.job.is_none() && self.confirm_trash(&items) {
+        if self.confirm_trash(&items) {
             self.start_transfer(items, crate::trash::root(), Operation::Trash);
         }
     }
@@ -409,7 +409,7 @@ extern "C" fn dropped(w: P, ctx: P, x: i32, y: i32, time: u32, data: P) -> i32 {
 extern "C" fn received(_w: P, ctx: P, _x: i32, _y: i32, selection: P, _info: u32, time: u32, data: P) {
     let ok = dispatch(data, |app| {
         let Some((expected, target)) = app.drag.pending.take() else { return 0; };
-        if ctx != expected || app.job.is_some() || disk::unchanged(&target).is_err() { return 0; }
+        if ctx != expected || disk::unchanged(&target).is_err() { return 0; }
         let mut files = unsafe { clipboard::local_files(gtk_selection_data_get_uris(selection)) };
         files.retain(|i| i.valid && i.path.parent() != Some(target.path.as_path()));
         if files.is_empty() { app.notify("Drop local files from another folder here."); return 0; }

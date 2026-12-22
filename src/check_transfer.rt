@@ -1,0 +1,341 @@
+//! Transfer, conflict and undo tests. test-transfer.sh supplies two folders
+//! on different disposable filesystems and one that is almost full.
+#![targets("x86_64-linux")]
+mod disk;
+mod trash;
+mod undo;
+mod transfer;
+mod network;
+mod packages;
+mod file_tools;
+mod ffi;
+use disk::*;
+use transfer::{Choice, Clash};
+use undo::Step;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn nap() { std::thread::sleep(Duration::from_millis(2)); }
+
+fn begin(items: &[&Path], base: &Path, op: Operation, paused: bool) -> Job {
+    let job = Arc::new(Mutex::new(Progress::new(items.len())));
+    { let mut p = job.lock(); p.ask = true; p.pause = paused; }
+    run(items.iter().map(|p| (inspect(p.to_path_buf()), None)).collect(), base.to_path_buf(), op, job.clone());
+    job
+}
+
+fn finish(job: &Job) {
+    for _ in 0..15000 {
+        if job.lock().finished { return; }
+        nap();
+    }
+    panic!("Timed out");
+}
+
+// Answer the next question and return its kind.
+fn answer(job: &Job, choice: Choice, all: bool) -> Clash {
+    for _ in 0..5000 {
+        {
+            let mut p = job.lock();
+            assert!(!p.finished, "Finished without asking");
+            if p.answer.is_none() {
+                if let Some(conflict) = &p.conflict {
+                    let clash = conflict.clash;
+                    p.answer = Some((choice.clone(), all));
+                    drop(p);
+                    for _ in 0..5000 { if job.lock().answer.is_none() { return clash; } nap(); }
+                }
+            }
+        }
+        nap();
+    }
+    panic!("No question");
+}
+
+fn good(job: &Job) { finish(job); let p = job.lock(); assert!(p.errors.is_empty(), "{:?}", p.errors); }
+fn steps(job: &Job) -> Vec<Step> { job.lock().steps.clone() }
+
+fn back(list: Vec<Step>) -> Vec<Step> {
+    let job = Arc::new(Mutex::new(Progress::new(1)));
+    let (left, done, problem) = undo::reverse(list, &job);
+    assert!(problem.is_none(), "{:?}", problem);
+    assert!(left.is_empty());
+    done
+}
+
+fn refused(list: Vec<Step>) -> (Vec<Step>, Vec<Step>) {
+    let job = Arc::new(Mutex::new(Progress::new(1)));
+    let (left, done, problem) = undo::reverse(list, &job);
+    assert!(problem.is_some());
+    (left, done)
+}
+
+fn put(path: &Path, text: &str) -> PathBuf {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text.as_bytes()).unwrap();
+    path.to_path_buf()
+}
+fn text_of(path: &Path) -> String { fs::read_to_string(path).unwrap() }
+fn clean_folder(path: &Path) {
+    for item in read(path, true).unwrap() { assert!(!item.name.starts_with(".rattle-files-") || item.name.contains("store"), "Left {}", item.name); }
+}
+fn pattern(size: usize) -> Vec<u8> {
+    let mut data = vec![0u8; size];
+    let mut n = 1u32;
+    for byte in data.iter_mut() { n = n.wrapping_mul(1664525).wrapping_add(1013904223); *byte = (n >> 24) as u8; }
+    data
+}
+
+#[unconfined]
+fn main() {
+    let home = PathBuf::from(std::env::var("RATTLE_TEST_DIR").unwrap());
+    let disk = PathBuf::from(std::env::var("RATTLE_TEST_DISK").unwrap());
+    let full = PathBuf::from(std::env::var("RATTLE_TEST_FULL").unwrap());
+    assert!(fs::metadata(&home).unwrap().dev() != fs::metadata(&disk).unwrap().dev());
+    if let Ok(big) = std::env::var("RATTLE_TEST_CRASH") {
+        // The script kills this process in the middle of the move.
+        let job = begin(&[Path::new(&big)], &disk, Operation::Move, false);
+        while job.lock().bytes == 0 { std::hint::spin_loop(); }
+        println!("moving");
+        job.lock().pause = true;
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+
+    for (place, name) in [(&home, "one filesystem"), (&disk, "two filesystems")] {
+        for op in [Operation::Copy, Operation::Move] {
+            let moving = op == Operation::Move;
+            let from = home.join("from");
+            let to = place.join("to");
+            fs::create_dir(&from).unwrap();
+            fs::create_dir(&to).unwrap();
+            // Replace, then undo and redo it.
+            let a = put(&from.join("ملف.txt"), "new");
+            let old = put(&to.join("ملف.txt"), "old");
+            let job = begin(&[&a], &to, op, false);
+            assert!(answer(&job, Choice::Replace, false) == Clash::Files);
+            good(&job);
+            assert_eq!(text_of(&old), "new");
+            assert_eq!(a.exists(), !moving);
+            let redo = back(steps(&job));
+            assert_eq!(text_of(&old), "old");
+            assert_eq!(text_of(&a), "new");
+            let again = back(redo);
+            assert_eq!(text_of(&old), "new");
+            assert_eq!(a.exists(), !moving);
+            back(again);
+            assert_eq!(text_of(&old), "old");
+            // Skip leaves both alone.
+            let job = begin(&[&a], &to, op, false);
+            answer(&job, Choice::Skip, false);
+            good(&job);
+            assert!(text_of(&old) == "old" && text_of(&a) == "new" && steps(&job).is_empty());
+            assert_eq!(job.lock().skipped, 1);
+            // Rename to another taken name asks again, then Keep Both.
+            put(&to.join("taken.txt"), "taken");
+            let job = begin(&[&a], &to, op, false);
+            answer(&job, Choice::Rename("taken.txt".to_string()), false);
+            answer(&job, Choice::KeepBoth, false);
+            good(&job);
+            assert_eq!(text_of(&to.join("taken (copy).txt")), "new");
+            assert_eq!(text_of(&to.join("taken.txt")), "taken");
+            back(steps(&job));
+            assert!(a.exists() && !to.join("taken (copy).txt").exists());
+            let job = begin(&[&a], &to, op, false);
+            answer(&job, Choice::Rename("اسم جديد.txt".to_string()), false);
+            good(&job);
+            assert_eq!(text_of(&to.join("اسم جديد.txt")), "new");
+            back(steps(&job));
+            // Merge folders. The rule for files applies to all later files.
+            for n in ["1", "2", "3"] {
+                put(&from.join("Dir/sub").join(n), "incoming");
+                put(&to.join("Dir/sub").join(n), "present");
+            }
+            put(&from.join("Dir/extra"), "extra");
+            put(&from.join("Dir/mixed"), "file");
+            put(&to.join("Dir/mixed/inside"), "folder");
+            put(&to.join("Dir/only here"), "kept");
+            let job = begin(&[&from.join("Dir")], &to, op, false);
+            assert!(answer(&job, Choice::Merge, true) == Clash::Folders);
+            assert!(answer(&job, Choice::Replace, true) == Clash::Files);
+            assert!(answer(&job, Choice::Skip, false) == Clash::Mixed);
+            good(&job);
+            for n in ["1", "2", "3"] { assert_eq!(text_of(&to.join("Dir/sub").join(n)), "incoming"); }
+            assert_eq!(text_of(&to.join("Dir/extra")), "extra");
+            assert_eq!(text_of(&to.join("Dir/mixed/inside")), "folder");
+            assert_eq!(text_of(&to.join("Dir/only here")), "kept");
+            assert_eq!(from.join("Dir/sub").exists(), !moving);
+            assert_eq!(text_of(&from.join("Dir/mixed")), "file");
+            back(steps(&job));
+            for n in ["1", "2", "3"] {
+                assert_eq!(text_of(&to.join("Dir/sub").join(n)), "present");
+                assert_eq!(text_of(&from.join("Dir/sub").join(n)), "incoming");
+            }
+            assert!(!to.join("Dir/extra").exists() && from.join("Dir/extra").exists());
+            // Replace a whole folder.
+            let job = begin(&[&from.join("Dir")], &to, op, false);
+            answer(&job, Choice::Replace, false);
+            good(&job);
+            assert!(!to.join("Dir/only here").exists() && to.join("Dir/extra").exists());
+            back(steps(&job));
+            assert!(to.join("Dir/only here").exists() && from.join("Dir/extra").exists());
+            // An item edited since is never removed by undo.
+            let job = begin(&[&from.join("Dir/extra")], &to, op, false);
+            good(&job);
+            if moving { fs::remove_file(to.join("extra")).unwrap(); }
+            put(&to.join("extra"), "edited elsewhere");
+            let (left, done) = refused(steps(&job));
+            assert!(left.len() == 1 && done.is_empty());
+            assert_eq!(text_of(&to.join("extra")), "edited elsewhere");
+            clean_folder(&to);
+            clean_folder(&from);
+            fs::remove_dir_all(&from).unwrap();
+            fs::remove_dir_all(&to).unwrap();
+        }
+        println!("Conflict choices, merging, undo and redo on {} passed", name);
+    }
+
+    // A whole tree across filesystems, compared byte by byte.
+    let tree = home.join("شجرة");
+    let data = pattern(3000017);
+    put(&tree.join("a/b/c.txt"), "نص");
+    fs::create_dir(tree.join("empty")).unwrap();
+    fs::write(tree.join("a/data.bin"), &data).unwrap();
+    symlink("a/data.bin", tree.join("link")).unwrap();
+    fs::set_permissions(tree.join("a/data.bin"), fs::Permissions::from_mode(0o640)).unwrap();
+    let inode = fs::metadata(tree.join("a/data.bin")).unwrap();
+    let job = begin(&[&tree], &disk, Operation::Move, false);
+    good(&job);
+    let moved = disk.join("شجرة");
+    assert!(!tree.exists());
+    assert_eq!(fs::read(moved.join("a/data.bin")).unwrap(), data);
+    assert_eq!(fs::read_link(moved.join("link")).unwrap(), PathBuf::from("a/data.bin"));
+    assert!(moved.join("empty").is_dir());
+    let m = fs::metadata(moved.join("a/data.bin")).unwrap();
+    assert!(m.mode() & 0o777 == 0o640 && m.mtime() == inode.mtime() && m.mtime_nsec() == inode.mtime_nsec());
+    { let p = job.lock(); assert!(p.known && p.bytes == p.expected); }
+    let redo = back(steps(&job));
+    assert!(!moved.exists());
+    assert_eq!(fs::read(tree.join("a/data.bin")).unwrap(), data);
+    back(redo);
+    assert!(moved.exists() && !tree.exists());
+    fs::remove_dir_all(&moved).unwrap();
+    println!("Moving a tree between filesystems passed");
+
+    // Pause in the middle of a file.
+    let big = home.join("big.bin");
+    let data = pattern(100000000);
+    fs::write(&big, &data).unwrap();
+    let job = begin(&[&big], &disk, Operation::Move, true);
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(job.lock().bytes == 0);
+    job.lock().pause = false;
+    while job.lock().bytes == 0 { std::hint::spin_loop(); }
+    job.lock().pause = true;
+    std::thread::sleep(Duration::from_millis(120));
+    let middle = job.lock().bytes;
+    std::thread::sleep(Duration::from_millis(150));
+    { let p = job.lock(); assert!(middle > 0 && middle < 100000000 && p.bytes == middle && !p.finished); }
+    assert!(big.exists() && !disk.join("big.bin").exists());
+    job.lock().pause = false;
+    good(&job);
+    assert!(fs::read(disk.join("big.bin")).unwrap() == data);
+    assert!(!big.exists() && job.lock().idle > 100000);
+    println!("Pause in the middle of a file passed");
+
+    fs::rename(disk.join("big.bin"), disk.join("source.bin")).unwrap();
+    let big = disk.join("source.bin");
+    let start = |to: &Path, op: Operation| -> Job {
+        let job = begin(&[&big], to, op, false);
+        while job.lock().bytes == 0 { std::hint::spin_loop(); }
+        job.lock().pause = true;
+        std::thread::sleep(Duration::from_millis(80));
+        job
+    };
+    let job = start(&home, Operation::Move);
+    { let mut p = job.lock(); p.cancel = true; p.pause = false; }
+    finish(&job);
+    assert!(big.exists() && !home.join("source.bin").exists() && steps(&job).is_empty());
+    clean_folder(&home);
+    println!("Cancelling in the middle of a file passed");
+
+    // Another program takes the name while the copy is staged.
+    let job = start(&home, Operation::Copy);
+    put(&home.join("source.bin"), "someone else");
+    job.lock().pause = false;
+    answer(&job, Choice::KeepBoth, false);
+    good(&job);
+    assert_eq!(text_of(&home.join("source.bin")), "someone else");
+    assert!(fs::read(home.join("source (copy).bin")).unwrap() == data);
+    fs::remove_file(home.join("source.bin")).unwrap();
+    fs::remove_file(home.join("source (copy).bin")).unwrap();
+    println!("A collision during the copy passed");
+
+    // The source grows during a move. Nothing may be lost.
+    let job = start(&home, Operation::Move);
+    { use std::io::Write; fs::OpenOptions::new().append(true).open(&big).unwrap().write_all(b"more").unwrap(); }
+    job.lock().pause = false;
+    finish(&job);
+    assert_eq!(job.lock().errors.len(), 1);
+    assert_eq!(fs::metadata(&big).unwrap().len(), 100000004);
+    assert!(!home.join("source.bin").exists());
+    clean_folder(&home);
+    println!("A source that changes during the move passed");
+
+    let job = begin(&[&big], &full, Operation::Move, false);
+    finish(&job);
+    assert_eq!(job.lock().errors.len(), 1);
+    { let p = job.lock(); assert!(p.errors[0].contains("space"), "{:?}", p.errors); }
+    assert!(big.exists() && read(&full, true).unwrap().is_empty());
+    println!("A full destination passed");
+
+    // Permission errors keep the rest of the job going and can be retried.
+    let locked = home.join("locked");
+    fs::create_dir(&locked).unwrap();
+    let small = put(&home.join("small.txt"), "small");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    let job = begin(&[&small], &locked, Operation::Copy, false);
+    finish(&job);
+    assert_eq!(job.lock().failures.len(), 1);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    let failure = job.lock().failures[0].clone();
+    let retry = Arc::new(Mutex::new(Progress::new(1)));
+    run(vec![(inspect(failure.source.clone()), Some(failure.dest.clone()))], locked.clone(), Operation::Copy, retry.clone());
+    good(&retry);
+    assert_eq!(text_of(&locked.join("small.txt")), "small");
+    let secret = put(&home.join("mixed/secret"), "secret");
+    put(&home.join("mixed/open"), "open");
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0)).unwrap();
+    let job = begin(&[&home.join("mixed")], &disk, Operation::Move, false);
+    finish(&job);
+    assert_eq!(job.lock().errors.len(), 1);
+    assert!(home.join("mixed/open").exists() && secret.exists() && !disk.join("mixed").exists());
+    clean_folder(&disk);
+    println!("Permission errors and retry passed");
+
+    // Trash and create through the same history.
+    let job = begin(&[&small], &home, Operation::Trash, false);
+    good(&job);
+    assert!(!small.exists());
+    let redo = back(steps(&job));
+    assert_eq!(text_of(&small), "small");
+    back(redo);
+    assert!(!small.exists());
+    let folder = create(&home, "Fresh", true).unwrap();
+    let made = vec![Step::MadeFolder { path: folder.clone(), mode: 0o755 }];
+    put(&folder.join("added"), "later");
+    refused(made.clone());
+    assert!(folder.join("added").exists());
+    fs::remove_file(folder.join("added")).unwrap();
+    // Backups on another disk end with the history that needs them.
+    let note = put(&disk.join("note.txt"), "note");
+    let undone = back(vec![undo::appeared(&note)]);
+    assert!(!note.exists());
+    if let Step::Stashed { payload, .. } = &undone[0] { assert!(payload.exists()); trash::release(payload); assert!(!payload.exists()); }
+    back(back(made));
+    assert!(folder.is_dir());
+    println!("Undo of Trash and new folders passed");
+}

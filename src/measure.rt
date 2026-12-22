@@ -6,6 +6,8 @@ mod packages;
 mod file_tools;
 mod search;
 mod trash;
+mod undo;
+mod transfer;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::fs;
@@ -39,10 +41,7 @@ fn main() {
         for i in 0..128 { f.write_all(&data).unwrap(); }
         f.sync_all().unwrap();
     }
-    let job = Arc::new(Mutex::new(disk::Progress {
-        completed: 0, total: 1, bytes: 0, name: String::new(), cancel: false, child: 0,
-        finished: false, errors: Vec::new(), written: Vec::new(),
-    }));
+    let job = Arc::new(Mutex::new(disk::Progress::new(1)));
     let item = disk::inspect(source.clone());
     let before = now();
     disk::perform(&item, &dst, disk::Operation::Copy, &job).unwrap();

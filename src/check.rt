@@ -1,6 +1,8 @@
 #![targets("x86_64-linux")]
 mod disk;
 mod trash;
+mod undo;
+mod transfer;
 mod network;
 mod search;
 mod packages;
@@ -131,10 +133,8 @@ fn main() {
     fs::write(&large, &blob).unwrap();
     transfer(&large, &c, Operation::Copy, true);
     assert_eq!(fs::read(c.join("a > b & c.bin")).unwrap(), blob);
-    let progress = std::sync::Arc::new(std::sync::Mutex::new(Progress {
-        completed: 0, total: 1, bytes: 0, name: String::new(),
-        cancel: true, child: 0, finished: false, errors: Vec::new(), written: Vec::new(),
-    }));
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(Progress::new(1)));
+    progress.lock().cancel = true;
     assert!(perform(&inspect(large.clone()), &b, Operation::Copy, &progress).is_err());
     assert!(!b.join("a > b & c.bin").exists());
     assert!(read(&b, true).unwrap().iter().all(|x| !x.name.starts_with(".rattle-files-")));

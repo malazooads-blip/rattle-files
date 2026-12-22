@@ -286,7 +286,7 @@ extern "C" fn device_menu(w: P, event: P, data: P) -> i32 {
 impl App {
     pub fn manage_device(&mut self, action: usize) {
         let Some(device) = self.devices.target.take() else { return; };
-        if self.devices.busy() || self.devices.pending.is_some() || self.job.is_some() || self.connection.is_some() {
+        if self.devices.busy() || self.devices.pending.is_some() || self.busy() || self.connection.is_some() {
             self.notify("Wait for the current operation to finish.");
             return;
         }

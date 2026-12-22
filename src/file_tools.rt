@@ -136,8 +136,11 @@ pub fn extract(item: &Item, discard: bool, job: &Job) -> Result<PathBuf, String>
         });
     if result.is_err() { let _ = fs::remove_dir_all(&staged); }
     result?;
+    let step = crate::undo::appeared(&dest);
+    job.lock().steps.push(step);
     if discard {
-        trash::put(item).map_err(|e| format!("Extracted successfully, but the original ZIP was kept. {}", e))?;
+        let payload = trash::put(item).map_err(|e| format!("Extracted successfully, but the original ZIP was kept. {}", e))?;
+        job.lock().steps.push(crate::undo::Step::Stashed { path: item.path.clone(), payload });
     }
     Ok(dest)
 }

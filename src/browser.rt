@@ -170,10 +170,10 @@ impl App {
             self.insights(&rows);
             set_label(ui.status, &message);
             let selected = n != 0;
-            let running = self.job.is_some() || self.connection.is_some() || self.v.scan.is_some() || self.v.load.is_some() || self.devices.busy();
+            let running = self.busy() || self.connection.is_some() || self.v.scan.is_some() || self.v.load.is_some() || self.devices.busy();
             let bin = in_trash(&self.v.cwd);
             let network = in_network(&self.v.cwd);
-            let changing = self.job.is_some() || self.connection.is_some() || self.devices.busy();
+            let changing = self.connection.is_some() || self.devices.busy();
             let local = !special(&self.v.cwd);
             gtk_widget_set_visible(ui.server, if network { 1 } else { 0 });
             gtk_widget_set_visible(ui.restore, if bin && selected { 1 } else { 0 });
@@ -188,7 +188,7 @@ impl App {
                 gtk_widget_set_sensitive(w, if changing { 0 } else { 1 });
             }
             gtk_widget_set_visible(ui.spinner, if running { 1 } else { 0 });
-            gtk_widget_set_visible(ui.stop, if running && !self.devices.busy() && !(self.job.is_some() && self.operation == crate::Operation::Rpm) { 1 } else { 0 });
+            gtk_widget_set_visible(ui.stop, if running && !self.devices.busy() && !self.front_task().is_some_and(|t| t.op == crate::Operation::Rpm) { 1 } else { 0 });
             if running { gtk_spinner_start(ui.spinner); } else { gtk_spinner_stop(ui.spinner); }
             gtk_widget_set_sensitive(ui.back, if self.v.past.is_empty() { 0 } else { 1 });
             gtk_widget_set_sensitive(ui.forward, if self.v.future.is_empty() { 0 } else { 1 });
@@ -563,7 +563,7 @@ impl App {
         self.v.search.cancel();
         self.v.search.deep = false;
         self.v.cwd = folder;
-        if self.job.is_none() { self.notify(""); }
+        if !self.busy() { self.notify(""); }
         self.v.sorting = None;
         loader::discard(std::mem::take(&mut self.v.files));
         self.v.visible.clear();

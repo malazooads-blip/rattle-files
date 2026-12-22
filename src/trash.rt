@@ -45,33 +45,97 @@ fn cleanup(record: &Path) {
     }
 }
 
-pub fn put(item: &Item) -> Result<(), String> {
+pub fn put(item: &Item) -> Result<PathBuf, String> {
     let bin = folder()?;
-    let src = &item.path;
-    let Some(name) = src.file_name() else { return Err("Invalid file name.".to_string()); };
-    if !src.is_absolute() || src.starts_with(&bin) || bin.starts_with(src) {
-        return Err("Cannot move the app Trash into itself.".to_string());
-    }
     let meta = fs::metadata(&bin).map_err(|e| e.to_string())?;
     if item.identity.0 != meta.dev() {
         return Err("The app Trash is on another drive. The original was left in place.".to_string());
     }
-    let record = bin.join(format!("item-{}-{}", std::process::id(), unsafe { g_get_real_time() }));
-    fs::DirBuilder::new().mode(0o700).create(&record).map_err(|e| e.to_string())?;
+    keep(&bin, item)
+}
+
+// Move an item into a new record and return the path of its payload.
+fn keep(bin: &Path, item: &Item) -> Result<PathBuf, String> {
+    let src = &item.path;
+    let Some(name) = src.file_name() else { return Err("Invalid file name.".to_string()); };
+    if !src.is_absolute() || src.starts_with(bin) || bin.starts_with(src) {
+        return Err("Cannot move the app Trash into itself.".to_string());
+    }
+    let mut record = PathBuf::new();
+    for attempt in 0..100 {
+        record = bin.join(format!("item-{}-{}", std::process::id(), unsafe { g_get_real_time() }));
+        match fs::DirBuilder::new().mode(0o700).create(&record) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 99 =>
+                std::thread::sleep(std::time::Duration::from_millis(1)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
     let payload = record.join("files");
     if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&payload) {
         let _ = fs::remove_dir(&record);
         return Err(e.to_string());
     }
+    let target = payload.join(name);
     let result = fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
         .open(record.join("origin")).and_then(|mut f| {
             f.write_all(src.as_os_str().as_bytes())?;
             f.sync_all()
         }).map_err(|e| e.to_string())
         .and_then(|_| disk::unchanged(item))
-        .and_then(|_| disk::move_to(src, &payload.join(name)));
+        .and_then(|_| disk::move_to(src, &target));
     if result.is_err() { cleanup(&record); }
-    result
+    result.map(|_| target)
+}
+
+const STORE: &str = ".rattle-files-store-";
+
+// Set an item aside so it can come back. Items on the Trash filesystem go to
+// Trash. Others stay on their own filesystem, in a private folder as close to
+// its top as possible, because only a rename keeps them intact and is atomic.
+pub fn stash(path: &Path) -> Result<PathBuf, String> {
+    let item = disk::inspect(path.to_path_buf());
+    if !item.valid { return Err("The item is not available.".to_string()); }
+    let bin = folder()?;
+    if fs::metadata(&bin).map(|m| m.dev()).ok() == Some(item.identity.0) {
+        if let Ok(payload) = keep(&bin, &item) { return Ok(payload); }
+    }
+    let parent = path.parent().ok_or("Invalid file name.".to_string())?;
+    let mut places = Vec::new();
+    for place in parent.ancestors() {
+        match fs::metadata(place) { Ok(m) if m.dev() == item.identity.0 => places.push(place.to_path_buf()), _ => break }
+    }
+    let mut problem = "No private folder is available on this drive.".to_string();
+    for place in places.iter().rev() {
+        let store = place.join(format!("{}{}", STORE, unsafe { getuid() }));
+        let _ = fs::DirBuilder::new().mode(0o700).create(&store);
+        if !private(&store) { continue; }
+        match keep(&store, &item) {
+            Ok(payload) => return Ok(payload),
+            Err(e) => { problem = e; let _ = fs::remove_dir(&store); }
+        }
+    }
+    Err(problem)
+}
+
+pub fn unstash(payload: &Path, dest: &Path) -> Result<(), String> {
+    disk::move_to(payload, dest)?;
+    if let Some(record) = payload.parent().and_then(|p| p.parent()) {
+        cleanup(record);
+        if let Some(store) = record.parent() { if outside(store) { let _ = fs::remove_dir(store); } }
+    }
+    Ok(())
+}
+
+fn outside(store: &Path) -> bool { disk::basename(store).starts_with(STORE) }
+
+// Backups outside Trash have no other user interface. Delete them when the
+// history that could restore them ends.
+pub fn release(payload: &Path) {
+    let Some(record) = payload.parent().and_then(|p| p.parent()) else { return; };
+    let Some(store) = record.parent() else { return; };
+    if !outside(store) || !private(record) || !disk::basename(record).starts_with("item-") { return; }
+    if fs::remove_dir_all(record).is_ok() { let _ = fs::remove_dir(store); }
 }
 
 fn read_record(record: &Path) -> Option<Item> {

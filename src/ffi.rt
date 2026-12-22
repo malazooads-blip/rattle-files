@@ -112,6 +112,7 @@ unsafe extern "C" {
     pub fn gtk_widget_hide(widget: P);
     pub fn gtk_widget_set_visible(widget: P, show: i32);
     pub fn gtk_widget_get_visible(widget: P) -> i32;
+    pub fn gtk_button_set_image(button: P, image: P);
     pub fn gtk_widget_destroy(widget: P);
     pub fn gtk_widget_grab_focus(widget: P);
     pub fn gtk_widget_set_size_request(widget: P, w: i32, h: i32);
@@ -430,7 +431,7 @@ unsafe extern "C" {
     pub fn g_file_info_get_size(info: P) -> i64;
     pub fn g_file_info_has_attribute(info: P, key: S) -> i32;
     pub fn g_file_info_get_is_hidden(info: P) -> i32;
-    pub fn g_file_copy(from: P, to: P, flags: u32, cancel: P, progress: P, data: P, err: *mut *mut GError) -> i32;
+    pub fn g_file_copy(source: P, dest: P, flags: u32, cancel: P, progress: extern "C" fn(i64, i64, P), data: P, error: *mut *mut GError) -> i32;
 }
 
 unsafe extern "C" {

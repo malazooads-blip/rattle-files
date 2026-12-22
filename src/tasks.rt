@@ -1,0 +1,429 @@
+//! The queue behind every file operation. Transfers run one after another in
+//! the background, while quick changes such as Trash have their own lane and
+//! never wait for a long copy. Each finished action adds one history entry.
+use crate::{App, Item, Operation, disk};
+use crate::disk::{clean, display, z, Job, Progress};
+use crate::ffi::*;
+use crate::transfer::{Choice, Clash, Conflict};
+use crate::ui::*;
+use crate::undo::{Entry, Step};
+use crate::dialogs::{dialog, paragraph, buttons};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+// Button numbers: TASK + task * 4 + part.
+pub const TASK: usize = 3000000;
+const PAUSE: usize = 0;
+const STOP: usize = 1;
+const HISTORY_LIMIT: usize = 50;
+// Short operations finish before their row would be readable.
+const ROW_DELAY: i64 = 700000;
+const LONG: i64 = 3000000;
+
+#[derive(Drop)]
+struct Row { line: P, title: P, detail: P, bar: P, pause: P, paused: bool }
+
+#[derive(Drop)]
+pub struct Task {
+    id: usize,
+    pub op: Operation,
+    work: Vec<(Item, Option<PathBuf>)>,
+    base: PathBuf,
+    pub job: Job,
+    running: bool,
+    started: i64,
+    label: String,
+    left: Arc<Mutex<Vec<Step>>>,
+    cut: bool,
+    row: Option<Row>,
+}
+
+fn quick(op: Operation) -> bool {
+    matches!(op, Operation::Trash | Operation::Restore | Operation::Purge | Operation::Delete | Operation::Undo | Operation::Redo)
+}
+
+// Present participle, past tense and the name used in the Undo menu.
+fn words(op: Operation) -> (&'static str, &'static str, &'static str) {
+    match op {
+        Operation::Copy => ("Copying", "Copied", "copy"),
+        Operation::Move => ("Moving", "Moved", "move"),
+        Operation::Zip(_) => ("Extracting ZIP", "Extracted ZIP", "extraction"),
+        Operation::Convert(_) => ("Converting", "Converted", "conversion"),
+        Operation::Extract => ("Extracting AppImage", "Extracted AppImage", "extraction"),
+        Operation::Install => ("Installing AppImage", "Added to Applications", "installation"),
+        Operation::Rpm => ("Installing RPM", "RPM installed", "installation"),
+        Operation::Trash => ("Moving to Trash", "Moved to Trash", "move to Trash"),
+        Operation::Restore => ("Restoring", "Restored", "restore"),
+        Operation::Purge | Operation::Delete => ("Deleting permanently", "Deleted", "deletion"),
+        Operation::Undo => ("Undoing", "Undone", "undo"),
+        Operation::Redo => ("Redoing", "Redone", "redo"),
+    }
+}
+
+pub fn subject(names: &[String]) -> String {
+    if names.len() == 1 { format!("“{}”", names[0].chars().take(40).collect::<String>()) } else { format!("{} items", names.len()) }
+}
+
+fn describe(p: &Progress, seconds: f64) -> (String, Option<f64>) {
+    let known = p.known && p.expected > 0;
+    let fraction = if known { Some((p.bytes as f64 / p.expected as f64).min(1.0)) }
+        else if p.total > 1 { Some((p.completed as f64 / p.total as f64).min(1.0)) } else { None };
+    let mut line = if known {
+        format!("{:.0}%    ·    {} of {}", fraction.unwrap_or(0.0) * 100.0, disk::bytes(p.bytes), disk::bytes(p.expected))
+    } else if p.bytes > 0 { disk::bytes(p.bytes) }
+    else { format!("{} of {} completed", p.completed, p.total) };
+    if p.pause { line.push_str("    ·    Paused"); }
+    else if seconds > 0.25 && p.bytes > 0 {
+        let speed = p.bytes as f64 / seconds;
+        line.push_str(&format!("    ·    {}/s", disk::bytes(speed as u64)));
+        if known && p.expected > p.bytes { line.push_str(&format!("    ·    ~{} left", duration((p.expected - p.bytes) as f64 / speed))); }
+    }
+    (line, fraction)
+}
+
+fn duration(seconds: f64) -> String {
+    let n = seconds.max(1.0).min(3600000.0) as u64;
+    if n < 60 { format!("{} s", n) } else if n < 3600 { format!("{}:{:02} min", n / 60, n % 60) } else { format!("{}:{:02} h", n / 3600, n / 60 % 60) }
+}
+
+impl App {
+    pub fn busy(&self) -> bool { !self.tasks.is_empty() }
+
+    // The task shown in the status bar and stopped by Escape.
+    pub fn front_task(&self) -> Option<&Task> {
+        match self.tasks.iter().find(|t| t.running) { Some(task) => Some(task), None => self.tasks.first() }
+    }
+
+    pub fn submit(&mut self, work: Vec<(Item, Option<PathBuf>)>, base: PathBuf, op: Operation, label: String, steps: Vec<Step>) {
+        if work.is_empty() && steps.is_empty() { return; }
+        let mut progress = Progress::new(if work.is_empty() { steps.len() } else { work.len() });
+        progress.ask = true;
+        self.next_id += 1;
+        self.tasks.push(Task {
+            id: self.next_id, op, work, base, job: Arc::new(Mutex::new(progress)), running: false, started: 0, label,
+            left: Arc::new(Mutex::new(steps)), cut: false, row: None,
+        });
+        self.start_tasks();
+        self.status();
+        self.announce("Working…");
+    }
+
+    pub fn start_transfer(&mut self, items: Vec<Item>, destination: PathBuf, op: Operation) {
+        if self.devices.busy() { self.announce("Wait for the device operation to finish."); return; }
+        if items.is_empty() { return; }
+        let names: Vec<String> = items.iter().map(|i| clean(&i.name)).collect();
+        let label = format!("{} of {}", words(op).2, subject(&names));
+        let cut = self.cut && op == Operation::Move;
+        self.submit(items.into_iter().map(|i| (i, None)).collect(), destination, op, label, Vec::new());
+        if let Some(task) = self.tasks.last_mut() { task.cut = cut; }
+    }
+
+    fn start_tasks(&mut self) {
+        for lane in [false, true] {
+            if self.tasks.iter().any(|t| t.running && quick(t.op) == lane) { continue; }
+            let Some(task) = self.tasks.iter_mut().find(|t| !t.running && quick(t.op) == lane) else { continue; };
+            task.running = true;
+            task.started = unsafe { g_get_monotonic_time() };
+            let work = std::mem::take(&mut task.work);
+            if matches!(task.op, Operation::Undo | Operation::Redo) {
+                let steps = std::mem::take(&mut *task.left.lock());
+                disk::reverse(steps, task.left.clone(), task.job.clone());
+            } else { disk::run(work, task.base.clone(), task.op, task.job.clone()); }
+        }
+    }
+
+    pub fn cancel_task(&mut self, id: Option<usize>) {
+        let found = match id { Some(id) => self.tasks.iter().find(|t| t.id == id), None => self.front_task() };
+        let Some(task) = found else { return; };
+        if task.running && task.op == Operation::Rpm { self.announce("Use the system authorization dialog to cancel."); return; }
+        let mut state = task.job.lock();
+        state.cancel = true;
+        if !task.running { state.finished = true; }
+        if state.child != 0 { unsafe { g_subprocess_force_exit(state.child as P); } }
+        if state.download != 0 { unsafe { g_cancellable_cancel(state.download as P); } }
+    }
+
+    pub fn task_button(&mut self, number: usize) {
+        let (id, part) = (number / 4, number % 4);
+        if part == STOP { self.cancel_task(Some(id)); return; }
+        if part == PAUSE {
+            if let Some(task) = self.tasks.iter().find(|t| t.id == id) {
+                let mut state = task.job.lock();
+                state.pause = !state.pause;
+            }
+        }
+        self.show_tasks();
+    }
+
+    pub fn poll_tasks(&mut self) {
+        // Each question and result opens a modal dialog, so take one at a time.
+        let asking = self.tasks.iter().find(|t| {
+            let p = t.job.lock();
+            p.conflict.is_some() && p.answer.is_none() && !p.cancel
+        }).map(|t| t.job.clone());
+        if let Some(job) = asking {
+            let conflict = job.lock().conflict.clone();
+            if let Some(conflict) = conflict { self.ask_conflict(&job, &conflict); }
+        }
+        if let Some(index) = self.tasks.iter().position(|t| t.job.lock().finished) {
+            let task = self.tasks.remove(index);
+            self.start_tasks();
+            self.finish_task(task);
+        }
+        self.show_tasks();
+    }
+
+    fn show_tasks(&mut self) {
+        let now = unsafe { g_get_monotonic_time() };
+        let many = self.tasks.len() > 1;
+        let mut front = None;
+        for task in &mut self.tasks {
+            let p = task.job.lock();
+            let seconds = (now - task.started - p.idle) as f64 / 1000000.0;
+            let (line, fraction) = if task.running { describe(&p, seconds) } else { ("Waiting".to_string(), Some(0.0)) };
+            let title = if task.running {
+                format!("{} {} of {}   ·   {}", words(task.op).0, (p.completed + p.failures.len() + 1).min(p.total), p.total, clean(&p.name))
+            } else { format!("{} {}", words(task.op).0, p.total) };
+            if task.running && front.is_none() { front = Some((title.clone(), line.clone(), fraction)); }
+            let transfer = !quick(task.op) && task.op != Operation::Rpm;
+            if task.row.is_none() && transfer && (many || p.pause || now - task.started > ROW_DELAY) {
+                task.row = Some(unsafe { row(self.ui.transfers, task.id, matches!(task.op, Operation::Copy | Operation::Move), self.data) });
+            }
+            if let Some(row) = &mut task.row {
+                unsafe {
+                    let folder = format!("{}   →   {}", title, disk::clean(&disk::basename(&task.base)));
+                    set_label(row.title, if matches!(task.op, Operation::Copy | Operation::Move) { &folder } else { &title });
+                    tip(row.title, &display(&task.base));
+                    set_label(row.detail, &line);
+                    match fraction { Some(x) => gtk_progress_bar_set_fraction(row.bar, x), None => gtk_progress_bar_pulse(row.bar) }
+                    if row.paused != p.pause {
+                        row.paused = p.pause;
+                        gtk_button_set_image(row.pause, glyph(if p.pause { "media-playback-start-symbolic" } else { "media-playback-pause-symbolic" }, 15));
+                        tip(row.pause, if p.pause { "Resume" } else { "Pause" });
+                    }
+                }
+            }
+        }
+        let rows = self.tasks.iter().any(|t| t.row.is_some());
+        unsafe { gtk_widget_set_visible(self.ui.transfers, rows as i32); }
+        if let Some((title, line, fraction)) = front {
+            if !self.drag.over { self.announce(&title); }
+            unsafe {
+                set_label(self.ui.details, &line);
+                tip(self.ui.details, &line);
+                match fraction { Some(x) => gtk_progress_bar_set_fraction(self.ui.progress, x), None => gtk_progress_bar_pulse(self.ui.progress) }
+            }
+        }
+    }
+
+    fn finish_task(&mut self, task: Task) {
+        if let Some(row) = &task.row { unsafe { gtk_widget_destroy(row.line); } }
+        let elapsed = if task.running { (unsafe { g_get_monotonic_time() }) - task.started } else { 0 };
+        let (completed, skipped, cancelled, amount, errors, failures, written, steps) = {
+            let mut p = task.job.lock();
+            (p.completed, p.skipped, p.cancel, p.bytes, p.errors.clone(), std::mem::take(&mut p.failures),
+                std::mem::take(&mut p.written), std::mem::take(&mut p.steps))
+        };
+        let history = matches!(task.op, Operation::Undo | Operation::Redo);
+        let mut summary = if cancelled { "Cancelled".to_string() }
+            else if history { format!("{} {}", words(task.op).1, task.label) }
+            else {
+                let done = completed.saturating_sub(skipped);
+                format!("{}   ·   {} {}", words(task.op).1, done, if done == 1 { "item" } else { "items" })
+            };
+        if skipped > 0 && !cancelled { summary.push_str(&format!("   ·   {} skipped", skipped)); }
+        if task.cut || task.op == Operation::Trash {
+            self.clip.retain(|i| crate::network::remote(&i.path) || disk::unchanged(i).is_ok());
+            if self.owns_clipboard() { self.publish(); }
+        }
+        if history {
+            let left = std::mem::take(&mut *task.left.lock());
+            let undoing = task.op == Operation::Undo;
+            if !left.is_empty() {
+                let entry = Entry { label: task.label.clone(), steps: left };
+                if undoing { self.undo.push(entry); } else { self.redo.push(entry); }
+            }
+            if !steps.is_empty() {
+                let entry = Entry { label: task.label.clone(), steps };
+                if undoing { self.redo.push(entry); } else { self.undo.push(entry); }
+            }
+        } else { self.record_steps(task.label.clone(), steps); }
+
+        // Follow the result only when the user is unlikely to have gone on.
+        let here = written.iter().any(|p| p.parent() == Some(self.v.cwd.as_path()));
+        let recent = elapsed < LONG || unsafe { self.v.selected_count() } == 0;
+        if here && recent { if !history { self.clear_search(); } self.refresh(&written); }
+        else if here || !matches!(task.op, Operation::Copy) { let kept = self.paths(); self.refresh_to(crate::browser::Goal::keep(kept)); }
+        else { self.status(); }
+
+        if history && !errors.is_empty() && !cancelled {
+            let undoing = task.op == Operation::Undo;
+            let title = format!("Could not {} the {}", if undoing { "undo" } else { "redo" }, task.label);
+            if self.choice(&title, &errors.join("\n\n"), "Forget this action") {
+                let dropped = if undoing { self.undo.pop() } else { self.redo.pop() };
+                if let Some(entry) = dropped { release(&entry); }
+            }
+            summary = title;
+        } else if !errors.is_empty() {
+            let failed = errors.len();
+            let mut message = errors[..failed.min(5)].join("\n\n");
+            if failed > 5 { message.push_str(&format!("\n\nand {} more", failed - 5)); }
+            summary = format!("{} succeeded, {} failed", completed.saturating_sub(skipped), failed);
+            let transfer = matches!(task.op, Operation::Copy | Operation::Move);
+            if !cancelled {
+                if transfer {
+                    if self.choice(&summary, &message, "Retry") {
+                        let work = failures.into_iter().filter(|f| std::fs::symlink_metadata(&f.source).is_ok())
+                            .map(|f| (disk::inspect(f.source.clone()), Some(f.dest.clone()))).collect();
+                        self.submit(work, task.base.clone(), task.op, task.label.clone(), Vec::new());
+                    }
+                } else { self.error(&summary, &message); }
+            }
+        }
+        let size = if amount > 0 { format!("   ·   {}", disk::bytes(amount)) } else { String::new() };
+        self.activity.record(format!("{}{}   ·   {:.2} s", summary, size, elapsed as f64 / 1000000.0));
+        self.status();
+        self.announce(&summary);
+    }
+
+    pub fn record_steps(&mut self, label: String, steps: Vec<Step>) {
+        if steps.is_empty() { return; }
+        while let Some(entry) = self.redo.pop() { release(&entry); }
+        if self.undo.len() >= HISTORY_LIMIT { let old = self.undo.remove(0); release(&old); }
+        self.undo.push(Entry { label, steps });
+    }
+
+    pub fn travel(&mut self, undoing: bool) {
+        if self.devices.busy() { return; }
+        let entry = if undoing { self.undo.pop() } else { self.redo.pop() };
+        let Some(entry) = entry else { self.notify(if undoing { "Nothing to undo" } else { "Nothing to redo" }); return; };
+        let op = if undoing { Operation::Undo } else { Operation::Redo };
+        self.submit(Vec::new(), self.v.cwd.clone(), op, entry.label.clone(), entry.steps.clone());
+    }
+
+    pub fn forget_history(&mut self) {
+        while let Some(entry) = self.undo.pop() { release(&entry); }
+        while let Some(entry) = self.redo.pop() { release(&entry); }
+    }
+
+    // A message with one optional action. Returns true when it was chosen.
+    pub fn choice(&self, title: &str, message: &str, action: &str) -> bool {
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, title);
+            paragraph(pane, message);
+            gtk_dialog_add_button(dialog, z(action).as_ptr(), 1);
+            gtk_dialog_add_button(dialog, c"Close".as_ptr(), -7);
+            gtk_dialog_set_default_response(dialog, -7);
+            gtk_widget_show_all(dialog);
+            let yes = gtk_dialog_run(dialog) == 1;
+            gtk_widget_destroy(dialog);
+            yes
+        }
+    }
+
+    fn ask_conflict(&mut self, job: &Job, conflict: &Conflict) {
+        let title = match conflict.clash {
+            Clash::Folders => "Folder already exists",
+            Clash::Files => "File already exists",
+            Clash::Mixed => if conflict.dest.dir { "A folder has this name" } else { "A file has this name" },
+        };
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, title);
+            gtk_window_set_default_size(dialog, 620, -1);
+            if conflict.late { paragraph(pane, "Another program created this item while the transfer was running."); }
+            facts(pane, "Existing", &conflict.dest);
+            facts(pane, "Incoming", &conflict.source);
+            let line = gtk_box_new(0, 10);
+            pack(line, label("New name", "muted"), false);
+            let entry = gtk_entry_new();
+            let folder = conflict.source.dir && !conflict.source.link;
+            let free = crate::transfer::free_name(&conflict.dest.path, folder).map(|p| disk::basename(&p)).unwrap_or(conflict.dest.name.clone());
+            gtk_entry_set_text(entry, z(&free).as_ptr());
+            pack(line, entry, true);
+            pack(pane, line, false);
+            let all = gtk_check_button_new_with_label(z(match conflict.clash {
+                Clash::Folders => "Apply to all remaining folder conflicts",
+                Clash::Files => "Apply to all remaining file conflicts",
+                Clash::Mixed => "Apply to all remaining conflicts between a file and a folder",
+            }).as_ptr());
+            pack(pane, all, false);
+            gtk_dialog_add_button(dialog, c"Cancel transfer".as_ptr(), -6);
+            gtk_dialog_add_button(dialog, c"Skip".as_ptr(), 2);
+            gtk_dialog_add_button(dialog, c"Rename".as_ptr(), 4);
+            let mut main = gtk_dialog_add_button(dialog, c"Keep both".as_ptr(), 3);
+            let replace = gtk_dialog_add_button(dialog, c"Replace".as_ptr(), 1);
+            tip(replace, "The existing item stays recoverable with Undo.");
+            let merging = conflict.clash == Clash::Folders && !conflict.late;
+            if merging { main = gtk_dialog_add_button(dialog, c"Merge folders".as_ptr(), 5); }
+            class(main, "action", true);
+            gtk_dialog_set_default_response(dialog, if merging { 5 } else { 3 });
+            gtk_widget_show_all(dialog);
+            gtk_widget_grab_focus(main);
+            let warning = paragraph(pane, "");
+            class(warning, "danger", true);
+            loop {
+                let response = gtk_dialog_run(dialog);
+                let choice = match response {
+                    1 => Choice::Replace,
+                    2 => Choice::Skip,
+                    3 => Choice::KeepBoth,
+                    4 => {
+                        let name = disk::text(gtk_entry_get_text(entry));
+                        if let Err(e) = disk::check_name(&name) { set_label(warning, &e); gtk_widget_show(warning); continue; }
+                        Choice::Rename(name)
+                    }
+                    5 => Choice::Merge,
+                    _ => { job.lock().cancel = true; break; }
+                };
+                job.lock().answer = Some((choice, gtk_toggle_button_get_active(all) != 0));
+                break;
+            }
+            gtk_widget_destroy(dialog);
+        }
+    }
+}
+
+fn release(entry: &Entry) {
+    for step in &entry.steps { if let Step::Stashed { payload, .. } = step { crate::trash::release(payload); } }
+}
+
+unsafe fn facts(pane: P, title: &str, item: &Item) {
+    unsafe {
+        let line = gtk_box_new(0, 13);
+        pack(line, symbol(item.icon, 40), false);
+        let side = gtk_box_new(1, 2);
+        pack(side, label(title, "section"), false);
+        let path = short_label(&clean(&display(&item.path)), "strong", 62);
+        tip(path, &display(&item.path));
+        pack(side, path, false);
+        let mut text = item.kind.to_string();
+        if !item.dir { text.push_str(&format!("   ·   {}", disk::bytes(item.size))); }
+        if item.modified != 0 { text.push_str(&format!("   ·   {}", disk::date(item.modified))); }
+        pack(side, label(&text, "muted"), false);
+        pack(line, side, true);
+        pack(pane, line, false);
+    }
+}
+
+unsafe fn row(parent: P, id: usize, pausable: bool, data: P) -> Row {
+    unsafe {
+        let line = gtk_box_new(0, 10);
+        margin(line, 18, 4);
+        let side = gtk_box_new(1, 1);
+        let title = short_label("", "", 58);
+        let detail = short_label("", "sub", 58);
+        pack(side, title, false);
+        pack(side, detail, false);
+        pack(line, side, true);
+        let bar = gtk_progress_bar_new();
+        gtk_widget_set_size_request(bar, 170, -1);
+        gtk_widget_set_valign(bar, 3);
+        pack(line, bar, false);
+        let pause = tool(line, "media-playback-pause-symbolic", "Pause", TASK + id * 4 + PAUSE, data);
+        tool(line, "process-stop-symbolic", "Cancel this transfer", TASK + id * 4 + STOP, data);
+        pack(parent, line, false);
+        gtk_widget_show_all(line);
+        if !pausable { gtk_widget_hide(pause); }
+        Row { line, title, detail, bar, pause, paused: false }
+    }
+}

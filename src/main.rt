@@ -2,6 +2,9 @@
 #![targets("x86_64-linux")]
 mod disk;
 mod trash;
+mod undo;
+mod transfer;
+mod tasks;
 mod network;
 mod search;
 mod places;
@@ -31,7 +34,7 @@ mod activity;
 
 use std::path::{Path, PathBuf};
 use std::ptr;
-use disk::{Item, Operation, Job, text, z};
+use disk::{Item, Operation, text, z};
 use ffi::*;
 use ui::*;
 
@@ -64,8 +67,9 @@ struct App {
     delete_held: bool,
     clip: Vec<Item>,
     cut: bool,
-    job: Option<Job>,
-    operation: Operation,
+    tasks: Vec<tasks::Task>,
+    undo: Vec<undo::Entry>,
+    redo: Vec<undo::Entry>,
     notice_until: i64,
     ticks: usize,
 }
@@ -164,7 +168,7 @@ fn main() -> u8 {
             v: first, rest: Vec::new(), tabs: Vec::new(), tab: 0, closed: Vec::new(), background: false, next_id: 1,
             session_dirty: false, owns_session: !explicit, column_drag: None, closing: Vec::new(),
             delete_held: false, clip: Vec::new(), cut: false,
-            job: None, operation: Operation::Copy, notice_until: 0, ticks: 0,
+            tasks: Vec::new(), undo: Vec::new(), redo: Vec::new(), notice_until: 0, ticks: 0,
         };
         app.add_page(1, outer, 0);
         gtk_widget_show_all(win);

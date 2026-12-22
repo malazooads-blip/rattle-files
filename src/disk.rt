@@ -7,6 +7,8 @@ use std::io;
 use std::os::linux;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
+use crate::transfer::{Choice, Clash, Conflict, Failure};
+use crate::undo::Step;
 use std::sync::{Arc, Mutex};
 use crate::ffi::*;
 
@@ -263,158 +265,47 @@ pub fn launch(path: &Path) -> Result<(), String> {
 
 // Work on a separate thread so the window stays usable during large transfers.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Operation { Copy, Move, Trash, Restore, Purge, Delete, Extract, Install, Rpm, Zip(bool), Convert(crate::file_tools::Format) }
+pub enum Operation { Copy, Move, Trash, Restore, Purge, Delete, Extract, Install, Rpm, Zip(bool), Convert(crate::file_tools::Format), Undo, Redo }
 
 #[derive(Drop)]
 pub struct Progress {
     pub completed: usize,
     pub total: usize,
+    pub skipped: usize,
     pub bytes: u64,
+    // The size of all input, once `known`.
+    pub expected: u64,
+    pub known: bool,
     pub name: String,
     pub cancel: bool,
+    pub pause: bool,
+    // Microseconds spent paused or waiting for an answer.
+    pub idle: i64,
     pub child: usize,
+    pub download: usize,
     pub finished: bool,
     pub errors: Vec<String>,
+    pub failures: Vec<Failure>,
     pub written: Vec<PathBuf>,
+    pub steps: Vec<Step>,
+    // Without `ask` a name conflict is an error, as no one could answer.
+    pub ask: bool,
+    pub conflict: Option<Conflict>,
+    pub answer: Option<(Choice, bool)>,
+    pub policy: Vec<(Clash, Choice)>,
+}
+
+impl Progress {
+    pub fn new(total: usize) -> Progress {
+        Progress {
+            completed: 0, total, skipped: 0, bytes: 0, expected: 0, known: false, name: String::new(), cancel: false, pause: false,
+            idle: 0, child: 0, download: 0, finished: false, errors: Vec::new(), failures: Vec::new(), written: Vec::new(),
+            steps: Vec::new(), ask: false, conflict: None, answer: None, policy: Vec::new(),
+        }
+    }
 }
 
 pub type Job = Arc<Mutex<Progress>>;
-
-fn next_copy(source: &Path, base: &Path, folder: bool) -> Result<PathBuf, String> {
-    let raw = source.file_name().ok_or("This location cannot be copied.".to_string())?;
-    let original = base.join(raw);
-    if original != source { return Ok(original); }
-    let name = raw.to_str().ok_or("Rename this file to a UTF-8 name before duplicating it here.".to_string())?;
-    let mut stem = name;
-    let mut suffix = "";
-    if !folder {
-        if let Some(i) = name.rfind('.') {
-            if i != 0 {
-                stem = &name[..i];
-                suffix = &name[i..];
-            }
-        }
-    }
-    for i in 1..10001 {
-        let label = if i == 1 { "copy".to_string() } else { format!("copy {}", i) };
-        let candidate = base.join(format!("{} ({}){}", stem, label, suffix));
-        match fs::symlink_metadata(&candidate) {
-            Ok(_) => continue,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    Err("Choose a different destination.".to_string())
-}
-
-fn copy_data(source: &Path, dest: &Path, progress: &Job) -> io::Result<()> {
-    use std::io::{Read, Write};
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{OpenOptionsExt, DirBuilderExt, PermissionsExt};
-    let mut queue = vec![(source.to_path_buf(), dest.to_path_buf())];
-    let mut buffer = Vec::new();
-    let mut directories = Vec::new();
-    while let Some((input, output)) = queue.pop() {
-        if progress.lock().cancel { return Err(io::Error::other("Copy cancelled.")); }
-        let m = fs::symlink_metadata(&input)?;
-        if m.file_type().is_symlink() {
-            symlink(fs::read_link(&input)?, &output)?;
-        } else if m.is_dir() {
-            fs::DirBuilder::new().mode(0o700).create(&output)?;
-            directories.push((output.clone(), m.mode() & 0o777, m.modified().ok()));
-            for entry in fs::read_dir(&input)? {
-                let child = entry?;
-                queue.push((child.path(), output.join(child.file_name())));
-            }
-        } else if m.is_file() {
-            // O_NOFOLLOW and O_NONBLOCK protect against a last-minute link or FIFO.
-            let mut from = fs::OpenOptions::new().read(true).custom_flags(0x20800).open(&input)?;
-            let opened = from.metadata()?;
-            if !opened.is_file() || opened.dev() != m.dev() || opened.ino() != m.ino() {
-                return Err(io::Error::other("The source file changed during the copy."));
-            }
-            let mut to = fs::OpenOptions::new().write(true).create_new(true).mode(m.mode() & 0o777).open(&output)?;
-            let input_fd = from.as_raw_fd() as u32;
-            let output_fd = to.as_raw_fd() as u32;
-            let mut copied = 0u64;
-            // Linux FICLONE creates an independent copy-on-write file. Fall
-            // back to bounded kernel transfers, then ordinary reads/writes.
-            if opened.len() > 0 && linux::ioctl_ficlone(output_fd, 0x40049409, input_fd) == 0 {
-                copied = opened.len();
-                progress.lock().bytes += copied;
-            }
-            while copied < opened.len() {
-                if progress.lock().cancel { return Err(io::Error::other("Copy cancelled.")); }
-                let chunk = (opened.len() - copied).min(8388608) as usize;
-                let n = linux::copy_file_range(input_fd, None, output_fd, None, chunk, 0);
-                if n <= 0 { break; }
-                copied += n as u64;
-                progress.lock().bytes += n as u64;
-            }
-            if copied < opened.len() && buffer.is_empty() { buffer = vec![0u8; 524288]; }
-            while copied < opened.len() {
-                if progress.lock().cancel { return Err(io::Error::other("Copy cancelled.")); }
-                let n = from.read(&mut buffer)?;
-                if n == 0 { break; }
-                to.write_all(&buffer[..n])?;
-                copied += n as u64;
-                progress.lock().bytes += n as u64;
-            }
-            to.flush()?;
-            let end = from.metadata()?;
-            if to.metadata()?.len() != copied || end.len() != copied || opened.len() != copied || opened.mtime() != end.mtime() || opened.mtime_nsec() != end.mtime_nsec() {
-                return Err(io::Error::other("The source changed during the copy. Try again."));
-            }
-            if let Ok(time) = opened.modified() { let _ = to.set_modified(time); }
-        } else {
-            return Err(io::Error::other("Special files cannot be copied."));
-        }
-    }
-    // Apply final folder attributes after populating each directory.
-    while let Some((path, mode, modified)) = directories.pop() {
-        let dir = fs::OpenOptions::new().read(true).custom_flags(0x30000).open(&path)?;
-        if let Some(time) = modified { let _ = dir.set_modified(time); }
-        let _ = dir.set_permissions(fs::Permissions::from_mode(mode & 0o755));
-    }
-    Ok(())
-}
-
-pub fn copy_to(item: &Item, base: &Path, job: &Job) -> Result<PathBuf, String> {
-    use std::os::unix::fs::DirBuilderExt;
-    let src = &item.path;
-    let remote = crate::network::remote(src);
-    if remote { check_name(&item.name)?; }
-    if !remote && item.dir && !item.link {
-        let parent = fs::canonicalize(base).map_err(|e| e.to_string())?;
-        let original = fs::canonicalize(src).map_err(|e| e.to_string())?;
-        if parent.starts_with(&original) {
-            return Err("Choose a destination outside the source folder.".to_string());
-        }
-    }
-    let dest = if remote { base.join(&item.name) } else { next_copy(src, base, item.dir)? };
-    if fs::symlink_metadata(&dest).is_ok() {
-        return Err("An item with this name already exists. Nothing was replaced.".to_string());
-    }
-    // Stage inside a new private directory. Publish only a completed copy.
-    let staging = base.join(format!(".rattle-files-{}-{}", std::process::id(), unsafe { g_get_monotonic_time() }));
-    fs::DirBuilder::new().mode(0o700).create(&staging).map_err(|e| e.to_string())?;
-    let payload = staging.join("contents");
-    let created = fs::symlink_metadata(&staging).map_err(|e| e.to_string())?;
-    let copied = if remote { crate::network::download(item, &payload) }
-        else { copy_data(src, &payload, job).map_err(|e| e.to_string()) };
-    let result = copied
-        .and_then(|_| if job.lock().cancel { Err("Copy cancelled.".to_string()) } else { Ok(()) })
-        .and_then(|_| move_to(&payload, &dest));
-    // Only this operation's private staging area can ever be removed.
-    if let Ok(current) = fs::symlink_metadata(&staging) {
-        if current.is_dir() && current.dev() == created.dev() && current.ino() == created.ino() {
-            if result.is_ok() { let _ = fs::remove_dir(&staging); }
-            else { let _ = fs::remove_dir_all(&staging); }
-        }
-    }
-    result?;
-    Ok(dest)
-}
 
 pub fn perform(item: &Item, base: &Path, op: Operation, progress: &Job) -> Result<Option<PathBuf>, String> {
     if crate::network::remote(&item.path) {
@@ -422,15 +313,19 @@ pub fn perform(item: &Item, base: &Path, op: Operation, progress: &Job) -> Resul
     } else { unchanged(item)?; }
     match op {
         Operation::Trash => {
-            crate::trash::put(item)?;
+            let payload = crate::trash::put(item)?;
+            progress.lock().steps.push(Step::Stashed { path: item.path.clone(), payload });
             Ok(None)
         }
         Operation::Zip(trash) => crate::file_tools::extract(item, trash, progress).map(Some),
-        Operation::Convert(format) => crate::file_tools::convert(item, format, progress).map(Some),
-        Operation::Extract => Ok(Some(crate::packages::extract(item, progress)?)),
+        Operation::Convert(format) => crate::file_tools::convert(item, format, progress).map(|p| made(p, progress)),
+        Operation::Extract => crate::packages::extract(item, progress).map(|p| made(p, progress)),
         Operation::Install => Ok(Some(crate::packages::install(item, progress)?)),
         Operation::Rpm => { crate::packages::install_rpm(item)?; Ok(None) }
-        Operation::Restore => crate::trash::finish(item, true),
+        Operation::Restore => match crate::trash::finish(item, true)? {
+            Some(path) => Ok(made(path, progress)),
+            None => Ok(None),
+        },
         Operation::Purge => crate::trash::finish(item, false),
         Operation::Delete => {
             let path = &item.path;
@@ -466,37 +361,73 @@ pub fn perform(item: &Item, base: &Path, op: Operation, progress: &Job) -> Resul
             }
             Ok(None)
         }
-        Operation::Move => {
-            let name = item.path.file_name().ok_or("This location cannot be moved.".to_string())?;
-            let dest = base.join(name);
-            if dest != item.path { move_to(&item.path, &dest)?; }
-            Ok(Some(dest))
+        Operation::Copy | Operation::Move => {
+            let dest = if crate::network::remote(&item.path) { check_name(&item.name)?; base.join(&item.name) }
+                else { base.join(item.path.file_name().ok_or("This location cannot be copied or moved.".to_string())?) };
+            crate::transfer::place(item, &dest, op == Operation::Move, progress)
         }
-        Operation::Copy => Ok(Some(copy_to(item, base, progress)?)),
+        Operation::Undo | Operation::Redo => Ok(None),
     }
 }
 
+fn made(path: PathBuf, progress: &Job) -> Option<PathBuf> {
+    let step = crate::undo::appeared(&path);
+    progress.lock().steps.push(step);
+    Some(path)
+}
+
 pub fn start(items: Vec<Item>, base: PathBuf, op: Operation) -> Job {
-    let job = Arc::new(Mutex::new(Progress {
-        completed: 0, total: items.len(), bytes: 0, name: String::new(),
-        cancel: false, child: 0, finished: false, errors: Vec::new(), written: Vec::new(),
-    }));
-    let state = job.clone();
+    let job = Arc::new(Mutex::new(Progress::new(items.len())));
+    let work = items.into_iter().map(|item| (item, None)).collect();
+    run(work, base, op, job.clone());
+    job
+}
+
+// Each item goes into `base` unless it names its own destination.
+pub fn run(work: Vec<(Item, Option<PathBuf>)>, base: PathBuf, op: Operation, state: Job) {
     std::thread::spawn_detached(move || {
-        for item in items {
+        if matches!(op, Operation::Copy | Operation::Move) {
+            let items: Vec<Item> = work.iter().map(|w| w.0.clone()).collect();
+            crate::transfer::measure(&items, &base, op == Operation::Move, &state);
+        }
+        for (item, target) in work {
             if state.lock().cancel { break; }
             state.lock().name = item.name.clone();
-            let result = perform(&item, &base, op, &state);
+            let result = match &target {
+                Some(dest) if matches!(op, Operation::Copy | Operation::Move) =>
+                    unchanged(&item).and_then(|_| crate::transfer::place(&item, dest, op == Operation::Move, &state)),
+                _ => perform(&item, &base, op, &state),
+            };
             let mut status = state.lock();
             match result {
                 Ok(written) => {
                     status.completed += 1;
                     if let Some(dest) = written { status.written.push(dest); }
                 }
-                Err(e) => status.errors.push(format!("{} — {}", clean(&item.name), e)),
+                Err(message) => {
+                    if status.cancel && message == crate::transfer::CANCELLED { break; }
+                    let dest = target.unwrap_or_else(|| base.join(item.path.file_name().unwrap_or_default()));
+                    status.failures.push(Failure { source: item.path.clone(), dest, message });
+                }
             }
         }
-        state.lock().finished = true;
+        let mut status = state.lock();
+        status.errors = status.failures.iter().map(|f| format!("{} — {}", clean(&basename(&f.source)), f.message)).collect();
+        status.conflict = None;
+        status.finished = true;
     });
-    job
+}
+
+// Undo or redo one entry. `steps` returns what can be reversed next and
+// `failures` the reason for stopping early.
+pub fn reverse(steps: Vec<Step>, left: Arc<Mutex<Vec<Step>>>, state: Job) {
+    std::thread::spawn_detached(move || {
+        let (remaining, done, problem) = crate::undo::reverse(steps, &state);
+        *left.lock() = remaining;
+        let mut status = state.lock();
+        status.written = crate::undo::places(&done);
+        status.steps = done;
+        if let Some(message) = problem { status.errors.push(message); }
+        status.finished = true;
+    });
 }

@@ -1,0 +1,467 @@
+//! Copy and move with conflict choices. Copies are staged in a private folder
+//! beside the destination and published with one atomic rename. A move to
+//! another filesystem removes its source only after the complete copy was
+//! published and the source proved unchanged.
+use crate::disk::{self, Item, Job};
+use crate::{network, trash, undo};
+use crate::undo::Step;
+use crate::ffi::*;
+use std::fs;
+use std::io;
+use std::os::linux;
+use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+pub const CANCELLED: &str = "Cancelled.";
+const EXISTS: isize = -17;
+const OTHER_DISK: isize = -18;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Clash { Files, Folders, Mixed }
+
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub enum Choice { Replace, Skip, KeepBoth, Rename(String), Merge }
+
+#[derive(Clone, Drop)]
+pub struct Conflict { pub clash: Clash, pub source: Item, pub dest: Item, pub late: bool }
+
+// Enough to try the same item again.
+#[derive(Clone, Drop)]
+pub struct Failure { pub source: PathBuf, pub dest: PathBuf, pub message: String }
+
+// What the copy read. The source is deleted only while all of it still holds.
+#[derive(Drop)]
+struct Seen { path: PathBuf, dir: bool, mode: u32, state: [i64; 7] }
+
+fn state(m: &fs::Metadata) -> [i64; 7] {
+    [m.dev() as i64, m.ino() as i64, m.len() as i64, m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()]
+}
+
+// Wait here while paused. Fails once the job is cancelled.
+pub fn hold(job: &Job) -> Result<(), String> {
+    let mut waited = false;
+    loop {
+        {
+            let mut p = job.lock();
+            if waited { p.idle += 40000; }
+            if p.cancel { return Err(CANCELLED.to_string()); }
+            if !p.pause { return Ok(()); }
+        }
+        waited = true;
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn hold_io(job: &Job) -> io::Result<()> { hold(job).map_err(io::Error::other) }
+
+fn rename(from: &Path, to: &Path) -> isize {
+    let (from, to) = (disk::path_z(from), disk::path_z(to));
+    linux::renameat2(4294967196, from.as_bytes_with_nul(), 4294967196, to.as_bytes_with_nul(), 1) as isize
+}
+
+fn reason(code: isize) -> String {
+    if code == EXISTS { return "An item with this name already exists. Nothing was replaced.".to_string(); }
+    io::Error::from_raw_os_error((-code) as i32).to_string()
+}
+
+pub fn free_name(wanted: &Path, folder: bool) -> Result<PathBuf, String> {
+    let name = wanted.file_name().and_then(|n| n.to_str()).ok_or("Rename this item to a UTF-8 name first.".to_string())?;
+    let base = wanted.parent().ok_or("Invalid destination.".to_string())?;
+    let split = if folder { name.len() } else { match name.rfind('.') { Some(i) if i != 0 => i, _ => name.len() } };
+    for i in 1..10001 {
+        let label = if i == 1 { "copy".to_string() } else { format!("copy {}", i) };
+        let candidate = base.join(format!("{} ({}){}", &name[..split], label, &name[split..]));
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(e.to_string()),
+            Ok(_) => {}
+        }
+    }
+    Err("Choose a different destination.".to_string())
+}
+
+// Count files and bytes first, so progress has a total. Unreadable parts are
+// reported later by the transfer itself.
+pub fn measure(items: &[Item], base: &Path, moving: bool, job: &Job) {
+    let device = fs::metadata(base).map(|m| m.dev()).unwrap_or(0);
+    let (mut size, mut known) = (0u64, true);
+    let mut queue = Vec::new();
+    for item in items {
+        if network::remote(&item.path) { known = item.size > 0 && known; size = size.saturating_add(item.size); }
+        else if !(moving && item.identity.0 == device) { queue.push(item.path.clone()); }
+    }
+    let mut count = 0usize;
+    while let Some(path) = queue.pop() {
+        count += 1;
+        if count % 256 == 0 {
+            let mut p = job.lock();
+            if p.cancel { return; }
+            p.name = format!("{} items found", count);
+        }
+        let Ok(m) = fs::symlink_metadata(&path) else { continue; };
+        if m.is_file() { size = size.saturating_add(m.len()); }
+        else if m.is_dir() {
+            let Ok(list) = fs::read_dir(&path) else { continue; };
+            for entry in list.flatten() { queue.push(entry.path()); }
+        }
+    }
+    let mut p = job.lock();
+    p.expected = size;
+    p.known = known && size > 0;
+}
+
+fn copy_attributes(from: u32, to: u32) {
+    // User attributes hold tags and comments. Failing to keep them is not an
+    // error, because many filesystems do not support them.
+    let mut names = vec![0u8; 4096];
+    let n = linux::flistxattr(from, &mut names);
+    if n <= 0 { return; }
+    for name in names[..(n as usize).min(4096)].split(|b| *b == 0) {
+        if !name.starts_with(b"user.") { continue; }
+        let mut key = name.to_vec();
+        key.push(0);
+        let mut value = vec![0u8; 65536];
+        let len = linux::fgetxattr(from, &key, &mut value);
+        if len >= 0 { let _ = linux::fsetxattr(to, &key, Some(&value[..(len as usize).min(65536)]), (len as usize).min(65536), 0); }
+    }
+}
+
+fn copy_tree(source: &Path, dest: &Path, durable: bool, job: &Job) -> io::Result<Vec<Seen>> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut queue = vec![(source.to_path_buf(), dest.to_path_buf())];
+    let mut buffer = Vec::new();
+    let mut folders = Vec::new();
+    let mut seen = Vec::new();
+    while let Some((input, output)) = queue.pop() {
+        hold_io(job)?;
+        let m = fs::symlink_metadata(&input)?;
+        seen.push(Seen { path: input.clone(), dir: m.is_dir(), mode: m.mode(), state: state(&m) });
+        if m.file_type().is_symlink() {
+            symlink(fs::read_link(&input)?, &output)?;
+        } else if m.is_dir() {
+            fs::DirBuilder::new().mode(0o700).create(&output)?;
+            folders.push((output.clone(), m.mode() & 0o777, m.modified().ok()));
+            for entry in fs::read_dir(&input)? {
+                let child = entry?;
+                queue.push((child.path(), output.join(child.file_name())));
+            }
+        } else if m.is_file() {
+            job.lock().name = disk::basename(&input);
+            // O_NOFOLLOW and O_NONBLOCK protect against a last-minute link or FIFO.
+            let mut from = fs::OpenOptions::new().read(true).custom_flags(0x20800).open(&input)?;
+            let opened = from.metadata()?;
+            if !opened.is_file() || opened.dev() != m.dev() || opened.ino() != m.ino() {
+                return Err(io::Error::other("The source file changed during the copy."));
+            }
+            let mut to = fs::OpenOptions::new().write(true).create_new(true).mode(m.mode() & 0o777).open(&output)?;
+            let (input_fd, output_fd) = (from.as_raw_fd() as u32, to.as_raw_fd() as u32);
+            let mut copied = 0u64;
+            // Linux FICLONE creates an independent copy-on-write file. Fall
+            // back to bounded kernel transfers, then ordinary reads/writes.
+            if opened.len() > 0 && linux::ioctl_ficlone(output_fd, 0x40049409, input_fd) == 0 {
+                copied = opened.len();
+                job.lock().bytes += copied;
+            }
+            while copied < opened.len() {
+                hold_io(job)?;
+                let chunk = (opened.len() - copied).min(8388608) as usize;
+                let n = linux::copy_file_range(input_fd, None, output_fd, None, chunk, 0);
+                if n <= 0 { break; }
+                copied += n as u64;
+                job.lock().bytes += n as u64;
+            }
+            if copied < opened.len() && buffer.is_empty() { buffer = vec![0u8; 524288]; }
+            while copied < opened.len() {
+                hold_io(job)?;
+                let n = from.read(&mut buffer)?;
+                if n == 0 { break; }
+                to.write_all(&buffer[..n])?;
+                copied += n as u64;
+                job.lock().bytes += n as u64;
+            }
+            to.flush()?;
+            let end = from.metadata()?;
+            if to.metadata()?.len() != copied || state(&end)[..5] != state(&opened)[..5] || opened.len() != copied {
+                return Err(io::Error::other("The source changed during the copy. Try again."));
+            }
+            copy_attributes(input_fd, output_fd);
+            if let Ok(time) = opened.modified() { let _ = to.set_modified(time); }
+            if durable { to.sync_all()?; }
+        } else {
+            return Err(io::Error::other("Special files cannot be copied."));
+        }
+    }
+    // Apply final folder attributes after populating each directory.
+    while let Some((path, mode, modified)) = folders.pop() {
+        let dir = fs::OpenOptions::new().read(true).custom_flags(0x30000).open(&path)?;
+        if let Some(time) = modified { let _ = dir.set_modified(time); }
+        let _ = dir.set_permissions(fs::Permissions::from_mode(mode & 0o755));
+        if durable { dir.sync_all()?; }
+    }
+    Ok(seen)
+}
+
+#[derive(Drop)]
+struct Stage { folder: PathBuf, mark: undo::Mark, payload: PathBuf }
+
+impl Stage {
+    fn new(base: &Path) -> Result<Stage, String> {
+        let folder = base.join(format!(".rattle-files-{}-{}", std::process::id(), unsafe { g_get_monotonic_time() }));
+        fs::DirBuilder::new().mode(0o700).create(&folder).map_err(|e| e.to_string())?;
+        let mark = undo::mark(&folder).ok_or("The destination disappeared.".to_string())?;
+        let payload = folder.join("contents");
+        Ok(Stage { folder, mark, payload })
+    }
+
+    // Only this operation's private staging area can ever be removed.
+    fn clear(&self) {
+        if undo::mark(&self.folder) == Some(self.mark) && fs::remove_dir(&self.folder).is_err() {
+            let _ = fs::remove_dir_all(&self.folder);
+        }
+    }
+}
+
+// Delete exactly what was copied. Anything added or edited meanwhile stops
+// this before the first deletion, or leaves its folder in place.
+fn remove_source(seen: &[Seen]) -> Result<(), String> {
+    let kept = "Copied, but the original changed during the move and was kept.";
+    for entry in seen {
+        match fs::symlink_metadata(&entry.path) {
+            Ok(m) if state(&m) == entry.state => {}
+            _ => return Err(kept.to_string()),
+        }
+    }
+    for entry in seen.iter().rev() {
+        let result = if entry.dir { fs::remove_dir(&entry.path) } else { fs::remove_file(&entry.path) };
+        result.map_err(|e| format!("Copied, but part of the original could not be removed. {}", e))?;
+    }
+    Ok(())
+}
+
+// Move without choices, for undo. Works across filesystems.
+pub fn relocate(from: &Path, to: &Path, job: &Job) -> Result<(), String> {
+    let code = rename(from, to);
+    if code == 0 { return Ok(()); }
+    if code != OTHER_DISK { return Err(reason(code)); }
+    let stage = Stage::new(to.parent().ok_or("Invalid destination.".to_string())?)?;
+    let result = copy_tree(from, &stage.payload, true, job).map_err(|e| e.to_string()).and_then(|seen| {
+        let code = rename(&stage.payload, to);
+        if code == 0 { Ok(seen) } else { Err(reason(code)) }
+    });
+    stage.clear();
+    remove_source(&result?)
+}
+
+fn decide(source: &Path, dest: &Path, late: bool, job: &Job) -> Result<Choice, String> {
+    let conflict = {
+        let source = disk::inspect(source.to_path_buf());
+        let dest = disk::inspect(dest.to_path_buf());
+        let clash = match (source.dir && !source.link, dest.dir && !dest.link) {
+            (true, true) => Clash::Folders,
+            (false, false) => Clash::Files,
+            _ => Clash::Mixed,
+        };
+        Conflict { clash, source, dest, late }
+    };
+    let clash = conflict.clash;
+    {
+        let mut p = job.lock();
+        if !p.ask { return Err(reason(EXISTS)); }
+        let known = p.policy.iter().find(|(c, _)| *c == clash).map(|(_, choice)| choice.clone());
+        if let Some(choice) = known {
+            if !(late && choice == Choice::Merge) { return Ok(choice); }
+        }
+        p.answer = None;
+        p.conflict = Some(conflict);
+    }
+    loop {
+        std::thread::sleep(Duration::from_millis(30));
+        let mut p = job.lock();
+        p.idle += 30000;
+        if p.cancel { p.conflict = None; return Err(CANCELLED.to_string()); }
+        if let Some((choice, all)) = p.answer.take() {
+            p.conflict = None;
+            if all && !matches!(choice, Choice::Rename(_)) { p.policy.push((clash, choice.clone())); }
+            return Ok(choice);
+        }
+    }
+}
+
+// Returns the destination that now holds the item, or None when skipped.
+pub fn place(item: &Item, wanted: &Path, moving: bool, job: &Job) -> Result<Option<PathBuf>, String> {
+    hold(job)?;
+    let source = &item.path;
+    let remote = network::remote(source);
+    let mut dest = wanted.to_path_buf();
+    let base = dest.parent().ok_or("Invalid destination.".to_string())?.to_path_buf();
+    let folder = item.dir && !item.link;
+    if !remote {
+        if *source == dest {
+            if moving { return Ok(Some(dest)); }
+            dest = free_name(&dest, folder)?;
+        }
+        if folder {
+            let parent = fs::canonicalize(&base).map_err(|e| e.to_string())?;
+            let original = fs::canonicalize(source).map_err(|e| e.to_string())?;
+            if parent.starts_with(&original) { return Err("Choose a destination outside the source folder.".to_string()); }
+        }
+    }
+    let mut replace = false;
+    if fs::symlink_metadata(&dest).is_ok() {
+        match settle(item, &mut dest, &mut replace, false, job)? {
+            Settled::Go => {}
+            Settled::Skip => { skipped(item, job); return Ok(None); }
+            Settled::Merge => { merge(item, &dest, moving, job)?; return Ok(Some(dest)); }
+        }
+    }
+    let mut stage = None;
+    let mut seen = Vec::new();
+    loop {
+        // Publish the staged copy, or the source itself for a simple move.
+        if stage.is_none() && !moving || remote && stage.is_none() {
+            let (made, list) = prepare(item, &base, remote, moving, job)?;
+            stage = Some(made);
+            seen = list;
+        }
+        let ready = match &stage { Some(s) => s.payload.clone(), None => source.clone() };
+        if let Err(e) = hold(job) { if let Some(s) = &stage { s.clear(); } return Err(e); }
+        let mut stashed = None;
+        if replace && fs::symlink_metadata(&dest).is_ok() {
+            match trash::stash(&dest) {
+                Ok(payload) => stashed = Some(payload),
+                Err(e) => {
+                    if let Some(s) = &stage { s.clear(); }
+                    return Err(format!("The existing item could not be kept safe, so it was not replaced. {}", e));
+                }
+            }
+        }
+        let code = rename(&ready, &dest);
+        if code == 0 {
+            if let Some(payload) = stashed { job.lock().steps.push(Step::Stashed { path: dest.clone(), payload }); }
+            break;
+        }
+        if let Some(payload) = &stashed {
+            if let Err(e) = trash::unstash(payload, &dest) {
+                job.lock().steps.push(Step::Stashed { path: dest.clone(), payload: payload.clone() });
+                if let Some(s) = &stage { s.clear(); }
+                return Err(format!("{} The replaced item is in Trash. {}", reason(code), e));
+            }
+        }
+        if code == OTHER_DISK && stage.is_none() {
+            let (made, list) = prepare(item, &base, remote, moving, job)?;
+            stage = Some(made);
+            seen = list;
+            continue;
+        }
+        if code == EXISTS {
+            // Another program created this name after the check.
+            replace = false;
+            match settle(item, &mut dest, &mut replace, true, job) {
+                Ok(Settled::Go) => continue,
+                Ok(_) => { if let Some(s) = &stage { s.clear(); } return Ok(None); }
+                Err(e) => { if let Some(s) = &stage { s.clear(); } return Err(e); }
+            }
+        }
+        if let Some(s) = &stage { s.clear(); }
+        return Err(reason(code));
+    }
+    if let Some(s) = &stage { s.clear(); }
+    if !moving || remote {
+        let step = undo::appeared(&dest);
+        job.lock().steps.push(step);
+        return Ok(Some(dest));
+    }
+    if stage.is_some() {
+        if let Err(e) = remove_source(&seen) {
+            let step = undo::appeared(&dest);
+            let mut p = job.lock();
+            p.steps.push(step);
+            p.written.push(dest);
+            return Err(e);
+        }
+    }
+    let mark = undo::mark(&dest).unwrap_or((0, 0));
+    job.lock().steps.push(Step::Moved { from: source.clone(), to: dest.clone(), mark });
+    Ok(Some(dest))
+}
+
+fn prepare(item: &Item, base: &Path, remote: bool, durable: bool, job: &Job) -> Result<(Stage, Vec<Seen>), String> {
+    let stage = Stage::new(base)?;
+    let before = job.lock().bytes;
+    let result = if remote { network::download(item, &stage.payload, job).map(|_| Vec::new()) }
+        else { copy_tree(&item.path, &stage.payload, durable, job).map_err(|e| e.to_string()) };
+    match result {
+        Ok(seen) => Ok((stage, seen)),
+        Err(e) => {
+            stage.clear();
+            let mut p = job.lock();
+            p.bytes = before;
+            Err(if p.cancel { CANCELLED.to_string() } else { e })
+        }
+    }
+}
+
+#[derive(Drop)]
+enum Settled { Go, Skip, Merge }
+
+// Ask until the answer leads to a destination that can be used.
+fn settle(item: &Item, dest: &mut PathBuf, replace: &mut bool, late: bool, job: &Job) -> Result<Settled, String> {
+    let folder = item.dir && !item.link;
+    loop {
+        match decide(&item.path, dest, late, job)? {
+            Choice::Skip => return Ok(Settled::Skip),
+            Choice::KeepBoth => { *dest = free_name(dest, folder)?; return Ok(Settled::Go); }
+            Choice::Rename(name) => {
+                disk::check_name(&name)?;
+                *dest = dest.with_file_name(&name);
+                if fs::symlink_metadata(&*dest).is_err() { return Ok(Settled::Go); }
+            }
+            Choice::Merge => {
+                let there = fs::symlink_metadata(&*dest).map_err(|e| e.to_string())?;
+                if !folder || !there.is_dir() || late { return Err("Only two folders can be merged.".to_string()); }
+                return Ok(Settled::Merge);
+            }
+            Choice::Replace => {
+                if item.path.starts_with(&*dest) || undo::mark(&item.path) == undo::mark(dest) && !network::remote(&item.path) {
+                    return Err("The source is inside the item it would replace.".to_string());
+                }
+                *replace = true;
+                return Ok(Settled::Go);
+            }
+        }
+    }
+}
+
+fn skipped(item: &Item, job: &Job) {
+    let mut p = job.lock();
+    p.skipped += 1;
+    if !item.dir { p.expected = p.expected.saturating_sub(item.size).max(p.bytes); }
+}
+
+fn merge(item: &Item, dest: &Path, moving: bool, job: &Job) -> Result<(), String> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(&item.path).map_err(|e| e.to_string())? {
+        children.push(disk::inspect(entry.map_err(|e| e.to_string())?.path()));
+    }
+    disk::sort(&mut children, 0, false);
+    for child in &children {
+        let Some(name) = child.path.file_name() else { continue; };
+        let target = dest.join(name);
+        if let Err(message) = place(child, &target, moving, job) {
+            let mut p = job.lock();
+            if p.cancel { return Err(CANCELLED.to_string()); }
+            p.failures.push(Failure { source: child.path.clone(), dest: target, message });
+        }
+    }
+    if moving {
+        let mode = fs::symlink_metadata(&item.path).map(|m| m.mode() & 0o777).unwrap_or(0o755);
+        // Skipped and failed children keep their folder.
+        if fs::remove_dir(&item.path).is_ok() {
+            job.lock().steps.push(Step::RemovedFolder { path: item.path.clone(), mode });
+        }
+    }
+    Ok(())
+}

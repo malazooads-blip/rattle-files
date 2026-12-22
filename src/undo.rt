@@ -1,0 +1,159 @@
+//! Reversible file changes. Every completed change leaves a step that knows
+//! its own inverse, so undo and redo run through the same code. Overwritten
+//! or withdrawn items are kept in a private store and never deleted here.
+use crate::disk::{self, Job};
+use crate::{trash, transfer};
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+pub type Mark = (u64, u64);
+
+#[derive(Clone, Drop)]
+pub enum Step {
+    // The item left `path` and is kept at `payload`.
+    Stashed { path: PathBuf, payload: PathBuf },
+    // The item appeared at `path`. The print shows whether it changed since.
+    Appeared { path: PathBuf, print: u64 },
+    Moved { from: PathBuf, to: PathBuf, mark: Mark },
+    MadeFolder { path: PathBuf, mode: u32 },
+    RemovedFolder { path: PathBuf, mode: u32 },
+}
+
+#[derive(Clone, Drop)]
+pub struct Entry { pub label: String, pub steps: Vec<Step> }
+
+pub fn mark(path: &Path) -> Option<Mark> {
+    fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+fn mix(hash: u64, bytes: &[u8]) -> u64 {
+    let mut hash = hash;
+    for byte in bytes { hash = (hash ^ *byte as u64).wrapping_mul(1099511628211); }
+    hash
+}
+
+// Identity, size and time of every entry below a path. A rename keeps it.
+pub fn print(path: &Path) -> io::Result<u64> {
+    let mut total = 0u64;
+    let mut queue = vec![(path.to_path_buf(), PathBuf::new())];
+    while let Some((at, name)) = queue.pop() {
+        let m = fs::symlink_metadata(&at)?;
+        let mut hash = mix(14695981039346656037, name.as_os_str().as_bytes());
+        for value in [m.dev(), m.ino(), (m.mode() & 0o170000) as u64] { hash = mix(hash, &value.to_le_bytes()); }
+        if m.is_dir() {
+            for entry in fs::read_dir(&at)? {
+                let entry = entry?;
+                queue.push((entry.path(), name.join(entry.file_name())));
+            }
+        } else {
+            for value in [m.len(), m.mtime() as u64, m.mtime_nsec() as u64] { hash = mix(hash, &value.to_le_bytes()); }
+        }
+        // The order of a directory listing is not stable.
+        total = total.wrapping_add(hash);
+    }
+    Ok(total)
+}
+
+pub fn appeared(path: &Path) -> Step {
+    Step::Appeared { path: path.to_path_buf(), print: print(path).unwrap_or(0) }
+}
+
+fn name(path: &Path) -> String { disk::clean(&disk::basename(path)) }
+
+fn absent(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(format!("“{}” exists again. Nothing was replaced.", name(path))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+// Carry out the opposite of a step and return the step that did it.
+fn invert(step: &Step, job: &Job) -> Result<Step, String> {
+    match step {
+        Step::Stashed { path, payload } => {
+            absent(path)?;
+            if fs::symlink_metadata(payload).is_err() {
+                return Err(format!("“{}” is no longer in Trash.", name(path)));
+            }
+            trash::unstash(payload, path)?;
+            Ok(appeared(path))
+        }
+        Step::Appeared { path, print: known } => {
+            let now = print(path).map_err(|_| format!("“{}” is no longer there.", name(path)))?;
+            if now != *known { return Err(format!("“{}” changed since. It was left in place.", name(path))); }
+            let payload = trash::stash(path)?;
+            Ok(Step::Stashed { path: path.clone(), payload })
+        }
+        Step::Moved { from, to, mark: known } => {
+            if mark(to) != Some(*known) { return Err(format!("“{}” was moved or replaced since.", name(to))); }
+            absent(from)?;
+            transfer::relocate(to, from, job)?;
+            Ok(Step::Moved { from: to.clone(), to: from.clone(), mark: mark(from).unwrap_or((0, 0)) })
+        }
+        Step::MadeFolder { path, mode } => {
+            fs::remove_dir(path).map_err(|_| format!("“{}” has new contents. It was left in place.", name(path)))?;
+            Ok(Step::RemovedFolder { path: path.clone(), mode: *mode })
+        }
+        Step::RemovedFolder { path, mode } => {
+            fs::DirBuilder::new().mode(*mode & 0o777).create(path).map_err(|e| format!("“{}”: {}", name(path), e))?;
+            Ok(Step::MadeFolder { path: path.clone(), mode: *mode })
+        }
+    }
+}
+
+// Find an obvious obstacle before touching anything. Later steps may supply
+// an item for an earlier one, so only final positions can be checked.
+fn check(steps: &[Step]) -> Result<(), String> {
+    for (i, step) in steps.iter().enumerate() {
+        let rest = steps.get(i + 1..).unwrap_or(&[]);
+        let at = match step { Step::Moved { to, .. } => to, Step::Appeared { path, .. } => path, _ => continue };
+        let superseded = rest.iter().any(|s| match s {
+            Step::Moved { from, to, .. } => at.starts_with(from) || at.starts_with(to) || to.starts_with(at) || from.starts_with(at),
+            Step::Stashed { path, .. } | Step::Appeared { path, .. } | Step::MadeFolder { path, .. }
+                | Step::RemovedFolder { path, .. } => at.starts_with(path) || path.starts_with(at),
+        });
+        if superseded { continue; }
+        match step {
+            Step::Moved { to, mark: known, .. } if mark(to) != Some(*known) =>
+                return Err(format!("“{}” was moved or replaced since.", name(to))),
+            Step::Appeared { path, print: known } if print(path).ok() != Some(*known) =>
+                return Err(format!("“{}” changed since. It was left in place.", name(path))),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// Undo from the end. After a failure `left` still describes what remains and
+// `done` what can be redone, so both stay usable.
+pub fn reverse(steps: Vec<Step>, job: &Job) -> (Vec<Step>, Vec<Step>, Option<String>) {
+    let mut left = steps;
+    let mut done = Vec::new();
+    if let Err(message) = check(&left) { return (left, done, Some(message)); }
+    while let Some(step) = left.pop() {
+        if job.lock().cancel { left.push(step); return (left, done, Some("Cancelled.".to_string())); }
+        match invert(&step, job) {
+            Ok(opposite) => done.push(opposite),
+            Err(message) => { left.push(step); return (left, done, Some(message)); }
+        }
+        job.lock().completed += 1;
+    }
+    (left, done, None)
+}
+
+// Where the item of each step is now, to select it afterwards.
+pub fn places(steps: &[Step]) -> Vec<PathBuf> {
+    let mut result = Vec::new();
+    for step in steps {
+        match step {
+            Step::Moved { to, .. } => result.push(to.clone()),
+            Step::Appeared { path, .. } | Step::MadeFolder { path, .. } => result.push(path.clone()),
+            _ => {}
+        }
+    }
+    result.retain(|p| fs::symlink_metadata(p).is_ok());
+    result
+}

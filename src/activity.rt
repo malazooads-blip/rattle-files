@@ -1,64 +1,21 @@
 //! Local insights and an in-memory operation log for this window.
-use crate::{App, Item, Operation, disk};
+use crate::{App, disk};
 use crate::ffi::*;
-use crate::ui::{set_label, tip, Ui, in_trash, in_network};
+use crate::ui::{set_label, tip, in_trash, in_network};
 
 #[derive(Drop)]
 pub struct Activity {
-    started: i64,
-    expected: u64,
-    bytes_known: bool,
     history: Vec<String>,
 }
 
 impl Activity {
     pub fn new() -> Self {
-        Self { started: 0, expected: 0, bytes_known: false, history: Vec::new() }
-    }
-
-    pub fn begin(&mut self, items: &[Item], op: Operation) {
-        self.started = unsafe { g_get_monotonic_time() };
-        self.expected = 0;
-        self.bytes_known = matches!(op, Operation::Copy | Operation::Install);
-        for item in items {
-            if item.dir || item.link || !item.path.is_absolute() { self.bytes_known = false; }
-            self.expected = self.expected.saturating_add(item.size);
-        }
-    }
-
-    pub fn update(&self, ui: &Ui, p: &disk::Progress) {
-        if p.finished { return; }
-        let seconds = (unsafe { g_get_monotonic_time() } - self.started) as f64 / 1000000.0;
-        let known = self.bytes_known && self.expected > 0;
-        let fraction = if known { p.bytes as f64 / self.expected as f64 } else { p.completed as f64 / p.total.max(1) as f64 };
-        let mut line = if known {
-            format!("{:.0}%    ·    {} of {}", fraction.min(1.0) * 100.0, disk::bytes(p.bytes), disk::bytes(self.expected))
-        } else { format!("{} of {} completed    ·    {:.1} s", p.completed, p.total, seconds) };
-        if seconds > 0.25 && p.bytes > 0 {
-            let speed = p.bytes as f64 / seconds;
-            line.push_str(&format!("    ·    {}/s", disk::bytes(speed as u64)));
-            if known && self.expected > p.bytes {
-                let remain = (self.expected - p.bytes) as f64 / speed;
-                line.push_str(&format!("    ·    ~{:.0} s left", remain.max(1.0)));
-            }
-        }
-        unsafe {
-            set_label(ui.details, &line);
-            tip(ui.details, &line);
-            if known || p.total > 1 { gtk_progress_bar_set_fraction(ui.progress, fraction.min(1.0)); }
-            else { gtk_progress_bar_pulse(ui.progress); }
-        }
+        Self { history: Vec::new() }
     }
 
     pub fn record(&mut self, line: String) {
         if self.history.len() >= 12 { self.history.remove(0); }
         self.history.push(line);
-    }
-
-    pub fn finish(&mut self, summary: &str, p: &disk::Progress) {
-        let elapsed = (unsafe { g_get_monotonic_time() } - self.started) as f64 / 1000000.0;
-        let amount = if p.bytes > 0 { format!("   ·   {}", disk::bytes(p.bytes)) } else { String::new() };
-        self.record(format!("{}{}   ·   {:.2} s", summary, amount, elapsed));
     }
 }
 
@@ -73,12 +30,10 @@ impl App {
         if !self.settings.insights { return; }
         unsafe {
             let ui = &self.ui;
-            let busy = self.job.is_some();
+            let busy = self.busy();
             gtk_widget_set_visible(ui.progress, busy as i32);
             gtk_widget_set_visible(ui.largest, 0);
             if busy {
-                set_label(ui.details, "Preparing transfer…");
-                gtk_progress_bar_set_fraction(ui.progress, 0.0);
                 return;
             }
             let mut totals = if selected.is_empty() { self.v.totals } else { crate::view::Totals::new() };
