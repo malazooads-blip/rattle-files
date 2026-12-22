@@ -1,0 +1,177 @@
+//! Produce files in a private staging directory and publish without overwriting.
+use crate::{disk, ffi::*, trash};
+use crate::disk::{Item, Job, path_z};
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Format { H264, Hevc, Vp9, Mkv, Av1, Jpeg, Png, Webp, Mp3, Aac, Wav, Flac, Opus }
+
+pub fn formats(kind: &str) -> &'static [Format] {
+    use Format::*;
+    match kind {
+        "Video" => &[H264, Hevc, Vp9, Mkv, Av1],
+        "Image" => &[Jpeg, Png, Webp],
+        "Audio" => &[Mp3, Aac, Wav, Flac, Opus],
+        _ => &[],
+    }
+}
+
+impl Format {
+    pub fn title(self) -> &'static str {
+        use Format::*;
+        match self {
+            H264 => "MP4 · H.264 + AAC",
+            Hevc => "MP4 · H.265/HEVC + AAC",
+            Vp9 => "WebM · VP9 + Opus",
+            Mkv => "MKV · H.264 + AAC",
+            Av1 => "MP4 · AV1 + AAC",
+            Jpeg => "JPEG", Png => "PNG", Webp => "WebP",
+            Mp3 => "MP3", Aac => "M4A · AAC", Wav => "WAV · PCM", Flac => "FLAC", Opus => "Opus",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        use Format::*;
+        match self {
+            H264 | Hevc | Av1 => "mp4", Vp9 => "webm", Mkv => "mkv", Jpeg => "jpg", Png => "png", Webp => "webp",
+            Mp3 => "mp3", Aac => "m4a", Wav => "wav", Flac => "flac", Opus => "opus",
+        }
+    }
+
+    fn options(self) -> &'static [&'static str] {
+        use Format::*;
+        match self {
+            H264 => &["-c:v","libx264","-preset","fast","-crf","20","-pix_fmt","yuv420p","-c:a","aac","-b:a","192k","-movflags","+faststart"],
+            Hevc => &["-c:v","libx265","-preset","fast","-crf","24","-pix_fmt","yuv420p","-tag:v","hvc1","-c:a","aac","-b:a","192k","-movflags","+faststart"],
+            Vp9 => &["-c:v","libvpx-vp9","-b:v","0","-crf","30","-deadline","good","-cpu-used","4","-pix_fmt","yuv420p","-c:a","libopus","-b:a","128k"],
+            Mkv => &["-c:v","libx264","-preset","fast","-crf","20","-pix_fmt","yuv420p","-c:a","aac","-b:a","192k"],
+            Av1 => &["-c:v","libaom-av1","-cpu-used","6","-crf","30","-b:v","0","-pix_fmt","yuv420p","-c:a","aac","-b:a","192k","-movflags","+faststart"],
+            Jpeg => &["-c:v","mjpeg","-q:v","2","-f","image2","-update","1"],
+            Png => &["-c:v","png","-f","image2","-update","1"],
+            Webp => &["-c:v","libwebp","-quality","88","-f","image2","-update","1"],
+            Mp3 => &["-c:a","libmp3lame","-q:a","2"],
+            Aac => &["-c:a","aac","-b:a","192k"],
+            Wav => &["-c:a","pcm_s16le"],
+            Flac => &["-c:a","flac"],
+            Opus => &["-c:a","libopus","-b:a","128k"],
+        }
+    }
+}
+
+fn run(args: &[S], job: &Job) -> Result<(), String> {
+    unsafe {
+        let mut err = std::ptr::null_mut::<GError>();
+        let child = {
+            let mut state = job.lock();
+            if state.cancel { return Err("Cancelled.".to_string()); }
+            let child = g_subprocess_newv(args.as_ptr(), 24, &mut err);
+            if child.is_null() { return Err(disk::gio_error(err)); }
+            state.child = child as usize;
+            child
+        };
+        let mut stderr = std::ptr::null_mut::<u8>();
+        let ok = g_subprocess_communicate_utf8(child, std::ptr::null::<i8>(), std::ptr::null_mut::<u8>(),
+            std::ptr::null_mut::<P>(), &mut stderr, &mut err);
+        job.lock().child = 0;
+        let success = ok != 0 && g_subprocess_get_successful(child) != 0;
+        g_object_unref(child);
+        let message = disk::text(stderr as S);
+        if !stderr.is_null() { g_free(stderr); }
+        if ok == 0 { return Err(disk::gio_error(err)); }
+        if success { return Ok(()); }
+        let message: String = message.trim().chars().take(500).collect();
+        Err(if message.is_empty() { "The operation could not be completed.".to_string() } else { message })
+    }
+}
+
+fn stage(parent: &Path) -> Result<PathBuf, String> {
+    let dir = parent.join(format!(".rattle-work-{}-{}", std::process::id(), unsafe { g_get_monotonic_time() }));
+    fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+const ZIP_SCRIPT: &str = r#"
+import pathlib, shutil, stat, sys, zipfile
+root = pathlib.Path(sys.argv[2])
+try:
+    with zipfile.ZipFile(sys.argv[1]) as archive:
+        for entry in archive.infolist():
+            parts = entry.orig_filename.rstrip('/').split('/')
+            if any(not p or p in ('.', '..') or '\\' in p or '\0' in p for p in parts):
+                raise ValueError('Unsafe ZIP entry path')
+            mode = stat.S_IFMT(entry.external_attr >> 16) if entry.create_system == 3 else 0
+            if mode not in (0, stat.S_IFREG, stat.S_IFDIR):
+                raise ValueError('ZIP contains a symbolic link or special file')
+            target = root.joinpath(*parts)
+            if entry.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(entry) as source, target.open('xb') as output:
+                    shutil.copyfileobj(source, output, 1024 * 1024)
+except (OSError, RuntimeError, ValueError, zipfile.BadZipFile, NotImplementedError) as error:
+    print(error, file=sys.stderr)
+    sys.exit(1)
+"#;
+
+pub fn extract(item: &Item, discard: bool, job: &Job) -> Result<PathBuf, String> {
+    if item.link || item.dir || !item.folded.ends_with(".zip") || !item.path.is_file() {
+        return Err("Choose a local ZIP archive.".to_string());
+    }
+    let parent = item.path.parent().unwrap();
+    let dest = parent.join(item.path.file_stem().unwrap());
+    if fs::symlink_metadata(&dest).is_ok() { return Err("A file or folder already has the archive's name.".to_string()); }
+    let staged = stage(parent)?;
+    let source = path_z(&item.path);
+    let output = path_z(&staged);
+    let script = disk::z(ZIP_SCRIPT);
+    let result = run(&[c"/usr/bin/python3".as_ptr(), c"-I".as_ptr(), c"-c".as_ptr(),
+        script.as_ptr(), source.as_ptr(), output.as_ptr(), std::ptr::null::<i8>()], job)
+        .and_then(|_| {
+            let state = job.lock();
+            if state.cancel { return Err("Cancelled.".to_string()); }
+            disk::move_to(&staged, &dest)
+        });
+    if result.is_err() { let _ = fs::remove_dir_all(&staged); }
+    result?;
+    if discard {
+        trash::put(item).map_err(|e| format!("Extracted successfully, but the original ZIP was kept. {}", e))?;
+    }
+    Ok(dest)
+}
+
+pub fn convert(item: &Item, format: Format, job: &Job) -> Result<PathBuf, String> {
+    if item.link || item.dir || !item.path.is_file() || !formats(&item.kind).contains(&format) {
+        return Err("Choose a compatible local media file.".to_string());
+    }
+    let parent = item.path.parent().unwrap();
+    let mut dest = item.path.with_extension(format.extension());
+    if fs::symlink_metadata(&dest).is_ok() {
+        let stem = item.path.file_stem().unwrap().to_string_lossy();
+        dest = parent.join(format!("{} (converted).{}", stem, format.extension()));
+    }
+    let staged = stage(parent)?;
+    let temp = staged.join(format!("output.{}", format.extension()));
+    let source = path_z(&item.path);
+    let output = path_z(&temp);
+    let mut args = vec![c"/usr/bin/ffmpeg".as_ptr(), c"-nostdin".as_ptr(), c"-v".as_ptr(), c"error".as_ptr(),
+        c"-protocol_whitelist".as_ptr(), c"file".as_ptr(), c"-i".as_ptr(), source.as_ptr()];
+    let select: &[&str] = match item.kind.as_str() {
+        "Video" => &["-map","0:V:0","-map","0:a:0?","-vf","pad=ceil(iw/2)*2:ceil(ih/2)*2"],
+        "Image" => &["-map","0:v:0","-frames:v","1"],
+        _ => &["-map","0:a:0"],
+    };
+    let options: Vec<_> = select.iter().chain(format.options().iter()).map(|value| disk::z(value)).collect();
+    for value in &options { args.push(value.as_ptr()); }
+    args.push(output.as_ptr());
+    args.push(std::ptr::null::<i8>());
+    let result = run(&args, job).and_then(|_| {
+        let state = job.lock();
+        if state.cancel { return Err("Cancelled.".to_string()); }
+        disk::move_to(&temp, &dest)
+    });
+    let _ = fs::remove_dir_all(&staged);
+    result.map(|_| dest)
+}

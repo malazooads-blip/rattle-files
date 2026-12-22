@@ -1,0 +1,177 @@
+//! Removable volumes reported by the desktop's GIO volume monitor.
+use crate::{disk, App};
+use crate::ffi::*;
+use crate::ui::*;
+use std::ffi::{CStr, OsStr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+type MountReply = Arc<Mutex<Option<Result<PathBuf, String>>>>;
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+struct Device {
+    id: String,
+    name: String,
+    path: Option<PathBuf>,
+}
+
+#[derive(Drop)]
+pub struct Devices {
+    pub monitor: P,
+    entries: Vec<Device>,
+    buttons: Vec<P>,
+    pending: Option<(P, MountReply)>,
+}
+
+impl Devices {
+    pub fn new() -> Self {
+        Self { monitor: unsafe { g_volume_monitor_get() }, entries: Vec::new(), buttons: Vec::new(), pending: None }
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some((cancel, _)) = self.pending.take() {
+            unsafe {
+                g_cancellable_cancel(cancel);
+                g_object_unref(cancel);
+            }
+        }
+    }
+
+}
+
+unsafe fn take_string(value: P) -> String {
+    unsafe {
+        let result = disk::text(value as S);
+        if !value.is_null() { g_free(value); }
+        result
+    }
+}
+
+unsafe fn mount_path(volume: P) -> Option<PathBuf> {
+    unsafe {
+        let mount = g_volume_get_mount(volume);
+        if mount.is_null() { return None; }
+        let root = g_mount_get_root(mount);
+        let path = g_file_get_path(root);
+        let result = if path.is_null() { None } else {
+            let bytes = CStr::from_ptr(path as S).to_bytes();
+            let result = PathBuf::from(OsStr::from_bytes(bytes));
+            g_free(path);
+            Some(result)
+        };
+        g_object_unref(root);
+        g_object_unref(mount);
+        result
+    }
+}
+
+impl App {
+    pub fn update_devices(&mut self) {
+        unsafe {
+            let mut entries = Vec::new();
+            let list = g_volume_monitor_get_volumes(self.devices.monitor);
+            let mut node = list;
+            while !node.is_null() {
+                let v = (*node).data;
+                let drive = g_volume_get_drive(v);
+                if !drive.is_null() {
+                    let removable = g_drive_is_removable(drive) != 0 || g_drive_is_media_removable(drive) != 0;
+                    g_object_unref(drive);
+                    if removable {
+                        let id = take_string(g_volume_get_identifier(v, c"unix-device".as_ptr()));
+                        if !id.is_empty() && entries.len() < 1000 {
+                            entries.push(Device { id, name: take_string(g_volume_get_name(v)), path: mount_path(v) });
+                        }
+                    }
+                }
+                g_object_unref(v);
+                node = (*node).next;
+            }
+            g_list_free(list);
+            entries.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+            if entries != self.devices.entries {
+                let group = self.ui.device_box;
+                let children = gtk_container_get_children(group);
+                let mut current = children;
+                while !current.is_null() { gtk_widget_destroy((*current).data); current = (*current).next; }
+                g_list_free(children);
+                self.devices.buttons.clear();
+                if !entries.is_empty() {
+                    let heading = label("REMOVABLE DEVICES", "section");
+                    margin(heading, 12, 8);
+                    pack(group, heading, false);
+                }
+                for (i, device) in entries.iter().enumerate() {
+                    let title = disk::clean(&device.name);
+                    let tip = if device.path.is_some() { "Open device" } else { "Mount and open device" };
+                    let w = button("drive-removable-media-symbolic", &title, tip, "place", 50000 + i, self.data);
+                    pack(group, w, false);
+                    self.devices.buttons.push(w);
+                }
+                self.devices.entries = entries;
+                gtk_widget_show_all(group);
+            }
+            for (device, widget) in self.devices.entries.iter().zip(self.devices.buttons.iter()) {
+                class(*widget, "active", device.path.as_ref() == Some(&self.cwd));
+            }
+        }
+    }
+
+    pub fn check_device_mount(&mut self) {
+        let Some((_, reply)) = &self.devices.pending else { return; };
+        let response = reply.lock().take();
+        let Some(response) = response else { return; };
+        if let Some((cancel, _)) = self.devices.pending.take() { unsafe { g_object_unref(cancel); } }
+        self.update_devices();
+        match response {
+            Ok(path) => self.browse(&path, OPEN),
+            Err(message) => self.error("Could not mount device", &message),
+        }
+    }
+
+    pub fn open_device(&mut self, index: usize) {
+        if self.devices.pending.is_some() {
+            self.notify("Wait for the device to mount.");
+            return;
+        }
+        let Some(device) = self.devices.entries.get(index).cloned() else { return; };
+        unsafe {
+            let list = g_volume_monitor_get_volumes(self.devices.monitor);
+            let mut node = list;
+            let mut path = None;
+            while !node.is_null() {
+                let volume = (*node).data;
+                if take_string(g_volume_get_identifier(volume, c"unix-device".as_ptr())) == device.id {
+                    path = mount_path(volume);
+                    if path.is_none() {
+                        let operation = gtk_mount_operation_new(self.ui.win);
+                        let cancel = g_cancellable_new();
+                        let reply: MountReply = Arc::new(Mutex::new(None));
+                        let data = Box::into_raw(Box::new(reply.clone())) as P;
+                        self.devices.pending = Some((cancel, reply));
+                        g_volume_mount(volume, 0, operation, cancel, mounted, data);
+                        g_object_unref(operation);
+                        self.notify("Mounting device…");
+                    }
+                }
+                g_object_unref(volume);
+                node = (*node).next;
+            }
+            g_list_free(list);
+            if let Some(path) = path { self.browse(&path, OPEN); }
+        }
+    }
+}
+
+extern "C" fn mounted(volume: P, result: P, data: P) {
+    unsafe {
+        let reply = Box::from_raw(data as *mut MountReply);
+        let mut err = std::ptr::null_mut::<GError>();
+        let ok = g_volume_mount_finish(volume, result, &mut err);
+        let response = if ok != 0 || (!err.is_null() && g_error_matches(err, g_io_error_quark(), 17) != 0) {
+            if !err.is_null() { g_error_free(err); }
+            mount_path(volume).ok_or("The mounted device has no local folder.".to_string())
+        } else { Err(disk::gio_error(err)) };
+        *reply.lock() = Some(response);
+    }
+}

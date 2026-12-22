@@ -52,6 +52,9 @@ pub const LARGER: usize = 61;
 pub const NORMAL: usize = 62;
 pub const SORT: usize = 30;
 pub const DETAILS_PANEL: usize = 79;
+pub const ZIP_KEEP: usize = 80;
+pub const ZIP_TRASH: usize = 81;
+pub const CONVERT: usize = 82;
 pub const PIN: usize = 77;
 pub const RESET_PLACES: usize = 78;
 pub const PLACE: usize = 100;
@@ -238,6 +241,7 @@ pub struct Ui {
     pub empty_text: P,
     pub selection: P,
     pub links: P,
+    pub device_box: P,
     pub places: Vec<(PathBuf, P)>,
     pub trail: Vec<PathBuf>,
     pub status: P,
@@ -248,7 +252,7 @@ pub struct Ui {
     pub capacity: P,
 }
 
-unsafe fn sidebar(root: P, data: P, home: &Path) -> (Vec<(PathBuf, P)>, P, P, P, P) {
+unsafe fn sidebar(root: P, data: P, home: &Path) -> (Vec<(PathBuf, P)>, P, P, P, P, P) {
     unsafe {
         let side = gtk_box_new(1, 0);
         gtk_widget_set_size_request(side, 204, -1);
@@ -261,10 +265,15 @@ unsafe fn sidebar(root: P, data: P, home: &Path) -> (Vec<(PathBuf, P)>, P, P, P,
         pack(side, brand, false);
         let links = gtk_box_new(1, 3);
         margin(links, 12, 0);
-        pack(side, scroll(links), true);
+        let sections = gtk_box_new(1, 0);
+        pack(sections, links, false);
+        let device_box = gtk_box_new(1, 3);
+        margin(device_box, 12, 0);
+        pack(sections, device_box, false);
+        pack(side, scroll(sections), true);
         let places = crate::places::populate(links, data, home);
         let disk = gtk_box_new(1, 10);
-        margin(disk, 23, 22);
+        margin(disk, 23, 8);
         let drive = gtk_box_new(0, 9);
         pack(drive, glyph("drive-harddisk-symbolic", 16), false);
         pack(drive, label("Storage", "strong"), false);
@@ -275,7 +284,7 @@ unsafe fn sidebar(root: P, data: P, home: &Path) -> (Vec<(PathBuf, P)>, P, P, P,
         class(capacity, "sub", true);
         pack(disk, capacity, false);
         pack(side, disk, false);
-        (places, usage, capacity, side, links)
+        (places, usage, capacity, side, links, device_box)
     }
 }
 
@@ -331,7 +340,7 @@ pub unsafe fn build(data: P, home: &Path, art: P, settings: &crate::settings::Se
         gtk_window_set_position(win, 1);
         let root = gtk_box_new(0, 0);
         gtk_container_add(win, root);
-        let (places, usage, capacity, side, links) = sidebar(root, data, home);
+        let (places, usage, capacity, side, links, device_box) = sidebar(root, data, home);
         let main = gtk_box_new(1, 0);
         pack(root, main, true);
         let bar = gtk_box_new(0, 3);
@@ -498,7 +507,7 @@ pub unsafe fn build(data: P, home: &Path, art: P, settings: &crate::settings::Se
         Ui { panel_scroll, panel_content, panel_summary, css, dark, side, insights, details, progress, largest, win, back, forward, up, crumbs, location, lookup, recursive, find, more, title, count,
             new_folder, server, restore, purge, empty_trash, empty_icon, list, grid, tools, cut, rename, trash, info, paste, pages, rows,
             row_picture, tile_picture, smaller, larger, scale,
-            columns, tiles, row_page, tile_page, empty, empty_text, selection, links, places,
+            columns, tiles, row_page, tile_page, empty, empty_text, selection, links, device_box, places,
             trail: Vec::new(), status, notice, spinner, stop, usage, capacity }
     }
 }

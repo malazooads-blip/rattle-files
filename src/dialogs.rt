@@ -364,3 +364,28 @@ extern "C" fn purge_key_release(_widget: P, event: P, held: P) -> i32 {
     }
     0
 }
+
+impl App {
+    pub fn choose_conversion(&self, item: &Item) -> Option<crate::file_tools::Format> {
+        let formats = crate::file_tools::formats(&item.kind);
+        if formats.is_empty() { return None; }
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, "Convert format");
+            paragraph(pane, if item.kind == "Image" {
+                "Save a still image beside the original. For animated images, only the first frame is converted."
+            } else {
+                "Save a new file beside the original."
+            });
+            let select = gtk_combo_box_text_new();
+            for format in formats { gtk_combo_box_text_append_text(select, z(format.title()).as_ptr()); }
+            gtk_combo_box_set_active(select, 0);
+            pack(pane, select, false);
+            buttons(dialog, "Convert", false);
+            gtk_widget_show_all(dialog);
+            let result = gtk_dialog_run(dialog);
+            let index = gtk_combo_box_get_active(select);
+            gtk_widget_destroy(dialog);
+            if result == -5 && index >= 0 { formats.get(index as usize).copied() } else { None }
+        }
+    }
+}

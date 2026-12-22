@@ -6,6 +6,8 @@ mod network;
 mod search;
 mod places;
 mod packages;
+mod file_tools;
+mod devices;
 mod ffi;
 mod theme;
 mod ui;
@@ -34,6 +36,7 @@ struct App {
     ui: Ui,
     settings: settings::Settings,
     activity: activity::Activity,
+    devices: devices::Devices,
     details_panel: metadata::Panel,
     viewer: Option<media::Viewer>,
     thumbs: thumbnails::Thumbnails,
@@ -148,12 +151,13 @@ fn main() -> u8 {
         let widgets = build(data, &home, art, &settings);
         let win = widgets.win;
         let mut app = App {
-            ui: widgets, settings, details_panel: metadata::Panel::new(), activity: activity::Activity::new(), viewer: None, thumbs, zoom: zoom::Zoom::new(), drag: drag::Drag::new(), choices: complete::Choices::new(), connection: None, scan: None, search: search::Search::new(), data, home: home.clone(), cwd: home, past: Vec::new(), future: Vec::new(),
+            ui: widgets, settings, devices: devices::Devices::new(), details_panel: metadata::Panel::new(), activity: activity::Activity::new(), viewer: None, thumbs, zoom: zoom::Zoom::new(), drag: drag::Drag::new(), choices: complete::Choices::new(), connection: None, scan: None, search: search::Search::new(), data, home: home.clone(), cwd: home, past: Vec::new(), future: Vec::new(),
             files: Vec::new(), visible: Vec::new(), icons: HashMap::new(), filter: String::new(),
             grid: settings.grid, delete_held: false, hidden: false, sort: 0, descending: false, clip: Vec::new(), cut: false,
             job: None, operation: Operation::Copy, notice_until: 0, last_change: (0, 0), ticks: 0,
         };
         gtk_widget_show_all(win);
+        app.update_devices();
         if path.is_file() { app.locate(&path, 0, true); }
         else { app.browse(&path, 0); }
         bridge.app = Some(app);
@@ -167,6 +171,8 @@ fn main() -> u8 {
         if let Some(app) = &mut bridge.app { app.close_viewer(); app.release_clipboard(); }
         gtk_widget_destroy(win);
         if let Some(mut app) = bridge.app.take() {
+            app.devices.cancel();
+            g_object_unref(app.devices.monitor);
             app.thumbs.shutdown();
             for (_, pix) in app.icons { if !pix.is_null() { g_object_unref(pix); } }
         }

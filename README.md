@@ -108,6 +108,12 @@ The information button in the toolbar toggles the Details sidebar. For photos wi
 
 Select a file and press **Space** to see its size, modification time, permissions, numeric owner and group, and MIME type inferred from the name. Optional media metadata uses `/usr/bin/ffprobe` and PDF metadata uses `/usr/bin/pdfinfo`. The available fields depend on the format and the metadata stored in the file. **Copy details** copies the displayed fields.
 
+## ZIP archives, media conversion and removable devices
+
+- Right-click a ZIP and choose **Extract ZIP to folder** to put its contents into a new sibling folder named after the archive. **Extract ZIP and move archive to Trash** sends the archive to Rattle Files Trash only after extraction succeeds. If the private Trash is on a different filesystem, the archive stays in place. Extraction uses `/usr/bin/python3` and the standard ZIP library.
+- Right-click a local image, video or audio file and choose **Convert format**. Video profiles include MP4 with H.264, HEVC or AV1, MKV with H.264, and WebM with VP9. Images support JPEG, PNG and WebP. Audio supports MP3, AAC in M4A, WAV, FLAC and Opus. Conversion uses `/usr/bin/ffmpeg` and its available encoders. It writes beside the original. Video uses the first video and audio tracks, and image conversion writes the first frame.
+- **Removable devices** lists connected storage volumes reported by the desktop. Click a mounted device to open it. Click an unmounted volume to ask the desktop to mount it and then open its folder.
+
 ## File operations
 
 - A copy is prepared in a private directory before publication. Linux `renameat2` with `RENAME_NOREPLACE` protects moves and renames against replacing existing destinations.

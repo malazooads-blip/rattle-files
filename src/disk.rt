@@ -249,7 +249,7 @@ pub fn launch(path: &Path) -> Result<(), String> {
 
 // Work on a separate thread so the window stays usable during large transfers.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Operation { Copy, Move, Trash, Restore, Purge, Delete, Extract, Install, Rpm }
+pub enum Operation { Copy, Move, Trash, Restore, Purge, Delete, Extract, Install, Rpm, Zip(bool), Convert(crate::file_tools::Format) }
 
 #[derive(Drop)]
 pub struct Progress {
@@ -258,6 +258,7 @@ pub struct Progress {
     pub bytes: u64,
     pub name: String,
     pub cancel: bool,
+    pub child: usize,
     pub finished: bool,
     pub errors: Vec<String>,
     pub written: Vec<PathBuf>,
@@ -410,6 +411,8 @@ pub fn perform(item: &Item, base: &Path, op: Operation, progress: &Job) -> Resul
             crate::trash::put(item)?;
             Ok(None)
         }
+        Operation::Zip(trash) => crate::file_tools::extract(item, trash, progress).map(Some),
+        Operation::Convert(format) => crate::file_tools::convert(item, format, progress).map(Some),
         Operation::Extract => Ok(Some(crate::packages::extract(item, progress)?)),
         Operation::Install => Ok(Some(crate::packages::install(item, progress)?)),
         Operation::Rpm => { crate::packages::install_rpm(item)?; Ok(None) }
@@ -462,7 +465,7 @@ pub fn perform(item: &Item, base: &Path, op: Operation, progress: &Job) -> Resul
 pub fn start(items: Vec<Item>, base: PathBuf, op: Operation) -> Job {
     let job = Arc::new(Mutex::new(Progress {
         completed: 0, total: items.len(), bytes: 0, name: String::new(),
-        cancel: false, finished: false, errors: Vec::new(), written: Vec::new(),
+        cancel: false, child: 0, finished: false, errors: Vec::new(), written: Vec::new(),
     }));
     let state = job.clone();
     std::thread::spawn_detached(move || {

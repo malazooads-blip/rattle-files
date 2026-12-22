@@ -456,6 +456,7 @@ unsafe extern "C" {
     pub fn gtk_label_get_text(label: P) -> S;
     pub fn g_content_type_guess(filename: S, data: P, len: usize, uncertain: *mut i32) -> P;
     pub fn g_content_type_get_mime_type(content_type: S) -> P;
+    pub fn g_subprocess_communicate_utf8(child: P, input: S, cancel: P, output: *mut P, stderr: *mut P, error: *mut *mut GError) -> i32;
     pub fn g_subprocess_wait_check(child: P, cancel: P, error: *mut *mut GError) -> i32;
 }
 unsafe extern "C" {
@@ -474,4 +475,18 @@ unsafe extern "C" {
     pub fn gtk_file_chooser_widget_new(action: i32) -> P;
     pub fn gtk_file_chooser_set_current_folder(chooser: P, path: S) -> i32;
     pub fn gtk_file_chooser_get_filename(chooser: P) -> P;
+}
+
+unsafe extern "C" {
+    pub fn g_volume_monitor_get() -> P;
+    pub fn g_volume_monitor_get_volumes(monitor: P) -> *mut Link;
+    pub fn g_volume_get_drive(volume: P) -> P;
+    pub fn g_drive_is_removable(drive: P) -> i32;
+    pub fn g_drive_is_media_removable(drive: P) -> i32;
+    pub fn g_volume_get_identifier(volume: P, kind: S) -> P;
+    pub fn g_volume_get_name(volume: P) -> P;
+    pub fn g_volume_get_mount(volume: P) -> P;
+    pub fn g_mount_get_root(mount: P) -> P;
+    pub fn g_volume_mount(volume: P, flags: i32, operation: P, cancel: P, callback: Ready, data: P);
+    pub fn g_volume_mount_finish(volume: P, result: P, error: *mut *mut GError) -> i32;
 }

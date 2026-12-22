@@ -3,6 +3,7 @@ mod disk;
 mod ffi;
 mod network;
 mod packages;
+mod file_tools;
 mod search;
 mod trash;
 use std::path::PathBuf;
@@ -39,7 +40,7 @@ fn main() {
         f.sync_all().unwrap();
     }
     let job = Arc::new(Mutex::new(disk::Progress {
-        completed: 0, total: 1, bytes: 0, name: String::new(), cancel: false,
+        completed: 0, total: 1, bytes: 0, name: String::new(), cancel: false, child: 0,
         finished: false, errors: Vec::new(), written: Vec::new(),
     }));
     let item = disk::inspect(source.clone());

@@ -4,6 +4,7 @@ mod trash;
 mod network;
 mod search;
 mod packages;
+mod file_tools;
 mod ffi;
 use disk::*;
 use std::fs;
@@ -124,7 +125,7 @@ fn main() {
     assert_eq!(fs::read(c.join("a > b & c.bin")).unwrap(), blob);
     let progress = std::sync::Arc::new(std::sync::Mutex::new(Progress {
         completed: 0, total: 1, bytes: 0, name: String::new(),
-        cancel: true, finished: false, errors: Vec::new(), written: Vec::new(),
+        cancel: true, child: 0, finished: false, errors: Vec::new(), written: Vec::new(),
     }));
     assert!(perform(&inspect(large.clone()), &b, Operation::Copy, &progress).is_err());
     assert!(!b.join("a > b & c.bin").exists());

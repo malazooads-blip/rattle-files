@@ -20,6 +20,7 @@ impl App {
             SELECTION => self.status(),
             PIN | RESET_PLACES => self.edit_places(id),
             20000..=49999 => self.edit_places(id),
+            50000..=50999 => self.open_device(id - 50000),
             APPEARANCE => self.appearance(),
             REVEAL => self.reveal(),
             MOVE_TO | COPY_TO => self.send_to(id == MOVE_TO),
@@ -115,6 +116,18 @@ impl App {
                 let op = if self.cut { Operation::Move } else { Operation::Copy };
                 self.start_job(self.clip.clone(), op);
             }
+            ZIP_KEEP | ZIP_TRASH | CONVERT => {
+                if self.job.is_some() || self.connection.is_some() || special(&self.cwd) { return; }
+                let items = self.chosen();
+                if items.len() != 1 || items[0].dir || items[0].link || !items[0].valid { return; }
+                if id == CONVERT {
+                    if let Some(format) = self.choose_conversion(&items[0]) {
+                        self.start_job(items, Operation::Convert(format));
+                    }
+                } else if items[0].folded.ends_with(".zip") {
+                    self.start_job(items, Operation::Zip(id == ZIP_TRASH));
+                }
+            }
             EXTRACT | INSTALL | RPM => {
                 if self.job.is_some() || self.connection.is_some() || special(&self.cwd) { return; }
                 let items = self.chosen();
@@ -176,7 +189,11 @@ impl App {
                     return;
                 }
                 if self.connection.is_some() || self.scan.is_some() { self.stop_connecting(); }
-                else if let Some(job) = &self.job { job.lock().cancel = true; }
+                else if let Some(job) = &self.job {
+                    let mut state = job.lock();
+                    state.cancel = true;
+                    if state.child != 0 { unsafe { g_subprocess_force_exit(state.child as P); } }
+                }
                 else { self.release_clipboard(); self.clip.clear(); self.status(); self.notify(""); }
             }
             HELP => self.shortcuts(),
@@ -222,7 +239,9 @@ impl App {
 
     pub fn tick(&mut self) {
         self.ticks += 1;
+        if self.ticks % 8 == 0 { self.update_devices(); }
         self.update_details_panel();
+        self.check_device_mount();
         self.check_connection();
         self.check_trash_drop();
         if let Some(viewer) = &mut self.viewer { viewer.update(); }
@@ -236,6 +255,8 @@ impl App {
             let verb = match self.operation {
                 Operation::Copy => "Copying",
                 Operation::Move => "Moving",
+                Operation::Zip(_) => "Extracting ZIP",
+                Operation::Convert(_) => "Converting",
                 Operation::Extract => "Extracting AppImage",
                 Operation::Install => "Installing AppImage",
                 Operation::Rpm => "Installing RPM",
@@ -253,6 +274,8 @@ impl App {
                 let done = match self.operation {
                     Operation::Copy => "Copied",
                     Operation::Move => "Moved",
+                    Operation::Zip(_) => "Extracted ZIP",
+                    Operation::Convert(_) => "Converted",
                     Operation::Extract => "Extracted AppImage",
                     Operation::Install => "Added to Applications",
                     Operation::Rpm => "RPM installed",
@@ -329,7 +352,14 @@ impl App {
                         actions.push((OPEN, "Open"));
                         let selected = self.chosen();
                         if let Some(item) = selected.first() {
-                            if item.kind == "AppImage" && !item.link {
+                            if item.valid && !item.dir && !item.link && item.folded.ends_with(".zip") {
+                                actions.push((ZIP_KEEP, "Extract ZIP to folder"));
+                                actions.push((ZIP_TRASH, "Extract ZIP and move archive to Trash"));
+                                actions.push((0, ""));
+                            } else if item.valid && !item.link && !crate::file_tools::formats(&item.kind).is_empty() {
+                                actions.push((CONVERT, "Convert format…"));
+                                actions.push((0, ""));
+                            } else if item.kind == "AppImage" && !item.link {
                                 actions.push((EXTRACT, "Extract AppImage here"));
                                 actions.push((INSTALL, "Install AppImage for me"));
                                 actions.push((0, ""));
