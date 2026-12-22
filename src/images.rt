@@ -62,7 +62,7 @@ fn save(list: &[Record]) -> Result<(), String> {
     write(&registry(), &text)
 }
 
-fn write(path: &Path, text: &str) -> Result<(), String> {
+pub fn write(path: &Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
     unsafe {
         let mut err = std::ptr::null_mut::<GError>();
@@ -222,21 +222,70 @@ pub fn digest(path: &Path) -> Result<String, String> {
     }
 }
 
+// Remove unfinished downloads of one application, except the one to keep.
+pub fn discard_parts(id: &str, keep: &str) {
+    let start = format!(".rattle-part~{}~", id);
+    for into in [folder(), software::downloads()] {
+        let Ok(files) = fs::read_dir(into) else { continue; };
+        for file in files.flatten() {
+            let name = file.file_name().to_string_lossy().to_string();
+            if name.starts_with(start.as_str()) && name != keep { let _ = fs::remove_file(file.path()); }
+        }
+    }
+}
+
 // Download next to the destination and check the file before it gets a name.
-// Returns the staged file, its checksum and what could not be verified.
-fn obtain(asset: &Asset, into: &Path, running: &Running) -> Result<(PathBuf, String, String), String> {
+// A partial file is kept, so the download continues where it stopped, also
+// after a lost connection or a restart.
+// Returns the finished file, its checksum and what could not be verified.
+fn obtain(id: &str, asset: &Asset, into: &Path, running: &Running) -> Result<(PathBuf, String, String), String> {
     if !software::installed("curl") { return Err("curl is needed to download applications.".to_string()); }
     fs::DirBuilder::new().mode(0o700).recursive(true).create(into).map_err(|e| e.to_string())?;
-    let stage = into.join(format!(".rattle-download-{}-{}", std::process::id(), unsafe { g_get_real_time() }));
+    let name = format!(".rattle-part~{}~{}", id, identifier(&asset.tag));
+    discard_parts(id, &name);
+    let stage = into.join(&name);
     let target = stage.to_str().ok_or("The destination path must be UTF-8.".to_string())?;
-    { let mut state = running.lock(); state.watch = Some(stage.clone()); state.total = asset.size; }
-    let result = software::read(&["curl", "-sSL", "--fail", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20", "--speed-time", "60", "--speed-limit", "1024", "-o", target, "--", &asset.url], running)
-        .and_then(|_| verify(&stage, asset));
-    running.lock().watch = None;
-    match result {
-        Ok((sha, note)) => Ok((stage, sha, note)),
+    let mut have = fs::metadata(&stage).map(|m| m.len()).unwrap_or(0);
+    if asset.size != 0 && have > asset.size { let _ = fs::remove_file(&stage); have = 0; }
+    if asset.size == 0 || have < asset.size {
+        { let mut state = running.lock(); state.watch = Some(stage.clone()); state.total = asset.size; }
+        let args = ["curl", "-sSL", "--fail", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20", "--speed-time", "60", "--speed-limit", "1024", "-C", "-", "-o", target, "--", &asset.url];
+        let result = software::read(&args, running);
+        running.lock().watch = None;
+        if let Err(e) = result {
+            // A server that cannot continue a file is asked for all of it next time.
+            if e.contains("(33)") || e.contains("(36)") || e.contains("416") { let _ = fs::remove_file(&stage); }
+            return Err(e);
+        }
+    }
+    match verify(&stage, asset) {
+        Ok((sha, note)) => {
+            // On the disk before it takes its name.
+            fs::File::open(&stage).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+            Ok((stage, sha, note))
+        }
         Err(e) => { let _ = fs::remove_file(&stage); Err(e) }
     }
+}
+
+fn settle(folder: &Path) {
+    if let Ok(dir) = fs::File::open(folder) { let _ = dir.sync_all(); }
+}
+
+// The words of the latest release of a project.
+pub fn release_notes(origin: &str) -> String {
+    let Some(repo) = repository(origin) else { return "No release notes are available.".to_string(); };
+    let running = software::handle(90);
+    let answer = match fetch(&format!("https://api.github.com/repos/{}/releases/latest", repo), &running) {
+        Ok(answer) => answer,
+        Err(e) => return format!("Could not read the release notes. {}", e),
+    };
+    let Some(release) = json::parse(&answer) else { return "No release notes are available.".to_string(); };
+    let body = release.text("body");
+    let body = body.trim();
+    if body.is_empty() { return "The project published no release notes.".to_string(); }
+    let text: String = body.chars().filter(|&c| c != '\r').take(2000).collect();
+    format!("{}\n{}", release.text("tag_name"), text)
 }
 
 pub fn verify(path: &Path, asset: &Asset) -> Result<(String, String), String> {
@@ -284,7 +333,7 @@ pub fn perform(op: &Op, running: &Running) -> Result<String, String> {
     let asset = latest(&entry.origin, running)?;
     if op.action == software::DOWNLOAD {
         let into = software::downloads();
-        let (stage, _, note) = obtain(&asset, &into, running)?;
+        let (stage, _, note) = obtain(&entry.id, &asset, &into, running)?;
         let target = free_name(&into, &asset.name);
         fs::rename(&stage, &target).map_err(|e| e.to_string())?;
         return Ok(format!("Saved as {}. {}", disk::display(&target), note));
@@ -295,12 +344,13 @@ pub fn perform(op: &Op, running: &Running) -> Result<String, String> {
         return Err("An application with this name is already installed.".to_string());
     }
     let into = folder();
-    let (stage, sha, note) = obtain(&asset, &into, running)?;
+    let (stage, sha, note) = obtain(&entry.id, &asset, &into, running)?;
     fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     let file = format!("{}.AppImage", entry.id);
     let target = into.join(&file);
     // An update replaces the old file in one step, after it passed the checks.
     if let Err(e) = fs::rename(&stage, &target) { let _ = fs::remove_file(&stage); return Err(e.to_string()); }
+    settle(&into);
     let contents = crate::packages::launcher(&entry.name, &target)?;
     write(&shortcut(&entry.id), &contents)?;
     list.retain(|r| r.id != entry.id);

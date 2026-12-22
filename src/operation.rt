@@ -1,0 +1,366 @@
+//! Carrying out one change on a worker: live progress from each tool, pausing,
+//! and the list of unfinished tasks that survives a crash or a power cut.
+use crate::{images, json};
+use crate::disk::{self, z};
+use crate::ffi::*;
+use crate::json::Value;
+use crate::software::{self, handle, read, safe, Op, Output, Running, DOWNLOAD, FLATPAK, IMAGE, INSTALL, REMOVE, RPM, SNAP, UPDATE};
+use std::fs;
+use std::path::PathBuf;
+use std::time::Duration;
+
+const SECOND: i64 = 1000000;
+
+fn now() -> i64 { unsafe { g_get_monotonic_time() } }
+
+fn note(running: &Running, percent: i32, stage: String, fixed: bool) {
+    let mut state = running.lock();
+    if state.percent != percent || state.stage != stage { state.moved = now(); }
+    state.percent = percent;
+    state.stage = stage;
+    state.fixed = fixed;
+}
+
+// Run a command and hand over each line as soon as it is written.
+fn follow<F: FnMut(&str) + Drop>(args: &[&str], running: &Running, mut each: F) -> Result<Output, String> {
+    let owned: Vec<std::ffi::CString> = args.iter().map(|a| z(a)).collect();
+    let mut argv: Vec<S> = owned.iter().map(|a| a.as_ptr()).collect();
+    argv.push(std::ptr::null::<i8>());
+    unsafe {
+        let mut err = std::ptr::null_mut::<GError>();
+        let (child, cancel) = {
+            let mut state = running.lock();
+            if state.cancelled { return Err("Cancelled.".to_string()); }
+            // Error messages share the pipe with the progress.
+            let launcher = g_subprocess_launcher_new(4 | 64);
+            g_subprocess_launcher_setenv(launcher, c"LC_ALL".as_ptr(), c"C.UTF-8".as_ptr(), 1);
+            let child = g_subprocess_launcher_spawnv(launcher, argv.as_ptr(), &mut err);
+            g_object_unref(launcher);
+            if child.is_null() { return Err(disk::gio_error(err)); }
+            state.child = child as usize;
+            state.cancel = g_cancellable_new() as usize;
+            (child, state.cancel as P)
+        };
+        let stream = g_subprocess_get_stdout_pipe(child);
+        let mut chunk = vec![0u8; 4096];
+        let mut pending: Vec<u8> = Vec::new();
+        let mut kept: Vec<String> = Vec::new();
+        loop {
+            let got = g_input_stream_read(stream, chunk.as_mut_ptr(), chunk.len(), cancel, &mut err);
+            if got <= 0 { break; }
+            for &b in chunk.get(..got as usize).unwrap_or(&[]) {
+                if b != b'\n' && b != b'\r' { if pending.len() < 2000 { pending.push(b); } continue; }
+                let line = String::from_utf8_lossy(&pending).trim().to_string();
+                pending.clear();
+                if line.is_empty() { continue; }
+                each(&line);
+                if !line.contains('%') {
+                    kept.push(line);
+                    if kept.len() > 8 { kept.remove(0); }
+                }
+            }
+        }
+        if !pending.is_empty() { kept.push(String::from_utf8_lossy(&pending).trim().to_string()); }
+        if !err.is_null() { g_error_free(err); err = std::ptr::null_mut::<GError>(); }
+        let waited = g_subprocess_wait_check(child, cancel, &mut err);
+        if !err.is_null() { g_error_free(err); }
+        let cancelled = { let mut state = running.lock(); state.child = 0; state.cancel = 0; state.cancelled };
+        g_object_unref(cancel);
+        g_object_unref(child);
+        if cancelled { return Err("Cancelled.".to_string()); }
+        Ok(Output { ok: waited != 0, out: kept.join("\n"), err: String::new() })
+    }
+}
+
+// "Updating 2/3… ███▌  45%  3.1 MB/s  00:12"
+pub fn flatpak_line(line: &str) -> Option<(i32, String)> {
+    if !line.starts_with("Installing") && !line.starts_with("Updating") && !line.starts_with("Downloading") { return None; }
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let mut percent = -1;
+    let mut parts: Vec<String> = Vec::new();
+    for (i, word) in words.iter().enumerate() {
+        if let Some(number) = word.strip_suffix('%') { percent = number.parse::<i32>().unwrap_or(-1); }
+        else if i == 1 && word.contains('/') { parts.push(format!("part {}", word.trim_end_matches('…').replace('/', " of "))); }
+        else if word.ends_with("/s") && i > 0 {
+            let amount = words.get(i - 1).copied().unwrap_or("");
+            if amount != "0" { parts.push(format!("{} {}", amount, word)); }
+        } else if word.len() == 5 && word.as_bytes().get(2) == Some(&b':') && *word != "00:00" { parts.push(format!("{} left", word)); }
+    }
+    if percent < 0 { return None; }
+    Some((percent.min(100), parts.join("  ·  ")))
+}
+
+fn status_words(status: u64) -> &'static str {
+    match status {
+        1 | 2 => "Starting",
+        6 => "Removing",
+        7 | 20 | 21 | 22 | 23 | 24 | 25 => "Reading the repositories",
+        8 => "Downloading",
+        9 => "Installing",
+        10 => "Updating",
+        11 => "Cleaning up",
+        13 => "Checking dependencies",
+        14 => "Checking signatures",
+        15 => "Testing the changes",
+        16 => "Applying the changes",
+        30 => "Waiting for another package task to finish",
+        31 => "Waiting for your permission",
+        _ => "Working",
+    }
+}
+
+fn bus(path: &str, interface: &str, method: &str, argument: &str) -> Option<Value> {
+    let mut args = vec!["busctl", "--system", "--json=short", "--timeout=10", "call", "org.freedesktop.PackageKit", path, interface, method];
+    if !argument.is_empty() { args.push("s"); args.push(argument); }
+    let out = read(&args, &handle(15)).ok()?;
+    json::parse(&out)
+}
+
+// PackageKit publishes the progress of the transaction that pkcon started.
+fn packagekit(action: u8, running: &Running) {
+    let role = match action { INSTALL => 11, UPDATE => 22, _ => 14 };
+    let me = (unsafe { getuid() }) as u64;
+    let Some(list) = bus("/org/freedesktop/PackageKit", "org.freedesktop.PackageKit", "GetTransactionList", "") else { return; };
+    let Some(paths) = list.get("data").and_then(|d| d.list().first()) else { return; };
+    for path in paths.list() {
+        let Value::Text(path) = path else { continue; };
+        let Some(answer) = bus(path, "org.freedesktop.DBus.Properties", "GetAll", "org.freedesktop.PackageKit.Transaction") else { continue; };
+        let Some(map) = answer.get("data").and_then(|d| d.list().first()) else { continue; };
+        let number = |name: &str| map.get(name).map(|p| p.number("data")).unwrap_or(0);
+        let flag = |name: &str| matches!(map.get(name).and_then(|p| p.get("data")), Some(Value::Flag(true)));
+        if number("Role") != role || number("Uid") != me || !flag("CallerActive") { continue; }
+        let status = number("Status");
+        let mut stage = status_words(status).to_string();
+        // Speed is in bits per second.
+        let speed = number("Speed") / 8;
+        if speed > 0 { stage.push_str(&format!("  ·  {}/s", disk::bytes(speed))); }
+        let left = number("DownloadSizeRemaining");
+        if left > 0 { stage.push_str(&format!("  ·  {} to download", disk::bytes(left))); }
+        let seconds = number("RemainingTime");
+        if seconds > 0 { stage.push_str(&format!("  ·  {:02}:{:02} left", seconds / 60, seconds % 60)); }
+        let percent = number("Percentage");
+        let percent = if percent <= 100 { percent as i32 } else { -1 };
+        // Once packages are being written, stopping would leave them half done.
+        let fixed = !flag("AllowCancel") || matches!(status, 6 | 9 | 10 | 11 | 16);
+        note(running, percent, stage, fixed);
+        return;
+    }
+}
+
+fn pkcon(verb: &str, op: &Op, running: &Running) -> Result<(), String> {
+    { let mut state = running.lock(); state.gentle = true; state.watching = true; }
+    let (watched, action) = (running.clone(), op.action);
+    std::thread::spawn_detached(move || {
+        loop {
+            if !watched.lock().watching { break; }
+            packagekit(action, &watched);
+            std::thread::sleep(Duration::from_millis(700));
+        }
+    });
+    let result = read(&["pkcon", "--noninteractive", verb, &op.entry.id], running);
+    running.lock().watching = false;
+    result.map(|_| ())
+}
+
+fn change(id: &str) -> Option<Value> {
+    let address = format!("http://localhost/v2/changes/{}", id);
+    let out = read(&["curl", "-sS", "--max-time", "10", "--unix-socket", "/run/snapd.socket", "--", &address], &handle(15)).ok()?;
+    json::parse(&out)
+}
+
+fn number_of(value: &str) -> bool { !value.is_empty() && value.len() < 12 && value.bytes().all(|b| b.is_ascii_digit()) }
+
+// snapd carries a change to the end by itself, also after a lost connection or
+// a restart. Ask it how far it is until it finishes.
+fn snap(args: &[&str], earlier: &str, running: &Running) -> Result<(), String> {
+    let mut id = String::new();
+    if number_of(earlier) {
+        if let Some(answer) = change(earlier) {
+            let Some(result) = answer.get("result") else { return Err("snapd did not answer.".to_string()); };
+            let ready = matches!(result.get("ready"), Some(Value::Flag(true)));
+            if ready && result.text("status") == "Done" { return Ok(()); }
+            if !ready && !result.text("status").is_empty() { id = earlier.to_string(); }
+        }
+    }
+    if id.is_empty() {
+        let out = read(args, running)?;
+        id = out.trim().to_string();
+        // Nothing to wait for, as when it is already up to date.
+        if !number_of(&id) { return Ok(()); }
+    }
+    running.lock().change = id.clone();
+    let mut silent = 0;
+    loop {
+        if running.lock().cancelled {
+            read(&["snap", "abort", &id], &handle(60))?;
+            return Err("Cancelled.".to_string());
+        }
+        let answer = change(&id);
+        let result = answer.as_ref().and_then(|a| a.get("result"));
+        match result {
+            Some(result) if !result.text("status").is_empty() => {
+                silent = 0;
+                if matches!(result.get("ready"), Some(Value::Flag(true))) {
+                    if result.text("status") == "Done" { return Ok(()); }
+                    let why = result.text("err");
+                    return Err(if why.is_empty() { format!("snapd reports: {}", result.text("status")) } else { why });
+                }
+                let tasks = result.get("tasks").map(|t| t.list()).unwrap_or(&[]);
+                let (mut finished, mut percent, mut stage) = (0usize, -1i32, String::new());
+                for task in tasks {
+                    let status = task.text("status");
+                    if status == "Done" { finished += 1; }
+                    if status != "Doing" { continue; }
+                    stage = task.text("summary");
+                    let Some(progress) = task.get("progress") else { continue; };
+                    let (done, total) = (progress.number("done"), progress.number("total"));
+                    if total > 1 {
+                        percent = (done.min(total) * 100 / total) as i32;
+                        stage = format!("{}  ·  {} of {}", stage, disk::bytes(done), disk::bytes(total));
+                    }
+                }
+                if percent < 0 && !tasks.is_empty() { percent = (finished * 100 / tasks.len()) as i32; }
+                note(running, percent, stage, false);
+            }
+            _ => {
+                silent += 1;
+                if silent > 30 { return Err("snapd did not answer. The connection to it timed out.".to_string()); }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(700));
+    }
+}
+
+// The text adds to the success message.
+pub fn perform(op: &Op, user_flathub: bool, running: &Running) -> Result<String, String> {
+    let e = &op.entry;
+    if e.source == IMAGE { return images::perform(op, running); }
+    if !safe(&e.id) { return Err("Unsupported package name.".to_string()); }
+    let id = e.id.as_str();
+    if e.source == FLATPAK {
+        let scope = if op.action == INSTALL { if user_flathub { "--user" } else { "--system" } } else if e.system { "--system" } else { "--user" };
+        if op.action == REMOVE {
+            let done = if op.purge { read(&["flatpak", "uninstall", scope, "--noninteractive", "-y", "--delete-data", id], running) }
+                else { read(&["flatpak", "uninstall", scope, "--noninteractive", "-y", id], running) };
+            return done.map(|_| String::new());
+        }
+        if op.action == DOWNLOAD { return Err("Flatpak applications have no single file to download.".to_string()); }
+        // Without --noninteractive the progress is written out.
+        let shared = running.clone();
+        let each = move |line: &str| { if let Some((percent, stage)) = flatpak_line(line) { note(&shared, percent, stage, false); } };
+        let result = if op.action == INSTALL { follow(&["flatpak", "install", scope, "-y", "flathub", id], running, each)? }
+            else { follow(&["flatpak", "update", scope, "-y", id], running, each)? };
+        return if result.ok { Ok(String::new()) } else { Err(software::reason(&result)) };
+    }
+    if op.action == DOWNLOAD {
+        let folder = software::downloads();
+        fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let place = folder.to_str().ok_or("The Downloads path must be UTF-8.".to_string())?;
+        if e.source == RPM { read(&["dnf5", "download", "--arch", "x86_64,noarch", "--destdir", place, id], running)?; }
+        else {
+            let target = format!("--target-directory={}", place);
+            read(&["snap", "download", &target, id], running)?;
+        }
+        return Ok(format!("Saved in {}.", place));
+    }
+    if e.source == RPM {
+        let verb = match op.action { INSTALL => "install", UPDATE => "update", _ => "remove" };
+        return pkcon(verb, op, running).map(|_| String::new());
+    }
+    let mut args = vec!["snap"];
+    match op.action {
+        INSTALL => { args.push("install"); if e.classic { args.push("--classic"); } }
+        UPDATE => args.push("refresh"),
+        _ => { args.push("remove"); if op.purge { args.push("--purge"); } }
+    }
+    args.push("--no-wait");
+    args.push(id);
+    snap(&args, &op.change, running).map(|_| String::new())
+}
+
+// What a package repository says about a newer version.
+pub fn rpm_news(name: &str) -> String {
+    if !safe(name) || !software::installed("dnf5") { return "No release notes are available.".to_string(); }
+    let pattern = format!("--contains-pkgs={}", name);
+    let answer = read(&["dnf5", "-C", "advisory", "info", &pattern, "--available", "--json"], &handle(90)).ok().and_then(|o| json::parse(&o));
+    let mut text = String::new();
+    if let Some(answer) = &answer {
+        for advisory in answer.list().iter().take(4) {
+            let mut kind = advisory.text("Type");
+            let severity = advisory.text("Severity");
+            if !severity.is_empty() && severity != "None" { kind.push_str(&format!(", {} severity", severity.to_lowercase())); }
+            // A grouped update is titled with the list of all its packages.
+            let mut title = advisory.text("Title");
+            if title.len() > 80 { title = advisory.text("Name"); }
+            text.push_str(&format!("{}  ({})\n{}\n\n", title, kind, advisory.text("Description").trim()));
+        }
+    }
+    if text.is_empty() { return "The repository publishes no notes for this update.".to_string(); }
+    text.trim().chars().take(2000).collect()
+}
+
+pub fn network_error(text: &str) -> bool {
+    let low = text.to_lowercase();
+    ["could not resolve", "couldn't resolve", "timed out", "timeout", "connection", "network", "unreachable", "transfer closed", "failed to download",
+        "cannot download", "while fetching", "no more mirrors", "curl: (6)", "curl: (7)", "curl: (18)", "curl: (28)", "curl: (35)", "curl: (52)", "curl: (56)", "curl: (92)"]
+        .iter().any(|sign| low.contains(sign))
+}
+
+pub fn online() -> bool {
+    unsafe { g_network_monitor_get_network_available(g_network_monitor_get_default()) != 0 }
+}
+
+fn journal() -> PathBuf { unsafe { PathBuf::from(disk::text(g_get_user_data_dir())).join("rattle-files/software-tasks.tsv") } }
+
+fn program(pid: &str) -> String {
+    let link = fs::read_link(format!("/proc/{}/exe", pid)).ok();
+    let name = link.and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())).unwrap_or_default();
+    name.trim_end_matches(" (deleted)").to_string()
+}
+
+// Another running window still owns its tasks.
+fn owned_elsewhere(line: &str) -> bool {
+    let pid = line.split('\t').next().unwrap_or("");
+    if !number_of(pid) || pid == std::process::id().to_string() { return false; }
+    let other = program(pid);
+    !other.is_empty() && other == program("self")
+}
+
+// Written in one step and flushed, so a power cut leaves the old or the new list.
+pub fn remember(tasks: &[Op]) {
+    let path = journal();
+    let mut text = String::new();
+    for line in fs::read_to_string(&path).unwrap_or_default().lines() {
+        if owned_elsewhere(line) { text.push_str(line); text.push('\n'); }
+    }
+    for op in tasks {
+        let e = &op.entry;
+        text.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", std::process::id(), op.action, op.purge as u8, e.source, e.id,
+            e.system as u8, e.classic as u8, disk::clean(&e.origin), disk::clean(&e.version), op.change, disk::clean(&e.name)));
+    }
+    if text.is_empty() && !path.exists() { return; }
+    let _ = images::write(&path, &text);
+}
+
+// Tasks that were still open when the program or the computer stopped.
+pub fn unfinished() -> Vec<Op> {
+    let mut list = Vec::new();
+    for line in fs::read_to_string(journal()).unwrap_or_default().lines() {
+        if owned_elsewhere(line) { continue; }
+        let f: Vec<&str> = line.split('\t').collect();
+        let get = |i: usize| f.get(i).copied().unwrap_or("");
+        let (Ok(action), Ok(source)) = (get(1).parse::<u8>(), get(3).parse::<u8>()) else { continue; };
+        if f.len() < 11 || action > DOWNLOAD || source > SNAP || !safe(get(4)) { continue; }
+        let mut entry = software::Entry::plain(source, get(4), get(10), get(8));
+        entry.system = get(5) == "1";
+        entry.classic = get(6) == "1";
+        entry.origin = get(7).to_string();
+        let mut op = Op::new(action, entry, get(2) == "1");
+        op.change = get(9).to_string();
+        op.why = "Interrupted before it finished.".to_string();
+        list.push(op);
+    }
+    list
+}
+
+pub fn waits(seconds: i64) -> i64 { now() + seconds * SECOND }

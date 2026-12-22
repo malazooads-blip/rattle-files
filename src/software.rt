@@ -1,7 +1,7 @@
 //! Find, install, update and remove applications through the tools of the
 //! system. Every command is an argument list run off the GTK thread; answers
 //! arrive in one inbox that the window empties.
-use crate::{catalog, images};
+use crate::{catalog, images, operation};
 use crate::disk::{self, z};
 use crate::ffi::*;
 use std::collections::{HashMap, HashSet};
@@ -39,12 +39,14 @@ pub struct Entry {
     pub system: bool,
     pub classic: bool,
     pub folded: String,
+    // Notes of the latest releases, newest first.
+    pub news: String,
 }
 
 impl Entry {
     pub fn new(source: u8, id: String, name: String, summary: String, detail: String, version: String, icon: String, categories: String) -> Self {
         let folded = format!("{}\n{}\n{}", name, id, summary).to_lowercase();
-        Self { source, id, name, summary, detail, version, icon, categories, origin: String::new(), system: false, classic: false, folded }
+        Self { source, id, name, summary, detail, version, icon, categories, origin: String::new(), system: false, classic: false, folded, news: String::new() }
     }
     pub fn plain(source: u8, id: &str, name: &str, version: &str) -> Self {
         Self::new(source, id.to_string(), name.to_string(), String::new(), String::new(), version.to_string(), String::new(), String::new())
@@ -52,7 +54,24 @@ impl Entry {
 }
 
 #[derive(Clone, Drop)]
-pub struct Op { pub action: u8, pub entry: Entry, pub purge: bool }
+pub struct Op {
+    pub action: u8,
+    pub entry: Entry,
+    pub purge: bool,
+    // Automatic attempts made after a lost connection.
+    pub tries: u8,
+    // When to try again on its own. Zero waits for the user.
+    pub later: i64,
+    pub why: String,
+    // The snapd change that carries it out.
+    pub change: String,
+}
+
+impl Op {
+    pub fn new(action: u8, entry: Entry, purge: bool) -> Self {
+        Self { action, entry, purge, tries: 0, later: 0, why: String::new(), change: String::new() }
+    }
+}
 
 #[derive(Drop)]
 pub struct Handle {
@@ -64,12 +83,22 @@ pub struct Handle {
     // A growing download and its full size.
     pub watch: Option<PathBuf>,
     pub total: u64,
+    // Live progress of the running tool; -1 while unknown.
+    pub percent: i32,
+    pub stage: String,
+    // Stopping now would leave packages half written.
+    pub fixed: bool,
+    // Ask the tool to stop instead of ending it.
+    pub gentle: bool,
+    pub watching: bool,
+    pub change: String,
+    pub moved: i64,
 }
 pub type Running = Arc<Mutex<Handle>>;
 
 pub fn handle(seconds: i64) -> Running {
     let deadline = if seconds == 0 { 0 } else { (unsafe { g_get_monotonic_time() }) + seconds * SECOND };
-    Arc::new(Mutex::new(Handle { child: 0, cancel: 0, cancelled: false, deadline, watch: None, total: 0 }))
+    Arc::new(Mutex::new(Handle { child: 0, cancel: 0, cancelled: false, deadline, watch: None, total: 0, percent: -1, stage: String::new(), fixed: false, gentle: false, watching: false, change: String::new(), moved: 0 }))
 }
 
 pub fn kill(running: &Running) {
@@ -77,6 +106,7 @@ pub fn kill(running: &Running) {
     state.cancelled = true;
     if state.child != 0 {
         unsafe {
+            if state.gentle { g_subprocess_send_signal(state.child as P, 2); return; }
             g_subprocess_force_exit(state.child as P);
             g_cancellable_cancel(state.cancel as P);
         }
@@ -130,13 +160,14 @@ pub fn run(args: &[&str], running: &Running) -> Result<Output, String> {
         let cancel = running.lock().cancel as P;
         let (mut out, mut messages) = (std::ptr::null_mut::<u8>(), std::ptr::null_mut::<u8>());
         let ok = g_subprocess_communicate(child, std::ptr::null_mut::<u8>(), cancel, &mut out, &mut messages, &mut err);
-        let cancelled = { let mut state = running.lock(); state.child = 0; state.cancel = 0; state.cancelled };
+        // A tool that was only asked to stop may have finished all the same.
+        let (cancelled, gentle) = { let mut state = running.lock(); state.child = 0; state.cancel = 0; (state.cancelled, state.gentle) };
         g_object_unref(cancel);
         let success = ok != 0 && g_subprocess_get_successful(child) != 0;
         g_object_unref(child);
         if !err.is_null() { g_error_free(err); }
         let result = Output { ok: success, out: taken(out), err: taken(messages) };
-        if cancelled { return Err("Cancelled or timed out.".to_string()); }
+        if cancelled && !(gentle && success) { return Err("Cancelled or timed out.".to_string()); }
         Ok(result)
     }
 }
@@ -148,7 +179,7 @@ pub fn read(args: &[&str], running: &Running) -> Result<String, String> {
     Err(reason(&result))
 }
 
-fn reason(result: &Output) -> String {
+pub fn reason(result: &Output) -> String {
     let text = if result.err.trim().is_empty() { result.out.trim() } else { result.err.trim() };
     if text.is_empty() { return "The command failed.".to_string(); }
     let lines: Vec<&str> = text.lines().collect();
@@ -176,6 +207,7 @@ pub enum Reply {
     Finished(Op, Result<String, String>),
     Idle,
     Fed,
+    News(u8, String, String),
 }
 
 pub type Inbox = Arc<Mutex<Vec<Reply>>>;
@@ -210,6 +242,16 @@ pub struct Software {
     pub announce: bool,
     // The AppImage list is large and arrives after the others.
     pub feeding: bool,
+    // Stopped, interrupted or waiting to be tried again.
+    pub paused: Vec<Op>,
+    pausing: bool,
+    restored: bool,
+    pruned: bool,
+    // Percentage of the running task, or -1.
+    pub percent: i32,
+    sample: (i64, u64),
+    speed: u64,
+    pub news: HashMap<(u8, String), String>,
 }
 
 impl Software {
@@ -218,7 +260,8 @@ impl Software {
             feed: Vec::new(), found: Vec::new(), installed: Vec::new(), updates: Vec::new(),
             notes: vec![String::new(), String::new(), String::new(), String::new()], user_flathub: false, system_flathub: false, checked: 0,
             query: String::new(), due: 0, searching: Vec::new(), queue: Vec::new(), current: None, progress: String::new(), removal: None,
-            message: String::new(), announce: false, feeding: false }
+            message: String::new(), announce: false, feeding: false,
+            paused: Vec::new(), pausing: false, restored: false, pruned: false, percent: -1, sample: (0, 0), speed: 0, news: HashMap::new() }
     }
 
     pub fn loading(&self) -> bool { self.pending > 0 }
@@ -238,6 +281,11 @@ impl Software {
 
     // Called when the page opens. Lists are read again after six hours.
     pub fn open(&mut self) {
+        if !self.restored {
+            self.restored = true;
+            self.paused = operation::unfinished();
+            if !self.paused.is_empty() { self.remember(); }
+        }
         let now = unsafe { g_get_monotonic_time() };
         if self.checked != 0 && now - self.checked < RECHECK { return; }
         self.refresh(false);
@@ -335,41 +383,115 @@ impl Software {
             }
         }
         if self.queue.iter().any(|op| op.entry.source == source && op.entry.id == id) { return Some("Waiting…"); }
+        if self.paused.iter().any(|op| op.entry.source == source && op.entry.id == id) { return Some("Paused"); }
         None
     }
 
     pub fn submit(&mut self, action: u8, entry: Entry, purge: bool) {
         if self.state(entry.source, &entry.id).is_some() { return; }
-        self.queue.push(Op { action, entry, purge });
+        self.queue.push(Op::new(action, entry, purge));
         self.revision += 1;
         self.advance();
+        self.remember();
+    }
+
+    fn remember(&self) {
+        let mut tasks = Vec::new();
+        if let Some((op, _)) = &self.current { tasks.push(op.clone()); }
+        for op in self.queue.iter().chain(self.paused.iter()) { tasks.push(op.clone()); }
+        operation::remember(&tasks);
     }
 
     fn advance(&mut self) {
         if self.current.is_some() || self.queue.is_empty() { return; }
         let op = self.queue.remove(0);
         let running = handle(0);
+        running.lock().moved = unsafe { g_get_monotonic_time() };
         let (shared, inbox, work) = (running.clone(), self.inbox.clone(), op.clone());
         let user = self.user_flathub || !self.system_flathub;
         self.progress.clear();
+        self.percent = -1;
+        self.sample = (0, 0);
+        self.speed = 0;
         self.message.clear();
         self.current = Some((op, running));
         std::thread::spawn_detached(move || {
-            let result = perform(&work, user, &shared);
+            let result = operation::perform(&work, user, &shared);
             post(&inbox, Reply::Finished(work, result));
         });
         self.revision += 1;
     }
 
-    // Downloads and Flatpak changes stop safely. The system package tools
-    // must be left to finish.
+    // Whether the running task can stop now and continue later.
+    pub fn pausable(&self) -> bool {
+        let Some((op, running)) = &self.current else { return false; };
+        if op.action == REMOVE || self.pausing { return false; }
+        let state = running.lock();
+        if state.cancelled || state.fixed { return false; }
+        match op.entry.source {
+            // Only once PackageKit has said that it can still stop.
+            RPM => op.action == DOWNLOAD || state.percent >= 0 || !state.stage.is_empty(),
+            SNAP => op.action == DOWNLOAD || !state.change.is_empty(),
+            _ => true,
+        }
+    }
+
     pub fn cancellable(&self) -> bool {
-        match &self.current { Some((op, _)) => op.action == DOWNLOAD || op.entry.source == FLATPAK || op.entry.source == IMAGE, None => false }
+        self.pausable() || self.current.as_ref().is_some_and(|c| c.0.action == REMOVE && (c.0.entry.source == FLATPAK || c.0.entry.source == IMAGE))
+    }
+
+    pub fn pause(&mut self) {
+        if !self.pausable() { return; }
+        self.pausing = true;
+        if let Some((_, running)) = &self.current { kill(running); }
+        self.revision += 1;
+    }
+
+    pub fn resume(&mut self, index: usize) {
+        if index >= self.paused.len() { return; }
+        let mut op = self.paused.remove(index);
+        op.later = 0;
+        op.tries = 0;
+        op.why.clear();
+        self.queue.push(op);
+        self.revision += 1;
+        self.advance();
+        self.remember();
+    }
+
+    pub fn discard(&mut self, index: usize) {
+        if index >= self.paused.len() { return; }
+        let op = self.paused.remove(index);
+        forget(&op);
+        self.revision += 1;
+        self.remember();
     }
 
     pub fn cancel(&mut self) {
         self.queue.clear();
         if self.cancellable() { if let Some((_, running)) = &self.current { kill(running); } }
+        self.revision += 1;
+        self.remember();
+    }
+
+    // What a newer version brings. Fetched once, when first asked for.
+    pub fn whats_new(&mut self, entry: &Entry) {
+        let key = (entry.source, entry.id.clone());
+        if self.news.contains_key(&key) { return; }
+        if entry.source == FLATPAK {
+            let found = self.catalog.iter().find(|c| c.source == FLATPAK && c.id == entry.id).map(|c| c.news.clone()).unwrap_or_default();
+            self.news.insert(key, if found.is_empty() { "The developer published no release notes.".to_string() } else { found });
+        } else if entry.source == SNAP {
+            self.news.insert(key, "Snap packages do not publish release notes.".to_string());
+        } else {
+            self.news.insert(key, "Reading…".to_string());
+            let (inbox, source, id) = (self.inbox.clone(), entry.source, entry.id.clone());
+            let origin = self.has(entry.source, &entry.id).map(|h| h.origin.clone()).unwrap_or_else(|| entry.origin.clone());
+            std::thread::spawn_detached(move || {
+                let text = if source == RPM { operation::rpm_news(&id) } else { images::release_notes(&origin) };
+                post(&inbox, Reply::News(source, id, text));
+            });
+        }
         self.revision += 1;
     }
 
@@ -393,14 +515,8 @@ impl Software {
             let late = { let state = running.lock(); state.deadline != 0 && now > state.deadline && state.child != 0 };
             if late { kill(running); }
         }
-        if let Some((_, running)) = &self.current {
-            let (watch, total) = { let state = running.lock(); (state.watch.clone(), state.total) };
-            if let Some(path) = watch {
-                let done = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                let line = if total > 0 { format!("{} of {}", disk::bytes(done), disk::bytes(total)) } else { disk::bytes(done) };
-                if line != self.progress { self.progress = line; }
-            }
-        }
+        self.measure(now);
+        self.retry(now);
         let replies = std::mem::take(&mut *self.inbox.lock());
         for reply in replies {
             match reply {
@@ -411,6 +527,7 @@ impl Software {
                 Reply::Catalog(list) => { self.catalog = list; self.catalog_ready = true; }
                 Reply::Feed(list) => self.feed = list,
                 Reply::Fed => self.feeding = false,
+                Reply::News(source, id, text) => { self.news.insert((source, id), text); }
                 Reply::Remotes(user, system) => { self.user_flathub = user; self.system_flathub = system; }
                 Reply::Installed(source, list) => {
                     self.installed.retain(|e| e.source != source);
@@ -427,25 +544,132 @@ impl Software {
                 }
                 Reply::Trouble(source, text) => { if let Some(note) = self.notes.get_mut(source as usize) { *note = text; } }
                 Reply::Removal(entry, result) => self.removal = Some((entry, result)),
-                Reply::Finished(op, result) => {
-                    self.current = None;
-                    self.progress.clear();
-                    let what = match op.action { INSTALL => "installed", UPDATE => "updated", REMOVE => "removed", _ => "downloaded" };
-                    self.message = match result {
-                        Ok(extra) => if extra.is_empty() { format!("{} {}.", op.entry.name, what) } else { format!("{} {}. {}", op.entry.name, what, extra) },
-                        Err(error) => format!("{} was not {}.\n{}", op.entry.name, what, error),
-                    };
-                    self.announce = true;
-                    if op.action != DOWNLOAD {
-                        self.updates.retain(|u| u.0 != op.entry.source || u.1 != op.entry.id);
-                        self.reload(op.entry.source, false);
-                    }
-                }
+                Reply::Finished(op, result) => self.finished(op, result),
             }
             self.revision += 1;
         }
+        if self.pending == 0 && self.restored && !self.pruned && self.catalog_ready { self.prune(); }
         self.advance();
     }
+
+    // Keep the progress line of the running task current.
+    fn measure(&mut self, now: i64) {
+        let Some((op, running)) = &mut self.current else { return; };
+        let (watch, total, mut percent, mut stage, change, moved) = {
+            let state = running.lock();
+            (state.watch.clone(), state.total, state.percent, state.stage.clone(), state.change.clone(), state.moved)
+        };
+        if let Some(path) = watch {
+            let done = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if self.sample.0 == 0 { self.sample = (now, done); }
+            if now - self.sample.0 >= SECOND {
+                self.speed = (done.saturating_sub(self.sample.1) as i64 * SECOND / (now - self.sample.0)) as u64;
+                if done != self.sample.1 { running.lock().moved = now; }
+                self.sample = (now, done);
+            }
+            stage = if total > 0 { format!("{} of {}", disk::bytes(done), disk::bytes(total)) } else { disk::bytes(done) };
+            if total > 0 { percent = (done.min(total) * 100 / total) as i32; }
+            if self.speed > 0 {
+                stage.push_str(&format!("  ·  {}/s", disk::bytes(self.speed)));
+                let seconds = total.saturating_sub(done) / self.speed;
+                if total > 0 { stage.push_str(&format!("  ·  {:02}:{:02} left", seconds / 60, seconds % 60)); }
+            }
+        }
+        if moved != 0 && now - moved > 120 * SECOND {
+            if !stage.is_empty() { stage.push_str("  ·  "); }
+            stage.push_str(&format!("No progress for {} min", (now - moved) / (60 * SECOND)));
+        }
+        self.percent = percent;
+        self.progress = stage;
+        if change != op.change && !change.is_empty() {
+            op.change = change;
+            self.remember();
+        }
+    }
+
+    // After a lost connection, go again once the network is back.
+    fn retry(&mut self, now: i64) {
+        let Some(index) = self.paused.iter().position(|op| op.later != 0 && now >= op.later) else { return; };
+        if !operation::online() {
+            let why = "Waiting for the network to return.";
+            if let Some(op) = self.paused.get_mut(index) { if op.why != why { op.why = why.to_string(); self.revision += 1; } }
+            return;
+        }
+        let mut op = self.paused.remove(index);
+        op.later = 0;
+        op.why.clear();
+        self.queue.insert(0, op);
+        self.revision += 1;
+    }
+
+    fn finished(&mut self, mut op: Op, result: Result<String, String>) {
+        let stopped = self.current.as_ref().is_some_and(|c| c.1.lock().cancelled);
+        if let Some((now_running, _)) = &self.current { op.change = now_running.change.clone(); }
+        let paused = self.pausing && result.is_err();
+        self.pausing = false;
+        self.current = None;
+        self.progress.clear();
+        self.percent = -1;
+        let what = match op.action { INSTALL => "installed", UPDATE => "updated", REMOVE => "removed", _ => "downloaded" };
+        if paused {
+            // An aborted snapd change cannot be continued.
+            op.change.clear();
+            op.why = "Paused.".to_string();
+            self.paused.push(op);
+            self.remember();
+            return;
+        }
+        if let Err(error) = &result {
+            if !stopped && op.action != REMOVE && op.tries < 3 && operation::network_error(error) {
+                let seconds: i64 = match op.tries { 0 => 5, 1 => 15, _ => 45 };
+                op.tries += 1;
+                op.later = operation::waits(seconds);
+                op.why = format!("Connection problem. Trying again in {} seconds ({} of 3).", seconds, op.tries);
+                self.paused.push(op);
+                self.remember();
+                return;
+            }
+        }
+        self.message = match result {
+            Ok(extra) => if extra.is_empty() { format!("{} {}.", op.entry.name, what) } else { format!("{} {}. {}", op.entry.name, what, extra) },
+            Err(error) => {
+                if stopped { forget(&op); }
+                format!("{} was not {}.\n{}", op.entry.name, what, error)
+            }
+        };
+        self.announce = true;
+        self.remember();
+        if op.action != DOWNLOAD {
+            self.updates.retain(|u| u.0 != op.entry.source || u.1 != op.entry.id);
+            self.news.remove(&(op.entry.source, op.entry.id.clone()));
+            self.reload(op.entry.source, false);
+        }
+    }
+
+    // Drop interrupted tasks whose work turns out to be done, for example by a
+    // system service that carried on without the window.
+    fn prune(&mut self) {
+        self.pruned = true;
+        let mut left = Vec::new();
+        for op in std::mem::take(&mut self.paused) {
+            let (source, id) = (op.entry.source, op.entry.id.as_str());
+            let known = self.notes.get(source as usize).is_some_and(|n| n.is_empty());
+            let done = known && match op.action {
+                INSTALL => self.has(source, id).is_some(),
+                REMOVE => self.has(source, id).is_none(),
+                UPDATE => self.has(source, id).is_some() && self.update(source, id).is_none(),
+                _ => false,
+            };
+            if !done { left.push(op); }
+        }
+        self.paused = left;
+        self.remember();
+    }
+}
+
+// Partial files of a task that will not be continued.
+fn forget(op: &Op) {
+    if op.entry.source == IMAGE { images::discard_parts(&op.entry.id, ""); }
 }
 
 fn flatpak_installed(running: &Running, inbox: &Inbox) {
@@ -674,50 +898,6 @@ pub fn downloads() -> PathBuf {
         let folder = if custom.is_null() { home.join("Downloads") } else { PathBuf::from(disk::text(custom)) };
         if folder == home { home.join("Downloads") } else { folder }
     }
-}
-
-// Carry out one operation on a worker. The text adds to the success message.
-fn perform(op: &Op, user_flathub: bool, running: &Running) -> Result<String, String> {
-    let e = &op.entry;
-    if e.source == IMAGE { return images::perform(op, running); }
-    if !safe(&e.id) { return Err("Unsupported package name.".to_string()); }
-    let id = e.id.as_str();
-    if e.source == FLATPAK {
-        let scope = if op.action == INSTALL { if user_flathub { "--user" } else { "--system" } } else if e.system { "--system" } else { "--user" };
-        let done = match op.action {
-            INSTALL => read(&["flatpak", "install", scope, "--noninteractive", "-y", "flathub", id], running),
-            UPDATE => read(&["flatpak", "update", scope, "--noninteractive", "-y", id], running),
-            REMOVE => if op.purge { read(&["flatpak", "uninstall", scope, "--noninteractive", "-y", "--delete-data", id], running) }
-                else { read(&["flatpak", "uninstall", scope, "--noninteractive", "-y", id], running) },
-            _ => Err("Flatpak applications have no single file to download.".to_string()),
-        };
-        return done.map(|_| String::new());
-    }
-    if e.source == RPM {
-        if op.action == DOWNLOAD {
-            let folder = downloads();
-            fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-            let place = folder.to_str().ok_or("The Downloads path must be UTF-8.".to_string())?;
-            read(&["dnf5", "download", "--arch", "x86_64,noarch", "--destdir", place, id], running)?;
-            return Ok(format!("Saved in {}.", place));
-        }
-        let verb = match op.action { INSTALL => "install", UPDATE => "update", _ => "remove" };
-        return read(&["pkcon", "--noninteractive", verb, id], running).map(|_| String::new());
-    }
-    let done = match op.action {
-        INSTALL => if e.classic { read(&["snap", "install", "--classic", id], running) } else { read(&["snap", "install", id], running) },
-        UPDATE => read(&["snap", "refresh", id], running),
-        REMOVE => if op.purge { read(&["snap", "remove", "--purge", id], running) } else { read(&["snap", "remove", id], running) },
-        _ => {
-            let folder = downloads();
-            fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-            let place = folder.to_str().ok_or("The Downloads path must be UTF-8.".to_string())?;
-            let target = format!("--target-directory={}", place);
-            read(&["snap", "download", &target, id], running)?;
-            return Ok(format!("Saved in {}.", place));
-        }
-    };
-    done.map(|_| String::new())
 }
 
 pub fn launch(entry: &Entry) -> Result<(), String> {

@@ -6,6 +6,8 @@ use crate::software::{Entry, FLATPAK, RPM};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// Releases whose notes are kept.
+const NOTED: u8 = 3;
 const DETAIL: usize = 1200;
 const LIMIT: usize = 268435456;
 
@@ -49,11 +51,11 @@ fn attribute(tag: &str, name: &str) -> String {
 }
 
 #[derive(Drop)]
-struct Draft { wanted: bool, id: String, package: String, name: String, summary: String, detail: String, version: String, icon: String, categories: String }
+struct Draft { wanted: bool, id: String, package: String, name: String, summary: String, detail: String, version: String, icon: String, categories: String, news: String, releases: u8 }
 
 impl Draft {
     fn new(wanted: bool) -> Self {
-        Self { wanted, id: String::new(), package: String::new(), name: String::new(), summary: String::new(), detail: String::new(), version: String::new(), icon: String::new(), categories: String::new() }
+        Self { wanted, id: String::new(), package: String::new(), name: String::new(), summary: String::new(), detail: String::new(), version: String::new(), icon: String::new(), categories: String::new(), news: String::new(), releases: 0 }
     }
 }
 
@@ -113,13 +115,23 @@ pub fn parse(xml: &str, source: u8, icons: &Path, out: &mut Vec<Entry>) {
                     draft.detail.push_str(&decode(&words.join(" ")));
                     draft.detail.push('\n');
                 }
+                if under == "releases" && matches!(name, "p" | "li") && draft.releases <= NOTED && draft.news.len() < DETAIL {
+                    let words: Vec<&str> = value.split_whitespace().collect();
+                    if !words.is_empty() {
+                        if name == "li" { draft.news.push_str("• "); }
+                        draft.news.push_str(&decode(&words.join(" ")));
+                        draft.news.push('\n');
+                    }
+                }
                 if name == "icon" && !value.is_empty() && draft.icon == "?" { draft.icon = icons.join(decode(value)).to_string_lossy().to_string(); }
             }
             if name == "component" && draft.wanted {
                 let id = if source == RPM { draft.package.clone() } else { draft.id.clone() };
                 if !id.is_empty() && !draft.name.is_empty() {
                     let icon = if draft.icon == "?" { String::new() } else { draft.icon.clone() };
-                    out.push(Entry::new(source, id, draft.name.clone(), draft.summary.clone(), draft.detail.clone(), draft.version.clone(), icon, draft.categories.clone()));
+                    let mut entry = Entry::new(source, id, draft.name.clone(), draft.summary.clone(), draft.detail.clone(), draft.version.clone(), icon, draft.categories.clone());
+                    entry.news = draft.news.trim().to_string();
+                    out.push(entry);
                 }
                 draft = Draft::new(false);
             }
@@ -134,6 +146,11 @@ pub fn parse(xml: &str, source: u8, icons: &Path, out: &mut Vec<Entry>) {
             draft = Draft::new(matches!(kind.as_str(), "desktop" | "desktop-application" | "console-application"));
         }
         if draft.wanted && name == "release" && draft.version.is_empty() { draft.version = attribute(tag, "version"); }
+        if draft.wanted && name == "release" {
+            draft.releases = draft.releases.saturating_add(1);
+            // Only releases that say something get a heading.
+            if draft.releases <= NOTED && !empty && draft.news.len() < DETAIL { draft.news.push_str(&format!("Version {}\n", attribute(tag, "version"))); }
+        }
         if draft.wanted && name == "icon" && draft.icon.is_empty() && attribute(tag, "type") == "cached" {
             let width = attribute(tag, "width");
             if width.is_empty() || width == "64" { draft.icon = "?".to_string(); }

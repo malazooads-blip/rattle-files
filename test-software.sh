@@ -22,7 +22,7 @@ called 'rpm -qa'
 
 # Flathub: install, then remove while keeping the data.
 click 1060 323
-until_true called 'flatpak install --user --noninteractive -y flathub org.example.Chess'
+until_true called 'flatpak install --user -y flathub org.example.Chess'
 sleep 1; shot chess
 click 1060 323; answer 'Remove application'
 until_true called 'flatpak uninstall --user --noninteractive -y org.example.Chess'
@@ -61,7 +61,7 @@ key F5; sleep 2; updates_tab; shot image-update
 click 1060 283; sleep 2
 cmp -s "$image" "$STATE/good"
 grep -q $'\tv2.0\t' "$XDG_DATA_HOME/rattle-files/appimages.tsv"
-! compgen -G "$XDG_DATA_HOME/rattle-files/AppImages/.rattle-download*" >/dev/null
+! compgen -G "$XDG_DATA_HOME/rattle-files/AppImages/.rattle-part*" >/dev/null
 shot mismatch
 cp "$STATE/good" "$STATE/image"
 click 1060 283
@@ -72,7 +72,7 @@ sleep 1; installed_tab; shot installed
 discover; search foo; shot search
 called 'snap find -- foo'
 click 1060 283; answer 'Install application'
-until_true called 'snap install --classic foobox'
+until_true called 'snap install --classic --no-wait foobox'
 sleep 1.5
 click 1060 341
 until_true called 'pkcon --noninteractive install footool'

@@ -17,7 +17,7 @@ cat >"$temp/system/appstream/flathub/x86_64/active/appstream.xml" <<'XML'
     <summary>Play chess &amp; analyse games</summary>
     <description><p>A board for two.</p></description>
     <categories><category>Game</category></categories>
-    <releases><release version="4.2"/></releases>
+    <releases><release version="4.2"><description><p>Faster engine</p><ul><li>Dark board</li></ul></description></release></releases>
   </component>
   <component type="desktop">
     <id>org.example.Paint</id>
@@ -50,8 +50,14 @@ case "$1" in
     remotes) printf 'flathub\tuser\n' ;;
     list) cat "$STATE/flatpak" ;;
     remote-ls) if [[ $* == *--user* && -f $STATE/flatpak-updates ]]; then cat "$STATE/flatpak-updates"; fi ;;
-    install) [[ -f $STATE/fail ]] && { echo 'error: no network' >&2; exit 1; }
-             sleep "${SLOW:-0}"; printf '%s\t%s\t1.5\tuser\tflathub\n' "${@: -1}" "${@: -1}" >>"$STATE/flatpak" ;;
+    install) [[ -f $STATE/fail ]] && { echo 'error: Permission denied' >&2; exit 1; }
+             # Progress in the form the real tool writes it.
+             for percent in 5 25 45 65 85; do
+                 echo "Installing 1/1… ███▌  $percent%  2.5 MB/s  00:0$((percent % 7))"
+                 sleep "$(( ${SLOW:-0} / 5 ))"
+                 if [[ -f $STATE/slow ]]; then sleep 6; fi
+             done
+             printf '%s\t%s\t1.5\tuser\tflathub\n' "${@: -1}" "${@: -1}" >>"$STATE/flatpak" ;;
     update) rm -f "$STATE/flatpak-updates" ;;
     uninstall) sed -i "/^${@: -1}\t/d" "$STATE/flatpak" ;;
 esac
@@ -66,6 +72,7 @@ cat >"$temp/bin/dnf5" <<'SH'
 echo "dnf5 $*" | tr '\t\n' '  ' >>"$STATE/calls"; echo >>"$STATE/calls"
 case "$*" in
     *--upgrades*) [[ -f $STATE/rpm-updated ]] || printf 'player\t3.1-1\tupdates\n' ;;
+    *advisory*) echo '[{"Title":"player-3.1-1","Type":"security","Severity":"Important","Description":"Fixes a crash when opening files."}]' ;;
     *--whatrequires*) printf 'player-plugins\n' ;;
     download*) : ;;
     *) printf 'footool\t0.9\tfedora\tOld tool\nfootool\t1.0\tupdates\tTools for foo\n' ;;
@@ -74,10 +81,26 @@ SH
 cat >"$temp/bin/pkcon" <<'SH'
 #!/bin/bash
 echo "pkcon $*" >>"$STATE/calls"
+# A slow transaction that PackageKit can report on and stop.
+if [[ -f $STATE/pk-slow ]]; then
+    trap 'echo "pkcon interrupted" >>"$STATE/calls"; rm -f "$STATE/pk-busy"; exit 1' INT
+    : >"$STATE/pk-busy"
+    for i in {1..300}; do [[ -f $STATE/pk-slow ]] || break; sleep .1; done
+    rm -f "$STATE/pk-busy"
+fi
 case "$2" in
     remove) : >"$STATE/rpm" ;;
     update) : >"$STATE/rpm-updated" ;;
     install) printf '%s\t1.0\t/nowhere/applications/x.desktop\n' "$3" >>"$STATE/rpm" ;;
+esac
+SH
+cat >"$temp/bin/busctl" <<'SH'
+#!/bin/bash
+[[ -f $STATE/pk-busy ]] || { echo '{"type":"ao","data":[[]]}'; exit 0; }
+case "$*" in
+    *GetTransactionList*) echo '{"type":"ao","data":[["/7_test"]]}' ;;
+    *GetAll*) printf '{"type":"a{sv}","data":[{"Role":{"type":"u","data":22},"Status":{"type":"u","data":%s},"Uid":{"type":"u","data":%s},"CallerActive":{"type":"b","data":true},"Percentage":{"type":"u","data":37},"AllowCancel":{"type":"b","data":true},"Speed":{"type":"u","data":8388608},"RemainingTime":{"type":"u","data":75},"DownloadSizeRemaining":{"type":"t","data":52428800}}]}\n' \
+        "$(cat "$STATE/pk-status" 2>/dev/null || echo 8)" "$(id -u)" ;;
 esac
 SH
 cat >"$temp/bin/snap" <<'SH'
@@ -87,9 +110,10 @@ case "$1" in
     list) printf 'Name  Version  Rev  Tracking  Publisher  Notes\ncore22  1  2  latest  canonical  base\n'
           [[ -f $STATE/snap ]] && cat "$STATE/snap" ;;
     find) printf 'Name  Version  Publisher  Notes  Summary\nfoobox  2.0  someone*  classic  A box of foo\n' ;;
-    refresh) [[ $2 == --list ]] && echo 'All snaps up to date.' >&2 ;;
-    install) echo "foobox  2.0  1  latest  someone  classic" >>"$STATE/snap" ;;
-    remove) rm -f "$STATE/snap" ;;
+    refresh) [[ $2 == --list ]] && echo 'All snaps up to date.' >&2 || echo 8 ;;
+    install) echo "foobox  2.0  1  latest  someone  classic" >>"$STATE/snap"; echo 7 ;;
+    remove) rm -f "$STATE/snap"; echo 9 ;;
+    abort) : >"$STATE/snap-aborted" ;;
 esac
 exit 0
 SH
@@ -97,7 +121,7 @@ SH
 printf '\x7fELF\x02\x01\x01\x00AI\x02 pretend application\n' >"$temp/state/image"
 sha=$(sha256sum "$temp/state/image" | cut -d' ' -f1); size=$(stat -c %s "$temp/state/image")
 cat >"$temp/state/release" <<JSON
-{"tag_name":"v2.0","assets":[
+{"tag_name":"v2.0","body":"Faster brushes\\r\\nA new eraser","assets":[
  {"name":"Sketch-aarch64.AppImage","size":1,"browser_download_url":"https://example.invalid/arm"},
  {"name":"Sketch-x86_64.AppImage","size":$size,"digest":"sha256:$sha","browser_download_url":"https://example.invalid/sketch"}]}
 JSON
@@ -113,7 +137,24 @@ while [[ $# -gt 0 ]]; do [[ $1 == -o ]] && out=$2; shift; done
 case "$url" in
     https://appimage.github.io/*) cp "$STATE/feed" "$out" ;;
     https://api.github.com/*) cat "$STATE/release" ;;
-    https://example.invalid/sketch) cp "$STATE/image" "$out" ;;
+    https://example.invalid/sketch)
+        have=$(stat -c %s "$out" 2>/dev/null || echo 0)
+        total=$(stat -c %s "$STATE/image")
+        # The connection drops half way through once.
+        if [[ -f $STATE/drop ]]; then
+            rm "$STATE/drop"; head -c $((total / 2)) "$STATE/image" >"$out"
+            echo 'curl: (56) Connection reset by peer' >&2; exit 56
+        fi
+        if [[ -f $STATE/stall ]]; then
+            head -c $((total / 2)) "$STATE/image" >"$out"
+            for i in {1..300}; do [[ -f $STATE/stall ]] || break; sleep .1; done
+            have=$((total / 2))
+        fi
+        tail -c +$((have + 1)) "$STATE/image" >>"$out" ;;
+    http://localhost/v2/changes/*)
+        if [[ -f $STATE/snap-slow ]]; then
+            echo '{"result":{"ready":false,"status":"Doing","tasks":[{"status":"Done","summary":"Check"},{"status":"Doing","summary":"Download snap \"foobox\"","progress":{"done":30000000,"total":60000000}}]}}'
+        else echo '{"result":{"ready":true,"status":"Done","tasks":[]}}'; fi ;;
     *) exit 22 ;;
 esac
 SH

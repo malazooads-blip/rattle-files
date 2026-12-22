@@ -14,6 +14,7 @@ mod file_tools;
 mod json;
 mod catalog;
 mod software;
+mod operation;
 mod images;
 mod ffi;
 use std::fs;

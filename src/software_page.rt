@@ -13,6 +13,9 @@ const SOURCE: usize = 10;
 const MORE: usize = 20;
 const STOP: usize = 21;
 const TYPED: usize = 22;
+const PAUSE: usize = 23;
+const RESUME: usize = 50;
+const DISCARD: usize = 70;
 const CATEGORY: usize = 30;
 const ROW: usize = 100;
 const STEP: usize = 60;
@@ -27,6 +30,9 @@ pub struct Page {
     list: P,
     status: P,
     stop: P,
+    pause: P,
+    bar: P,
+    held: P,
     groups: P,
     tabs: Vec<P>,
     sources: Vec<P>,
@@ -43,7 +49,7 @@ pub struct Page {
 
 impl Page {
     pub fn new() -> Self {
-        Self { root: nil(), entry: nil(), list: nil(), status: nil(), stop: nil(), groups: nil(), tabs: Vec::new(), sources: Vec::new(), categories: Vec::new(),
+        Self { root: nil(), entry: nil(), list: nil(), status: nil(), stop: nil(), pause: nil(), bar: nil(), held: nil(), groups: nil(), tabs: Vec::new(), sources: Vec::new(), categories: Vec::new(),
             tab: 0, source: 0, category: 0, shown: STEP, open: None, rows: Vec::new(), seen: 0 }
     }
 }
@@ -108,14 +114,24 @@ fn build(page: &mut Page, view: usize, query: &str, data: P) {
         gtk_label_set_selectable(page.status, 1);
         gtk_widget_set_can_focus(page.status, 0);
         pack(line, page.status, true);
+        page.pause = command("Pause", "media-playback-pause-symbolic", "Stop now and continue later", "tool", PAUSE, view, data);
+        pack(line, page.pause, false);
         page.stop = command("Cancel", "process-stop-symbolic", "", "tool", STOP, view, data);
         pack(line, page.stop, false);
         pack(page.root, line, false);
+        page.bar = gtk_progress_bar_new();
+        gtk_progress_bar_set_pulse_step(page.bar, 0.02);
+        margin(page.bar, 27, 0);
+        pack(page.root, page.bar, false);
+        page.held = gtk_box_new(1, 2);
+        margin(page.held, 27, 0);
+        pack(page.root, page.held, false);
         pack(page.root, gtk_separator_new(0), false);
         page.list = gtk_box_new(1, 2);
         margin(page.list, 12, 6);
         pack(page.root, scroll(page.list), true);
         gtk_widget_show_all(page.root);
+        for w in [page.bar, page.pause, page.stop] { gtk_widget_set_visible(w, 0); }
     }
 }
 
@@ -217,6 +233,8 @@ impl App {
         let version = match have { Some(h) if !h.version.is_empty() => h.version.clone(), _ => entry.version.clone() };
         if !version.is_empty() { facts.push_str(&format!("  ·  {}", version)); }
         if let Some(u) = newer { facts = format!("{}  ·  {}  →  {}", source, version, u.2); }
+        let notes = self.software.news.get(&(entry.source, entry.id.clone()));
+        let updating = newer.is_some();
         unsafe {
             let outer = gtk_box_new(1, 0);
             let row = gtk_box_new(0, 4);
@@ -235,6 +253,7 @@ impl App {
             gtk_container_add(details, inside);
             gtk_widget_set_size_request(details, -1, 56);
             pack(row, details, true);
+            if updating { pack(row, command("What's new", "", "Changes in the new version", "tool", base + 6, view, data), false); }
             if have.is_some() {
                 pack(row, command("", "media-playback-start-symbolic", "Open", "tool", base + 3, view, data), false);
             }
@@ -261,6 +280,11 @@ impl App {
             pack(outer, row, false);
             if self.v.page.open.as_ref().is_some_and(|o| o.0 == entry.source && o.1 == entry.id) {
                 let mut about = if entry.detail.trim().is_empty() { entry.summary.clone() } else { entry.detail.trim().to_string() };
+                if let Some(notes) = notes {
+                    let news = format!("What's new\n{}", notes);
+                    // An update leads with its changes.
+                    about = if updating { format!("{}\n\n{}", news, about) } else { format!("{}\n\n{}", about, news) };
+                }
                 about.push_str(&format!("\n\nSource: {}   ·   Name: {}", source, entry.id));
                 if !entry.origin.is_empty() { about.push_str(&format!("   ·   From: {}{}", if entry.source == IMAGE { "github.com/" } else { "" }, entry.origin)); }
                 if entry.classic { about.push_str("\nThis snap runs with full access to the system."); }
@@ -294,6 +318,7 @@ impl App {
             while !node.is_null() { gtk_widget_destroy((*node).data); node = (*node).next; }
             g_list_free(children);
             for (i, entry) in list.iter().enumerate() { self.software_row(i, entry); }
+            self.software_held();
             if total > list.len() {
                 let w = command("Show more", "", "", "tool", MORE, self.v.id, self.data);
                 gtk_widget_show_all(w);
@@ -331,6 +356,30 @@ impl App {
         self.software_status();
     }
 
+    // Tasks that are waiting, each with its own buttons.
+    fn software_held(&self) {
+        unsafe {
+            let held = self.v.page.held;
+            let children = gtk_container_get_children(held);
+            let mut node = children;
+            while !node.is_null() { gtk_widget_destroy((*node).data); node = (*node).next; }
+            g_list_free(children);
+            for (i, op) in self.software.paused.iter().enumerate() {
+                if i >= 8 { break; }
+                let row = gtk_box_new(0, 6);
+                let what = match op.action { INSTALL => "Install", UPDATE => "Update", REMOVE => "Remove", _ => "Download" };
+                let line = label(&clean(&format!("{} {}  ·  {}", what, op.entry.name, op.why)), "muted");
+                gtk_label_set_line_wrap(line, 1);
+                gtk_label_set_max_width_chars(line, 60);
+                pack(row, line, true);
+                pack(row, command("Resume", "media-playback-start-symbolic", "Continue this task", "tool", RESUME + i, self.v.id, self.data), false);
+                pack(row, command("Discard", "", "Forget this task", "tool", DISCARD + i, self.v.id, self.data), false);
+                pack(held, row, false);
+            }
+            gtk_widget_show_all(held);
+        }
+    }
+
     fn software_status(&self) {
         if self.v.page.root.is_null() { return; }
         let soft = &self.software;
@@ -338,6 +387,7 @@ impl App {
         if let Some((op, _)) = &soft.current {
             let what = match op.action { INSTALL => "Installing", UPDATE => "Updating", REMOVE => "Removing", _ => "Downloading" };
             let mut line = format!("{} {}…", what, op.entry.name);
+            if soft.percent >= 0 { line.push_str(&format!("  {}%", soft.percent)); }
             if !soft.progress.is_empty() { line.push_str(&format!("   ·   {}", soft.progress)); }
             if op.entry.system && op.action != DOWNLOAD && op.entry.source != IMAGE { line.push_str("   ·   The system may ask for your password."); }
             if !soft.queue.is_empty() { line.push_str(&format!("   ·   {} waiting", soft.queue.len())); }
@@ -355,6 +405,12 @@ impl App {
         unsafe {
             if crate::disk::text(gtk_label_get_text(self.v.page.status)) != message { set_label(self.v.page.status, &message); }
             gtk_widget_set_visible(self.v.page.stop, (soft.cancellable() || !soft.queue.is_empty()) as i32);
+            gtk_widget_set_visible(self.v.page.pause, soft.pausable() as i32);
+            gtk_widget_set_visible(self.v.page.bar, soft.current.is_some() as i32);
+            if soft.current.is_some() {
+                if soft.percent >= 0 { gtk_progress_bar_set_fraction(self.v.page.bar, soft.percent as f64 / 100.0); }
+                else { gtk_progress_bar_pulse(self.v.page.bar); }
+            }
         }
     }
 
@@ -451,6 +507,7 @@ impl App {
             return;
         }
         if code == STOP { self.software.cancel(); return; }
+        if code == PAUSE { self.software.pause(); return; }
         if code >= ROW {
             let (row, kind) = ((code - ROW) / 8, (code - ROW) % 8);
             let Some(entry) = self.v.page.rows.get(row).map(|e| e.clone()) else { return; };
@@ -459,6 +516,9 @@ impl App {
                     let key = (entry.source, entry.id.clone());
                     let same = self.v.page.open.as_ref().is_some_and(|o| o.0 == key.0 && o.1 == key.1);
                     self.v.page.open = if same { None } else { Some(key) };
+                    // A package that is not installed has no update to describe.
+                    let notes = entry.source == FLATPAK || entry.source == IMAGE || self.software.update(entry.source, &entry.id).is_some();
+                    if !same && notes { self.software.whats_new(&entry); }
                     self.software_rebuild();
                 }
                 1 => {
@@ -476,10 +536,17 @@ impl App {
                     if let Some(have) = self.software.has(entry.source, &entry.id) { entry.system = have.system; }
                     self.software_remove(entry);
                 }
+                6 => {
+                    self.v.page.open = Some((entry.source, entry.id.clone()));
+                    self.software.whats_new(&entry);
+                    self.software_rebuild();
+                }
                 _ => (),
             }
             return;
         }
+        if code >= DISCARD { self.software.discard(code - DISCARD); return; }
+        if code >= RESUME { self.software.resume(code - RESUME); return; }
         if code >= CATEGORY { self.v.page.category = code - CATEGORY; }
         else if code == MORE { self.v.page.shown += STEP; }
         else if code >= SOURCE { self.v.page.source = code - SOURCE; }
