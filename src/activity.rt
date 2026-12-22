@@ -81,35 +81,20 @@ impl App {
                 gtk_progress_bar_set_fraction(ui.progress, 0.0);
                 return;
             }
-            let mut size = 0u64;
-            let (mut count, mut images, mut videos, mut packages) = (0usize, 0usize, 0usize, 0usize);
-            let mut largest = 0u64;
-            let rows = if selected.is_empty() { self.visible.len() } else { selected.len() };
-            for i in 0..rows {
-                let row = if selected.is_empty() { i } else { selected[i] };
-                let Some(&idx) = self.visible.get(row) else { continue; };
-                let f = &self.files[idx];
-                if f.dir || !f.valid || f.link { continue; }
-                count += 1;
-                size = size.saturating_add(f.size);
-                largest = largest.max(f.size);
-                match f.kind.as_str() {
-                    "Image" => images += 1,
-                    "Video" => videos += 1,
-                    "Package" | "AppImage" => packages += 1,
-                    _ => (),
-                }
-            }
-            let mut line = if in_trash(&self.cwd) {
+            let mut totals = if selected.is_empty() { self.v.totals } else { crate::view::Totals::new() };
+            for &row in selected { if let Some(item) = self.v.item(row) { totals.add(item); } }
+            let (size, count, images, videos, packages, largest) =
+                (totals.size, totals.files, totals.images, totals.videos, totals.packages, totals.largest);
+            let mut line = if in_trash(&self.v.cwd) {
                 if selected.len() == 1 {
-                    self.visible.get(selected[0]).and_then(|i| self.files[*i].original.as_ref())
+                    self.v.item(selected[0]).and_then(|i| i.original.as_ref())
                         .map(|p| format!("Restore to  {}", disk::clean(&disk::display(p)))).unwrap_or_default()
                 } else { "Only files removed in Rattle Files appear here".to_string() }
-            } else if in_network(&self.cwd) {
+            } else if in_network(&self.v.cwd) {
                 "Mounted shares    ·    SMB, SFTP, WebDAV and NFS    ·    F5 to rescan".to_string()
             } else if count == 0 { "Ctrl+L    Go to a folder       ·       Ctrl+F    Find files".to_string() }
             else { format!("{} in {} {}", disk::bytes(size), count, if count == 1 { "file" } else { "files" }) };
-            if !in_trash(&self.cwd) {
+            if !in_trash(&self.v.cwd) {
                 if images > 0 { line.push_str(&format!("    ·    {} {}", images, if images == 1 { "photo" } else { "photos" })); }
                 if videos > 0 { line.push_str(&format!("    ·    {} {}", videos, if videos == 1 { "video" } else { "videos" })); }
                 if packages > 0 { line.push_str("    ·    Right-click packages for actions"); }
@@ -126,15 +111,15 @@ impl App {
     pub fn largest(&self) {
         let mut best = None;
         let mut size = 0u64;
-        for (row, &idx) in self.visible.iter().enumerate() {
-            let file = &self.files[idx];
+        for (row, &idx) in self.v.visible.iter().enumerate() {
+            let file = &self.v.files[idx];
             if !file.dir && file.valid && !file.link && (best.is_none() || file.size > size) {
                 best = Some(row);
                 size = file.size;
             }
         }
         if let Some(row) = best {
-            unsafe { self.ui.clear(); self.ui.select(self.grid, row, true); }
+            unsafe { self.v.clear(); self.v.select(row, true); }
             self.status();
             self.focus();
         }

@@ -90,6 +90,8 @@ impl Search {
         Self { deep: false, job: None, due: 0, render_at: 0, scanned: 0 }
     }
 
+    pub fn accepts(&self, item: &Item, filter: &str) -> bool { item.folded.contains(filter) }
+
     pub fn cancel(&mut self) {
         if let Some(job) = self.job.take() { job.lock().cancelled = true; }
         self.due = 0;

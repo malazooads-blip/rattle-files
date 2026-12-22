@@ -73,6 +73,7 @@ pub unsafe fn populate(links: P, data: P, home: &Path) -> Vec<(PathBuf, P)> {
             let w = button(icon, &caption, &display(&path), "place", PLACE + places.len(), data);
             if dir { crate::drag::destination(w, data); }
             hook_event(w, c"button-press-event".as_ptr(), context, data, nil(), 0);
+            hook_event(w, c"button-press-event".as_ptr(), middle, data, nil(), 0);
             pack(links, w, false);
             places.push((path, w));
         }
@@ -84,6 +85,7 @@ pub unsafe fn populate(links: P, data: P, home: &Path) -> Vec<(PathBuf, P)> {
         ] {
             let w = button(icon, name, hint, "place", PLACE + places.len(), data);
             if uri != crate::network::URI { crate::drag::destination(w, data); }
+            hook_event(w, c"button-press-event".as_ptr(), middle, data, nil(), 0);
             pack(links, w, false);
             places.push((PathBuf::from(uri), w));
         }
@@ -118,9 +120,9 @@ impl App {
     pub fn edit_places(&mut self, id: usize) {
         let mut paths = load(&self.home);
         if id == PIN {
-            if special(&self.cwd) { return; }
+            if special(&self.v.cwd) { return; }
             let mut picks = self.paths();
-            if picks.is_empty() { picks.push(self.cwd.clone()); }
+            if picks.is_empty() { picks.push(self.v.cwd.clone()); }
             for p in picks {
                 if !paths.contains(&p) && paths.len() < 9800 { paths.push(p); }
             }
@@ -145,7 +147,7 @@ impl App {
             g_list_free(list);
             self.ui.places = populate(links, self.data, &self.home);
             gtk_widget_show_all(links);
-            self.ui.path_bar(&self.cwd, &self.home, self.data);
+            self.ui.path_bar(&self.v.cwd, &self.home, self.data);
         }
         self.notify("Places updated");
     }

@@ -3,7 +3,7 @@
 use crate::{App, Item, disk, media};
 use crate::disk::path_z;
 use crate::ffi::*;
-use crate::ui::{nil, Ui};
+use crate::ui::nil;
 use std::os::unix::fs::MetadataExt;
 use std::sync::{Arc, Mutex};
 use std::ptr;
@@ -101,9 +101,9 @@ unsafe fn movie(item: &Item) -> P {
 // under the mutex and never reads it again. No media is written to disk.
 #[derive(Drop)]
 struct Jobs {
-    pending: Vec<Item>,
-    active: Vec<Item>,
-    ready: Vec<(Item, usize)>,
+    pending: Vec<Arc<Item>>,
+    active: Vec<Arc<Item>>,
+    ready: Vec<(Arc<Item>, usize)>,
     threads: usize,
     stopped: bool,
 }
@@ -205,35 +205,64 @@ unsafe fn frame(pix: P, width: i32, height: i32, video: bool) -> P {
     }
 }
 
-// Both views retain row numbers, not pixbufs. GTK reads this stable table
-// when drawing a cell. Zooming never has to replace the selection or model.
+// Pictures are found by file identity when GTK draws a cell. Zooming, sorting
+// and refreshing never have to replace the selection or the model.
+// Generic icons are shared by every pane.
 #[derive(Drop)]
-pub struct Cells { pub icons: Vec<P> }
+pub struct Icons { list: Vec<(&'static str, bool, i32, P)>, warm: usize }
 
-pub extern "C" fn display(_layout: P, cell: P, model: P, iter: P, data: P) {
-    unsafe {
-        let table = &*(data as *const Cells);
-        let mut row = -1;
-        model_row(model, iter, 0, &mut row, -1);
-        let pix = if row >= 0 { table.icons.get(row as usize).copied().unwrap_or(nil()) } else { nil() };
-        set_object(cell, c"pixbuf".as_ptr(), pix, nil());
+const ICONS: usize = 160;
+const COMMON: [&str; 17] = ["folder", "text-x-generic", "application-pdf", "image-x-generic", "video-x-generic", "audio-x-generic",
+    "package-x-generic", "text-x-script", "x-office-document", "x-office-spreadsheet", "x-office-presentation", "text-html",
+    "emblem-symbolic-link", "application-octet-stream", "application-x-executable", "font-x-generic", "media-optical"];
+
+impl Icons {
+    pub fn new() -> *mut Icons { Box::into_raw(Box::new(Icons { list: Vec::new(), warm: 0 })) }
+
+    pub unsafe fn get(&mut self, name: &'static str, hidden: bool, size: i32) -> P {
+        if let Some(entry) = self.list.iter().find(|i| i.0 == name && i.1 == hidden && i.2 == size) { return entry.3; }
+        unsafe {
+            if self.list.len() >= ICONS {
+                let (_, _, _, old) = self.list.remove(0);
+                if !old.is_null() { g_object_unref(old); }
+            }
+            let pix = dim(crate::theme::icon(name, size), hidden);
+            self.list.push((name, hidden, size, pix));
+            pix
+        }
+    }
+
+    // Decode the usual icons one by one while the window is idle. Otherwise
+    // the first folder with many file types would wait for all of them.
+    pub unsafe fn prepare(&mut self, size: i32) {
+        if let Some(name) = COMMON.get(self.warm) {
+            self.warm += 1;
+            unsafe { self.get(name, false, size); }
+        }
+    }
+
+    pub unsafe fn clear(&mut self) {
+        while let Some((_, _, _, pix)) = self.list.pop() {
+            if !pix.is_null() { unsafe { g_object_unref(pix); } }
+        }
     }
 }
 
 #[derive(Drop)]
 pub struct Thumbnails {
-    pub cells: Box<Cells>,
     pub wide: bool,
+    icons: *mut Icons,
+    size: i32,
     queue: Shared,
-    cache: Vec<(Item, P)>,
-    painted: Vec<(usize, P, P)>,
+    cache: Vec<(Arc<Item>, P)>,
+    painted: Vec<(Arc<Item>, P)>,
     last_view: (i32, i32, i32),
 }
 
 impl Thumbnails {
-    pub fn new() -> Self {
+    pub fn new(icons: *mut Icons) -> Self {
         Self {
-            cells: Box::new(Cells { icons: Vec::new() }), wide: false,
+            wide: false, icons, size: 36,
             queue: Arc::new(Mutex::new(Jobs {
                 pending: Vec::new(), active: Vec::new(), ready: Vec::new(),
                 threads: 0, stopped: false,
@@ -243,15 +272,31 @@ impl Thumbnails {
         }
     }
 
+    // A scaled preview, or the generic icon loaded once per type and size.
+    pub fn picture(&self, item: &Item) -> P {
+        if self.wide && media::supported(item) {
+            if let Some((_, pix)) = self.painted.iter().find(|pair| same(&pair.0, item)) {
+                if !pix.is_null() { return *pix; }
+            }
+        }
+        unsafe { (*self.icons).get(item.icon, item.name.starts_with('.'), self.size) }
+    }
+
+    pub fn resize(&mut self, size: i32) {
+        if self.size == size { return; }
+        self.size = size;
+        self.reset();
+    }
+
     pub fn reset(&mut self) {
         self.queue.lock().pending.clear();
-        self.cells.icons.clear();
-        self.wide = false;
-        while let Some((_, _, pix)) = self.painted.pop() {
+        while let Some((_, pix)) = self.painted.pop() {
             if !pix.is_null() { unsafe { g_object_unref(pix); } }
         }
-        self.last_view = (-1, -1, -1);
+        self.repaint();
     }
+
+    pub fn repaint(&mut self) { self.last_view = (-1, -1, -1); }
 
     pub fn shutdown(&mut self) {
         self.reset();
@@ -269,24 +314,20 @@ impl Thumbnails {
 
     // Only the visible range and a small margin have scaled pixbufs. Cap
     // decoded originals separately so changing size rarely needs a new decode.
-    fn apply(&mut self, files: &[Item], visible: &[usize], start: usize, end: usize, w: i32, h: i32) {
-        let icons = &mut self.cells.icons;
-        self.painted.retain(|&(row, original, pix)| {
-            if row >= start && row < end { return true; }
-            icons[row] = original;
-            if !pix.is_null() { unsafe { g_object_unref(pix); } }
+    fn apply(&mut self, range: Vec<Arc<Item>>, w: i32, h: i32) {
+        self.painted.retain(|(item, pix)| {
+            if range.iter().any(|other| same(other, item)) { return true; }
+            if !pix.is_null() { unsafe { g_object_unref(*pix); } }
             false
         });
         let mut todo = Vec::new();
-        for row in start..end {
-            let item = &files[visible[row]];
-            if !media::supported(item) || self.painted.iter().any(|entry| entry.0 == row) { continue; }
-            if let Some((_, source)) = self.cache.iter().find(|pair| same(&pair.0, item)) {
+        for item in range {
+            if !media::supported(&item) || self.painted.iter().any(|entry| same(&entry.0, &item)) { continue; }
+            if let Some((_, source)) = self.cache.iter().find(|pair| same(&pair.0, &item)) {
                 let pix = if source.is_null() { nil() }
                     else { unsafe { dim(frame(*source, w, h, item.kind == "Video"), item.name.starts_with('.')) } };
-                self.painted.push((row, icons[row], pix));
-                if !pix.is_null() { icons[row] = pix; }
-            } else { todo.push(item.clone()); }
+                self.painted.push((item, pix));
+            } else { todo.push(item); }
         }
         let mut queue = self.queue.lock();
         queue.pending.clear();
@@ -296,7 +337,7 @@ impl Thumbnails {
                 queue.pending.push(item);
             }
         }
-        let count = (WORKERS - queue.threads).min(queue.pending.len());
+        let count = (WORKERS.saturating_sub(queue.threads)).min(queue.pending.len());
         queue.threads += count;
         drop(queue);
         for _ in 0..count {
@@ -319,44 +360,24 @@ impl Thumbnails {
     }
 }
 
-impl Ui {
-    pub fn viewport(&self, grid: bool) -> Option<(usize, usize)> {
-        unsafe {
-            let (mut first, mut last) = (nil(), nil());
-            let ok = if grid { gtk_icon_view_get_visible_range(self.tiles, &mut first, &mut last) }
-                else { gtk_tree_view_get_visible_range(self.rows, &mut first, &mut last) };
-            let mut range = None;
-            if ok != 0 && !first.is_null() && !last.is_null() {
-                let from = gtk_tree_path_get_indices(first);
-                let to = gtk_tree_path_get_indices(last);
-                if !from.is_null() && !to.is_null() && *from >= 0 && *to >= *from {
-                    range = Some((*from as usize, *to as usize + 1));
-                }
-            }
-            if !first.is_null() { gtk_tree_path_free(first); }
-            if !last.is_null() { gtk_tree_path_free(last); }
-            range
-        }
-    }
-}
-
 impl App {
     pub fn thumbnails(&mut self) {
-        if self.thumbs.collect() { self.thumbs.last_view = (-1, -1, -1); }
-        if crate::network::remote(&self.cwd) || !self.thumbs.wide || self.visible.is_empty() || self.viewer.is_some() { return; }
+        if self.v.thumbs.collect() { self.v.thumbs.repaint(); }
+        if crate::network::remote(&self.v.cwd) || !self.v.thumbs.wide || self.v.visible.is_empty() || self.viewer.is_some() { return; }
         unsafe {
-            let page = if self.grid { self.ui.tile_page } else { self.ui.row_page };
-            let view = if self.grid { self.ui.tiles } else { self.ui.rows };
+            let page = self.v.page();
+            if gtk_widget_get_mapped(page) == 0 { return; }
             let scroll = gtk_adjustment_get_value(gtk_scrolled_window_get_vadjustment(page));
             let bounds = (scroll as i32, gtk_widget_get_allocated_width(page), gtk_widget_get_allocated_height(page));
-            if self.thumbs.last_view == bounds { return; }
-            let Some((first, last)) = self.ui.viewport(self.grid) else { return; };
-            self.thumbs.last_view = bounds;
+            if self.v.thumbs.last_view == bounds { return; }
+            let Some((first, last)) = self.v.viewport() else { return; };
+            self.v.thumbs.last_view = bounds;
             let (width, height) = self.icon_bounds();
             let start = first.saturating_sub(2);
-            let end = (last + 4).min(self.visible.len());
-            self.thumbs.apply(&self.files, &self.visible, start, end, width, height);
-            gtk_widget_queue_draw(view);
+            let end = (last + 4).min(self.v.visible.len());
+            let range: Vec<Arc<Item>> = (start..end).filter_map(|row| self.v.item(row).cloned()).collect();
+            self.v.thumbs.apply(range, width, height);
+            gtk_widget_queue_draw(self.v.widget());
         }
     }
 }

@@ -105,6 +105,7 @@ unsafe extern "C" {
     pub fn gtk_window_set_transient_for(win: P, parent: P);
     pub fn gtk_window_set_modal(win: P, modal: i32);
     pub fn gtk_window_set_resizable(win: P, value: i32);
+    pub fn gtk_window_set_focus(window: P, widget: P);
     pub fn gtk_window_get_focus(win: P) -> P;
     pub fn gtk_widget_show_all(widget: P);
     pub fn gtk_widget_show(widget: P);
@@ -237,6 +238,7 @@ unsafe extern "C" {
     pub fn gtk_icon_view_path_is_selected(view: P, path: P) -> i32;
     pub fn gtk_icon_view_unselect_all(view: P);
     pub fn gtk_icon_view_select_all(view: P);
+    pub fn gtk_icon_view_set_cursor(view: P, path: P, cell: P, edit: i32);
     pub fn gtk_icon_view_select_path(view: P, path: P);
     pub fn gtk_icon_view_scroll_to_path(view: P, path: P, align: i32, row: f32, col: f32);
     pub fn g_file_query_filesystem_info(file: P, attrs: S, cancel: P, err: P) -> P;
@@ -519,4 +521,62 @@ unsafe extern "C" {
     pub fn g_drive_get_identifier(drive: P, kind: S) -> P;
     pub fn g_drive_get_name(drive: P) -> P;
     pub fn gtk_entry_get_placeholder_text(entry: P) -> S;
+}
+
+// Independent folder panes, tabs and the columns of the file table.
+pub type TipQuery = extern "C" fn(P, i32, i32, i32, P, P) -> i32;
+pub type PageChange = extern "C" fn(P, P, u32, P);
+unsafe extern "C" {
+    pub fn g_idle_add(call: Timer, data: P) -> u32;
+    #[link_name = "g_signal_connect_data"]
+    pub fn hook_tip(obj: P, signal: S, call: TipQuery, data: P, free: P, flags: i32) -> usize;
+    #[link_name = "g_signal_connect_data"]
+    pub fn hook_page(obj: P, signal: S, call: PageChange, data: P, free: P, flags: i32) -> usize;
+    pub fn g_list_nth_data(list: *mut Link, n: u32) -> P;
+    pub fn gtk_cell_layout_get_cells(layout: P) -> *mut Link;
+    pub fn gtk_cell_renderer_get_preferred_width(cell: P, widget: P, minimum: *mut i32, natural: *mut i32);
+    pub fn gtk_event_box_new() -> P;
+    pub fn gtk_event_box_set_visible_window(event_box: P, visible: i32);
+    pub fn gtk_list_store_remove(model: P, iter: *mut Iter) -> i32;
+    pub fn gtk_notebook_new() -> P;
+    pub fn gtk_notebook_insert_page(book: P, child: P, label: P, position: i32) -> i32;
+    pub fn gtk_notebook_remove_page(book: P, page: i32);
+    pub fn gtk_notebook_page_num(book: P, child: P) -> i32;
+    pub fn gtk_notebook_set_action_widget(book: P, widget: P, end: i32);
+    pub fn gtk_notebook_set_current_page(book: P, page: i32);
+    pub fn gtk_notebook_set_scrollable(book: P, value: i32);
+    pub fn gtk_notebook_set_show_border(book: P, value: i32);
+    pub fn gtk_notebook_set_show_tabs(book: P, value: i32);
+    pub fn gtk_notebook_set_tab_reorderable(book: P, child: P, value: i32);
+    pub fn gtk_paned_get_position(paned: P) -> i32;
+    pub fn gtk_paned_new(vertical: i32) -> P;
+    pub fn gtk_paned_pack1(paned: P, child: P, resize: i32, shrink: i32);
+    pub fn gtk_paned_pack2(paned: P, child: P, resize: i32, shrink: i32);
+    pub fn gtk_paned_set_position(paned: P, position: i32);
+    pub fn gtk_paned_set_wide_handle(paned: P, wide: i32);
+    pub fn gtk_tooltip_set_text(tooltip: P, value: S);
+    pub fn gtk_tree_model_get_path(model: P, iter: P) -> P;
+    pub fn gtk_tree_model_iter_nth_child(model: P, iter: *mut Iter, parent: P, n: i32) -> i32;
+    pub fn gtk_tree_selection_count_selected_rows(sel: P) -> i32;
+    pub fn gtk_tree_view_column_get_button(col: P) -> P;
+    pub fn gtk_tree_view_column_get_visible(col: P) -> i32;
+    pub fn gtk_tree_view_column_get_width(col: P) -> i32;
+    pub fn gtk_tree_view_column_get_expand(col: P) -> i32;
+    pub fn gtk_tree_view_column_get_fixed_width(col: P) -> i32;
+    pub fn gtk_tree_view_column_set_fixed_width(col: P, px: i32);
+    pub fn gtk_tree_view_column_set_reorderable(col: P, flag: i32);
+    pub fn gtk_tree_view_column_set_sizing(col: P, kind: i32);
+    pub fn gtk_tree_view_column_set_visible(col: P, flag: i32);
+    pub fn gtk_tree_view_get_columns(view: P) -> *mut Link;
+    pub fn gtk_tree_view_move_column_after(view: P, col: P, base: P);
+    pub fn gtk_tree_view_set_cursor(view: P, path: P, column: P, editing: i32);
+    pub fn gtk_tree_view_set_fixed_height_mode(view: P, enable: i32);
+    pub fn gtk_tree_view_get_tooltip_context(view: P, x: *mut i32, y: *mut i32, keyboard: i32, model: P, path: *mut P, iter: P) -> i32;
+    pub fn gtk_tree_view_set_tooltip_row(view: P, tooltip: P, path: P);
+    pub fn gtk_icon_view_get_tooltip_context(view: P, x: *mut i32, y: *mut i32, keyboard: i32, model: P, path: *mut P, iter: P) -> i32;
+    pub fn gtk_icon_view_set_tooltip_item(view: P, tooltip: P, path: P);
+    pub fn gtk_widget_get_mapped(widget: P) -> i32;
+    pub fn gtk_widget_set_has_tooltip(widget: P, value: i32);
+    pub fn gtk_check_menu_item_new_with_label(label: S) -> P;
+    pub fn gtk_check_menu_item_set_active(item: P, value: i32);
 }

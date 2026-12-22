@@ -89,6 +89,20 @@ unsafe fn mount_path(volume: P) -> Option<PathBuf> {
 }
 
 impl App {
+    // Send every pane inside a folder home, so an open listing cannot keep
+    // its volume busy or show files that are no longer there.
+    fn leave_folder(&mut self, folder: &std::path::Path) -> bool {
+        let mut left = false;
+        for index in 0..self.rest.len() + 1 {
+            let id = if index == 0 { self.v.id } else { self.rest[index - 1].id };
+            let inside = if index == 0 { self.v.cwd.starts_with(folder) } else { self.rest[index - 1].cwd.starts_with(folder) };
+            if !inside { continue; }
+            left = true;
+            self.with_view(id, |app| { let home = app.home.clone(); app.browse(&home, 0); });
+        }
+        left
+    }
+
     pub fn update_devices(&mut self) {
         unsafe {
             let mut entries = Vec::new();
@@ -130,12 +144,9 @@ impl App {
             g_list_free(drives);
             entries.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
             if entries != self.devices.entries {
-                let detached = self.devices.entries.iter().any(|old| {
-                    let Some(folder) = &old.path else { return false; };
-                    self.cwd.starts_with(folder) && !entries.iter().any(|new| {
-                        new.path == old.path && new.seq == old.seq && new.id == old.id
-                    })
-                });
+                let gone: Vec<PathBuf> = self.devices.entries.iter().filter(|old| !entries.iter().any(|new| {
+                    new.path == old.path && new.seq == old.seq && new.id == old.id
+                })).filter_map(|old| old.path.clone()).collect();
                 let group = self.ui.device_box;
                 let children = gtk_container_get_children(group);
                 let mut current = children;
@@ -158,14 +169,12 @@ impl App {
                 }
                 self.devices.entries = entries;
                 gtk_widget_show_all(group);
-                if detached {
-                    let home = self.home.clone();
-                    self.browse(&home, 0);
-                    self.notify("The removable volume is no longer mounted.");
-                }
+                let mut detached = false;
+                for folder in &gone { detached = self.leave_folder(folder) || detached; }
+                if detached { self.notify("The removable volume is no longer mounted."); }
             }
             for (device, widget) in self.devices.entries.iter().zip(self.devices.buttons.iter()) {
-                class(*widget, "active", device.path.as_ref().is_some_and(|p| self.cwd.starts_with(p)));
+                class(*widget, "active", device.path.as_ref().is_some_and(|p| self.v.cwd.starts_with(p)));
             }
         }
     }
@@ -304,12 +313,7 @@ impl App {
             Request::Partitions => "Opening the partition editor…",
         };
         if !matches!(&request, Request::Inspect(_) | Request::Partitions) {
-            if let Some(folder) = &device.path {
-                if self.cwd.starts_with(folder) {
-                    let home = self.home.clone();
-                    self.browse(&home, 0);
-                }
-            }
+            if let Some(folder) = &device.path { self.leave_folder(folder); }
         }
         let message = format!("{}   ·   {}", device.id, verb);
         self.notify(&message);

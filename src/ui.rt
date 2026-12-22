@@ -57,13 +57,25 @@ pub const ZIP_TRASH: usize = 81;
 pub const CONVERT: usize = 82;
 pub const PIN: usize = 77;
 pub const RESET_PLACES: usize = 78;
+pub const NEW_TAB: usize = 83;
+pub const CLOSE_TAB: usize = 84;
+pub const REOPEN_TAB: usize = 85;
+pub const DUPLICATE_TAB: usize = 86;
+pub const OPEN_TAB: usize = 87;
+pub const SPLIT: usize = 88;
+pub const OTHER_PANE: usize = 89;
+pub const CLOSE_PANE: usize = 90;
+pub const COPY_PANE: usize = 91;
+pub const MOVE_PANE: usize = 92;
+pub const COLUMN_MENU: usize = 93;
+pub const COLUMN: usize = 52000;
 pub const PLACE: usize = 100;
 pub const CRUMB: usize = 10000;
 
 pub fn in_trash(folder: &Path) -> bool { folder.to_str() == Some(crate::trash::URI) }
 pub fn in_network(folder: &Path) -> bool { folder.to_str() == Some(crate::network::URI) }
 pub fn special(folder: &Path) -> bool { in_trash(folder) || in_network(folder) || crate::network::remote(folder) }
-fn title_for(folder: &Path, home: &Path) -> String {
+pub fn short_title(folder: &Path, home: &Path) -> String {
     if in_trash(folder) { "Trash".to_string() }
     else if in_network(folder) { "Network".to_string() }
     else if folder == home { "Home".to_string() } else { clean(&basename(folder)) }
@@ -217,7 +229,6 @@ pub struct Ui {
     pub restore: P,
     pub purge: P,
     pub empty_trash: P,
-    pub empty_icon: P,
     pub list: P,
     pub grid: P,
     pub tools: P,
@@ -226,20 +237,10 @@ pub struct Ui {
     pub trash: P,
     pub info: P,
     pub paste: P,
-    pub pages: P,
-    pub rows: P,
-    pub row_picture: P,
-    pub tile_picture: P,
+    pub book: P,
     pub smaller: P,
     pub larger: P,
     pub scale: P,
-    pub columns: Vec<P>,
-    pub tiles: P,
-    pub row_page: P,
-    pub tile_page: P,
-    pub empty: P,
-    pub empty_text: P,
-    pub selection: P,
     pub links: P,
     pub device_box: P,
     pub places: Vec<(PathBuf, P)>,
@@ -288,48 +289,7 @@ unsafe fn sidebar(root: P, data: P, home: &Path) -> (Vec<(PathBuf, P)>, P, P, P,
     }
 }
 
-unsafe fn table(data: P, art: P) -> (P, P, Vec<P>, P) {
-    unsafe {
-        let rows = gtk_tree_view_new();
-        gtk_tree_view_set_enable_search(rows, 0);
-        gtk_tree_view_set_rubber_banding(rows, 1);
-        gtk_tree_view_set_tooltip_column(rows, 5);
-        let selection = gtk_tree_view_get_selection(rows);
-        gtk_tree_selection_set_mode(selection, 3);
-        connect(selection, "changed", SELECTION, data);
-        let pic = gtk_cell_renderer_pixbuf_new();
-        let mut columns = Vec::new();
-        for &(title, width) in &[("Name", 146), ("Size", 104), ("Type", 129), ("Modified", 184)] {
-            let index = columns.len();
-            let col = gtk_tree_view_column_new();
-            gtk_tree_view_column_set_title(col, z(title).as_ptr());
-            gtk_tree_view_column_set_expand(col, if index == 0 { 1 } else { 0 });
-            gtk_tree_view_column_set_min_width(col, width);
-            gtk_tree_view_column_set_resizable(col, 1);
-            gtk_tree_view_column_set_clickable(col, 1);
-            connect(col, "clicked", SORT + index, data);
-            if index == 0 {
-                gtk_cell_renderer_set_padding(pic, 11, 6);
-                gtk_cell_renderer_set_alignment(pic, 0.5, 0.5);
-                gtk_tree_view_column_pack_start(col, pic, 0);
-                gtk_cell_layout_set_cell_data_func(col, pic, crate::thumbnails::display, art, nil());
-            }
-            let cell = gtk_cell_renderer_text_new();
-            gtk_cell_renderer_set_padding(cell, if index == 0 { 0 } else { 7 }, 6);
-            // Let localized timestamps request enough width for AM/PM.
-            if index != 3 { set_int(cell, c"ellipsize".as_ptr(), 3, nil()); }
-            gtk_tree_view_column_pack_start(col, cell, 1);
-            gtk_tree_view_column_add_attribute(col, cell, c"text".as_ptr(), index as i32 + 1);
-            gtk_tree_view_append_column(rows, col);
-            columns.push(col);
-        }
-        hook_row(rows, c"row-activated".as_ptr(), crate::row_open, data, nil(), 0);
-        hook_event(rows, c"button-press-event".as_ptr(), crate::mouse, data, nil(), 0);
-        (rows, selection, columns, pic)
-    }
-}
-
-pub unsafe fn build(data: P, home: &Path, art: P, settings: &crate::settings::Settings) -> Ui {
+pub unsafe fn build(data: P, home: &Path, settings: &crate::settings::Settings) -> Ui {
     unsafe {
         let win = gtk_window_new(0);
         let (css, dark) = theme::apply(win, settings);
@@ -411,43 +371,16 @@ pub unsafe fn build(data: P, home: &Path, art: P, settings: &crate::settings::Se
         pack(commands, line, false);
         let list = tool(commands, "view-list-symbolic", "List view  ·  Ctrl+1", LIST, data);
         let grid = tool(commands, "view-grid-symbolic", "Grid view  ·  Ctrl+2", GRID, data);
-        let pages = gtk_stack_new();
-        gtk_stack_set_homogeneous(pages, 0);
-        pack(main, pages, true);
-        let (rows, selection, columns, row_picture) = table(data, art);
-        let row_page = scroll(rows);
-        gtk_stack_add_named(pages, row_page, c"list".as_ptr());
-        let tiles = gtk_icon_view_new();
-        gtk_icon_view_set_selection_mode(tiles, 3);
-        let tile_picture = gtk_cell_renderer_pixbuf_new();
-        gtk_cell_renderer_set_alignment(tile_picture, 0.5, 0.5);
-        gtk_cell_layout_pack_start(tiles, tile_picture, 0);
-        gtk_cell_layout_set_cell_data_func(tiles, tile_picture, crate::thumbnails::display, art, nil());
-        gtk_icon_view_set_text_column(tiles, 1);
-        gtk_icon_view_set_tooltip_column(tiles, 5);
-        gtk_icon_view_set_item_width(tiles, 128);
-        gtk_icon_view_set_item_padding(tiles, 10);
-        gtk_icon_view_set_margin(tiles, 14);
-        connect(tiles, "selection-changed", SELECTION, data);
-        hook_tile(tiles, c"item-activated".as_ptr(), crate::tile_open, data, nil(), 0);
-        hook_event(tiles, c"button-press-event".as_ptr(), crate::mouse, data, nil(), 0);
-        let tile_page = scroll(tiles);
-        gtk_stack_add_named(pages, tile_page, c"grid".as_ptr());
-        let empty = gtk_box_new(1, 14);
-        gtk_widget_set_halign(empty, 3);
-        gtk_widget_set_valign(empty, 3);
-        let empty_icon = glyph("folder", 64);
-        pack(empty, empty_icon, false);
-        let empty_text = label("This folder is empty", "empty");
-        pack(empty, empty_text, false);
-        gtk_stack_add_named(pages, empty, c"empty".as_ptr());
-        for target in [rows, tiles, row_page, tile_page, pages] {
-            gtk_widget_add_events(target, 2097152 | 8388608);
-            hook_event(target, c"scroll-event".as_ptr(), crate::zoom::wheel, data, nil(), 0);
-        }
-        crate::drag::source(rows, data);
-        crate::drag::source(tiles, data);
-        crate::drag::destination(pages, data);
+        let book = gtk_notebook_new();
+        gtk_notebook_set_show_border(book, 0);
+        gtk_notebook_set_show_tabs(book, 0);
+        gtk_notebook_set_scrollable(book, 1);
+        let add = button("tab-new-symbolic", "", "New tab  ·  Ctrl+T", "tool", NEW_TAB, data);
+        gtk_widget_show_all(add);
+        gtk_notebook_set_action_widget(book, add, 1);
+        hook_page(book, c"switch-page".as_ptr(), crate::tabs::switched, data, nil(), 0);
+        hook_page(book, c"page-reordered".as_ptr(), crate::tabs::reordered, data, nil(), 0);
+        pack(main, book, true);
         let insights = gtk_box_new(0, 0);
         class(insights, "insights", true);
         pack(main, insights, false);
@@ -506,9 +439,7 @@ pub unsafe fn build(data: P, home: &Path, art: P, settings: &crate::settings::Se
         gtk_widget_set_no_show_all(panel_scroll, 1);
         pack(root, panel_scroll, false);
         Ui { panel_scroll, panel_content, panel_summary, css, dark, side, insights, details, progress, largest, win, back, forward, up, crumbs, location, lookup, recursive, find, more, title, count,
-            new_folder, server, restore, purge, empty_trash, empty_icon, list, grid, tools, cut, rename, trash, info, paste, pages, rows,
-            row_picture, tile_picture, smaller, larger, scale,
-            columns, tiles, row_page, tile_page, empty, empty_text, selection, links, device_box, places,
+            new_folder, server, restore, purge, empty_trash, list, grid, tools, cut, rename, trash, info, paste, book, smaller, larger, scale, links, device_box, places,
             trail: Vec::new(), status, notice, spinner, stop, usage, capacity }
     }
 }
@@ -535,7 +466,7 @@ impl Ui {
                 if i > 0 && i + 2 < len { continue; }
                 if i > 0 { pack(self.crumbs, glyph("go-next-symbolic", 13), false); }
                 let dir = &self.trail[i];
-                let title = title_for(dir, home);
+                let title = short_title(dir, home);
                 let icon = if in_trash(folder) { "user-trash-symbolic" }
                     else if in_network(folder) || crate::network::remote(folder) { "network-workgroup-symbolic" }
                     else if i == 0 {
@@ -544,6 +475,7 @@ impl Ui {
                 let w = button(icon, &title, &display(dir), "crumb", CRUMB + i, data);
                 class(w, "tail", i + 1 == len);
                 if !special(dir) { crate::drag::destination(w, data); }
+                hook_event(w, c"button-press-event".as_ptr(), middle, data, nil(), 0);
                 pack(self.crumbs, w, false);
                 if i == 0 && len > 3 { pack(self.crumbs, label("  …", "muted"), false); }
             }
@@ -551,7 +483,7 @@ impl Ui {
             let edit = button("document-edit-symbolic", "", "Edit location  ·  Ctrl+L", "tool", LOCATION, data);
             pack(self.crumbs, edit, false);
             gtk_widget_show_all(self.crumbs);
-            let title = title_for(folder, home);
+            let title = short_title(folder, home);
             set_label(self.title, &title);
             tip(self.title, &display(folder));
             gtk_window_set_title(self.win, z(&format!("{} — Rattle Files", title)).as_ptr());
@@ -573,43 +505,20 @@ impl Ui {
             }
         }
     }
+}
 
-    pub unsafe fn selected(&self, grid: bool) -> Vec<usize> {
-        unsafe {
-            let list = if grid { gtk_icon_view_get_selected_items(self.tiles) }
-                else { gtk_tree_selection_get_selected_rows(self.selection, nil()) };
-            let mut node = list;
-            let mut result = Vec::new();
-            while !node.is_null() {
-                let path = (*node).data;
-                let index = gtk_tree_path_get_indices(path);
-                if !index.is_null() && *index >= 0 { result.push(*index as usize); }
-                gtk_tree_path_free(path);
-                node = (*node).next;
-            }
-            g_list_free(list);
-            result
-        }
-    }
-
-    pub unsafe fn select(&self, grid: bool, row: usize, reveal: bool) {
-        unsafe {
-            let path = gtk_tree_path_new_from_string(z(&row.to_string()).as_ptr());
-            if grid {
-                gtk_icon_view_select_path(self.tiles, path);
-                if reveal { gtk_icon_view_scroll_to_path(self.tiles, path, 0, 0.0, 0.0); }
-            } else {
-                gtk_tree_selection_select_path(self.selection, path);
-                if reveal { gtk_tree_view_scroll_to_cell(self.rows, path, nil(), 0, 0.0, 0.0); }
-            }
-            gtk_tree_path_free(path);
-        }
-    }
-
-    pub unsafe fn clear(&self) {
-        unsafe {
-            gtk_tree_selection_unselect_all(self.selection);
-            gtk_icon_view_unselect_all(self.tiles);
-        }
+// Middle click on a breadcrumb or place opens it in a background tab.
+pub extern "C" fn middle(w: P, event: P, data: P) -> i32 {
+    unsafe {
+        let mut key = 0;
+        gdk_event_get_button(event, &mut key);
+        if key != 2 { return 0; }
+        let id = g_object_get_data(w, c"rattle-command".as_ptr()) as usize;
+        crate::dispatch(data, |app| {
+            let path = if id >= CRUMB { app.ui.trail.get(id - CRUMB).cloned() }
+                else { app.ui.places.get(id.wrapping_sub(PLACE)).map(|p| p.0.clone()) };
+            if let Some(path) = path { app.open_in_tab(&path); }
+            1
+        })
     }
 }

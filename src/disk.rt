@@ -1,5 +1,6 @@
 //! Local filesystem operations. Retain the original Linux path bytes separately
 //! from the display text, including for names that are not valid UTF-8.
+use std::cmp::Ordering;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
@@ -15,8 +16,8 @@ pub struct Item {
     pub name: String,
     pub folded: String,
     pub sort_key: Vec<u8>,
-    pub kind: String,
-    pub icon: String,
+    pub kind: &'static str,
+    pub icon: &'static str,
     pub dir: bool,
     pub link: bool,
     pub size: u64,
@@ -86,18 +87,18 @@ pub fn date(seconds: i64) -> String {
     }
 }
 
-fn category(path: &Path, dir: bool, link: bool, regular: bool) -> (String, String) {
+fn category(path: &Path, dir: bool, link: bool, regular: bool) -> (&'static str, &'static str) {
     if link {
         let label = if dir { "Folder link" } else { "Symbolic link" };
-        return (label.to_string(), (if dir { "folder" } else { "emblem-symbolic-link" }).to_string());
+        return (label, if dir { "folder" } else { "emblem-symbolic-link" });
     }
-    if dir { return ("Folder".to_string(), "folder".to_string()); }
-    if !regular { return ("Special file".to_string(), "application-octet-stream".to_string()); }
+    if dir { return ("Folder", "folder"); }
+    if !regular { return ("Special file", "application-octet-stream"); }
     let ext = match path.extension() {
         Some(s) => s.to_string_lossy().to_lowercase(),
         None => String::new(),
     };
-    let (kind, icon) = match ext.as_str() {
+    match ext.as_str() {
         "pdf" => ("PDF document", "application-pdf"),
         "txt" | "log" | "rtf" => ("Text document", "text-x-generic"),
         "md" | "mdx" | "markdown" => ("Markdown", "text-x-generic"),
@@ -117,8 +118,7 @@ fn category(path: &Path, dir: bool, link: bool, regular: bool) -> (String, Strin
         "rpm" | "deb" | "appimage" => ("Package", "package-x-generic"),
         "iso" | "img" => ("Disk image", "media-optical"),
         _ => ("File", "text-x-generic"),
-    };
-    (kind.to_string(), icon.to_string())
+    }
 }
 
 fn key_for(name: &str) -> Vec<u8> {
@@ -168,19 +168,27 @@ pub fn read(folder: &Path, hidden: bool) -> Result<Vec<Item>, String> {
     Ok(entries)
 }
 
+// One ordering for every list: folders first, then the chosen field, then
+// the name and raw path so equal values always keep the same position.
+pub fn compare(a: &Item, b: &Item, field: i32, reverse: bool) -> Ordering {
+    if a.dir != b.dir { return b.dir.cmp(&a.dir); }
+    let order = match field {
+        1 => a.size.cmp(&b.size),
+        2 => a.kind.cmp(b.kind),
+        3 if a.original.is_some() => a.deleted.cmp(&b.deleted),
+        3 => a.modified.cmp(&b.modified).then_with(|| a.modified_ns.cmp(&b.modified_ns)),
+        _ => a.sort_key.cmp(&b.sort_key),
+    };
+    let order = order.then_with(|| a.sort_key.cmp(&b.sort_key)).then_with(|| a.path.cmp(&b.path));
+    if reverse { order.reverse() } else { order }
+}
+
 pub fn sort(entries: &mut Vec<Item>, field: i32, reverse: bool) {
-    entries.sort_unstable_by(|a, b| {
-        if a.dir != b.dir { return b.dir.cmp(&a.dir); }
-        let order = match field {
-            1 => a.size.cmp(&b.size),
-            2 => a.kind.cmp(&b.kind),
-            3 if a.original.is_some() => a.deleted.cmp(&b.deleted),
-            3 => a.modified.cmp(&b.modified),
-            _ => a.sort_key.cmp(&b.sort_key),
-        };
-        let order = order.then_with(|| a.sort_key.cmp(&b.sort_key)).then_with(|| a.path.cmp(&b.path));
-        if reverse { order.reverse() } else { order }
-    });
+    entries.sort_unstable_by(|a, b| compare(a, b, field, reverse));
+}
+
+pub fn sort_shared(entries: &mut Vec<Arc<Item>>, field: i32, reverse: bool) {
+    entries.sort_unstable_by(|a, b| compare(a, b, field, reverse));
 }
 
 pub fn check_name(name: &str) -> Result<(), String> {

@@ -1,0 +1,535 @@
+//! Tabs, the split view and the saved session. A tab holds one or two panes.
+//! The active pane is `App.v`; every other pane waits in `App.rest`.
+use crate::{App, disk, view, settings};
+use crate::disk::{z, display};
+use crate::ffi::*;
+use crate::ui::*;
+use crate::view::{View, owner};
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const LIMIT: usize = 60;
+const REMEMBER: usize = 20;
+pub const CLOSE_ID: usize = 1000000;
+pub const SELECT_ID: usize = 2000000;
+
+#[derive(Drop)]
+pub struct Tab {
+    pub id: usize,
+    pub page: P,
+    pub title: P,
+    pub panes: Vec<usize>,
+    pub active: usize,
+}
+
+// Enough to rebuild a pane. Selections and searches are not kept.
+#[derive(Clone, Drop)]
+pub struct Saved {
+    cwd: PathBuf,
+    past: Vec<PathBuf>,
+    future: Vec<PathBuf>,
+    grid: bool,
+    hidden: bool,
+    sort: i32,
+    descending: bool,
+    zoom: (usize, usize),
+}
+
+#[derive(Clone, Drop)]
+pub struct Closed { panes: Vec<Saved>, active: usize, position: i32 }
+
+fn saved(v: &View) -> Saved {
+    Saved { cwd: v.cwd.clone(), past: v.past.clone(), future: v.future.clone(), grid: v.grid, hidden: v.hidden,
+        sort: v.sort, descending: v.descending, zoom: v.zoom.levels() }
+}
+
+impl App {
+    // Run a step for another pane without making it active. Updates to the
+    // shared toolbar and status bar are skipped meanwhile.
+    pub fn with_view<R, F: FnOnce(&mut App) -> R + Drop>(&mut self, id: usize, f: F) -> Option<R> {
+        if id == 0 || id == self.v.id { return Some(f(self)); }
+        let index = self.rest.iter().position(|v| v.id == id)?;
+        let before = self.background;
+        self.background = true;
+        std::mem::swap(&mut self.v, &mut self.rest[index]);
+        let result = f(self);
+        std::mem::swap(&mut self.v, &mut self.rest[index]);
+        self.background = before;
+        Some(result)
+    }
+
+    pub fn each_view<F: FnMut(&mut App) + Drop>(&mut self, mut f: F) {
+        f(self);
+        let before = self.background;
+        for index in 0..self.rest.len() {
+            self.background = true;
+            std::mem::swap(&mut self.v, &mut self.rest[index]);
+            f(self);
+            std::mem::swap(&mut self.v, &mut self.rest[index]);
+            self.background = before;
+        }
+    }
+
+    // Input inside a pane makes it the active one.
+    pub fn touch(&mut self, w: P) {
+        let id = unsafe { owner(w) };
+        if id != 0 { self.focus_view(id); }
+    }
+
+    pub fn focus_view(&mut self, id: usize) {
+        if self.v.id == id || self.background { return; }
+        let Some(index) = self.rest.iter().position(|v| v.id == id) else { return; };
+        if self.v.bar == LOCATION { self.v.bar = 0; }
+        std::mem::swap(&mut self.v, &mut self.rest[index]);
+        for i in 0..self.tabs.len() {
+            if let Some(place) = self.tabs[i].panes.iter().position(|&pane| pane == id) {
+                self.tabs[i].active = place;
+                self.tab = i;
+            }
+        }
+        self.chrome();
+    }
+
+    // Everything shared between panes, refreshed for the active one.
+    pub fn chrome(&mut self) {
+        unsafe {
+            for tab in &self.tabs {
+                for (place, id) in tab.panes.iter().enumerate() {
+                    let w = if *id == self.v.id { &self.v.w } else {
+                        match self.rest.iter().find(|v| v.id == *id) { Some(v) => &v.w, None => continue }
+                    };
+                    gtk_widget_set_visible(w.head, (tab.panes.len() > 1) as i32);
+                    class(w.head, "current", tab.panes.len() > 1 && place == tab.active);
+                }
+            }
+            gtk_notebook_set_show_tabs(self.ui.book, (self.tabs.len() > 1) as i32);
+            if text_of(self.ui.lookup) != self.v.filter { gtk_entry_set_text(self.ui.lookup, z(&self.v.filter).as_ptr()); }
+        }
+        self.choices.parent = None;
+        self.show_place();
+        self.show_bar();
+        self.show_count();
+        self.show_scale();
+        self.status();
+    }
+
+    pub fn show_tab(&mut self) {
+        self.session_dirty = true;
+        let id = self.v.id;
+        let Some(tab) = self.tabs.iter().find(|t| t.panes.contains(&id)) else { return; };
+        let mut lines = Vec::new();
+        let mut name = String::new();
+        for (place, pane) in tab.panes.iter().enumerate() {
+            let cwd = if *pane == id { &self.v.cwd } else {
+                match self.rest.iter().find(|v| v.id == *pane) { Some(v) => &v.cwd, None => continue }
+            };
+            if place == tab.active { name = short_title(cwd, &self.home); }
+            lines.push(display(cwd));
+        }
+        unsafe {
+            set_label(tab.title, &name);
+            tip(tab.title, &lines.join("\n"));
+        }
+    }
+
+    fn fresh_view(&mut self) -> Box<View> {
+        self.next_id += 1;
+        let v = view::create(self.next_id, self.data, &self.home, &self.settings, self.icons);
+        v.apply_columns(&self.settings.columns);
+        v
+    }
+
+    // Wrap a pane in a notebook page. Used for the first pane as well.
+    pub fn add_page(&mut self, pane: usize, outer: P, position: i32) {
+        self.next_id += 1;
+        let id = self.next_id;
+        unsafe {
+            let page = gtk_paned_new(0);
+            gtk_paned_pack1(page, outer, 1, 0);
+            let handle = gtk_event_box_new();
+            gtk_event_box_set_visible_window(handle, 0);
+            let line = gtk_box_new(0, 6);
+            gtk_container_add(handle, line);
+            let title = short_label("", "", 20);
+            gtk_widget_set_size_request(title, 92, -1);
+            pack(line, title, true);
+            pack(line, button("window-close-symbolic", "", "Close tab  ·  Ctrl+W", "tool", CLOSE_ID + id, self.data), false);
+            g_object_set_data(handle, c"rattle-command".as_ptr(), (SELECT_ID + id) as P);
+            hook_event(handle, c"button-press-event".as_ptr(), tab_pressed, self.data, nil(), 0);
+            crate::drag::destination(handle, self.data);
+            gtk_widget_show_all(handle);
+            gtk_widget_show_all(page);
+            let place = gtk_notebook_insert_page(self.ui.book, page, handle, position);
+            gtk_notebook_set_tab_reorderable(self.ui.book, page, 1);
+            let at = (place.max(0) as usize).min(self.tabs.len());
+            self.tabs.insert(at, Tab { id, page, title, panes: vec![pane], active: 0 });
+            if self.tab >= at && self.tabs.len() > 1 { self.tab += 1; }
+        }
+    }
+
+    // Create a tab next to the current one. Background tabs load on their own.
+    pub fn new_tab(&mut self, folder: &Path, how: usize, state: Option<&Saved>, show: bool) -> bool {
+        if self.tabs.len() >= LIMIT { self.notify("Close a tab before opening another one."); return false; }
+        let mut v = self.fresh_view();
+        let id = v.id;
+        if let Some(state) = state { restore(&mut v, state); }
+        else { v.grid = self.v.grid; v.hidden = self.v.hidden; }
+        let outer = v.w.outer;
+        self.rest.push(v);
+        let position = self.tab as i32 + 1;
+        self.add_page(id, outer, position);
+        self.with_view(id, |app| app.browse(folder, how));
+        if show { self.show_view(id); } else { self.chrome(); }
+        true
+    }
+
+    // A widget cannot be destroyed while it handles its own click, so the
+    // mouse only requests this and the next timer step closes the tab or pane.
+    pub fn close_requested(&mut self) {
+        while let Some((tab, id)) = self.closing.pop() {
+            if !tab { self.close_pane(id); }
+            else if let Some(index) = self.tab_index(id) { self.close_tab(index); }
+        }
+    }
+
+    // Bring the tab of a pane to the front and activate the pane.
+    fn show_view(&mut self, id: usize) {
+        let found = self.tabs.iter().find(|t| t.panes.contains(&id)).map(|t| t.page);
+        let Some(page) = found else { return; };
+        self.focus_view(id);
+        self.chrome();
+        unsafe { gtk_notebook_set_current_page(self.ui.book, gtk_notebook_page_num(self.ui.book, page)); }
+        self.focus();
+    }
+
+    pub fn select_tab(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else { return; };
+        let Some(&id) = tab.panes.get(tab.active) else { return; };
+        self.show_view(id);
+    }
+
+    pub fn cycle_tab(&mut self, forward: bool) {
+        let n = self.tabs.len();
+        if n < 2 { return; }
+        self.select_tab(if forward { (self.tab + 1) % n } else { (self.tab + n - 1) % n });
+    }
+
+    pub fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() { return; }
+        if self.tabs.len() == 1 { self.quit(); return; }
+        let closed = self.snapshot(index);
+        if self.closed.len() >= REMEMBER { self.closed.remove(0); }
+        self.closed.push(closed);
+        if index == self.tab { self.select_tab(if index + 1 < self.tabs.len() { index + 1 } else { index - 1 }); }
+        let tab = self.tabs.remove(index);
+        if self.tab > index { self.tab -= 1; }
+        for id in tab.panes { self.drop_view(id); }
+        unsafe { gtk_widget_destroy(tab.page); }
+        self.chrome();
+        self.focus();
+    }
+
+    // Release a pane that is no longer the active one, whatever it is doing.
+    fn drop_view(&mut self, id: usize) {
+        let Some(index) = self.rest.iter().position(|v| v.id == id) else { return; };
+        self.drag.forget(id);
+        self.with_view(id, |app| app.stop_view());
+        let mut v = self.rest.remove(index);
+        v.thumbs.shutdown();
+        unsafe { gtk_widget_destroy(v.w.outer); }
+        crate::loader::discard(std::mem::take(&mut v.files));
+    }
+
+    pub fn stop_view(&mut self) {
+        self.stop_loading();
+        self.v.sorting = None;
+        self.v.search.cancel();
+        self.stop_scan();
+    }
+
+    fn snapshot(&self, index: usize) -> Closed {
+        let Some(tab) = self.tabs.get(index) else { return Closed { panes: Vec::new(), active: 0, position: 0 }; };
+        let mut panes = Vec::new();
+        for id in &tab.panes {
+            if *id == self.v.id { panes.push(saved(&self.v)); }
+            else if let Some(v) = self.rest.iter().find(|v| v.id == *id) { panes.push(saved(v)); }
+        }
+        Closed { panes, active: tab.active, position: unsafe { gtk_paned_get_position(tab.page) } }
+    }
+
+    fn rebuild(&mut self, tab: &Closed, show: bool) -> usize {
+        let mut missing = 0;
+        let Some(first) = tab.panes.first() else { return 0; };
+        let (path, lost) = existing(&first.cwd, &self.home);
+        missing += lost as usize;
+        if !self.new_tab(&path, 0, Some(first), show) { return missing; }
+        let Some(second) = tab.panes.get(1) else { return missing; };
+        let index = if show { self.tab } else { self.tab + 1 };
+        let (path, lost) = existing(&second.cwd, &self.home);
+        missing += lost as usize;
+        self.split_tab(index, &path, Some(second), tab.position);
+        if show && tab.active == 0 { if let Some(&id) = self.tabs[index].panes.first() { self.show_view(id); } }
+        missing
+    }
+
+    pub fn reopen_tab(&mut self) {
+        let Some(tab) = self.closed.pop() else { self.notify("No recently closed tab."); return; };
+        if self.rebuild(&tab, true) > 0 { self.notify("A saved folder is missing. Its closest parent was opened."); }
+    }
+
+    pub fn duplicate_tab(&mut self) {
+        let copy = self.snapshot(self.tab);
+        self.rebuild(&copy, true);
+    }
+
+    fn split_tab(&mut self, index: usize, folder: &Path, state: Option<&Saved>, position: i32) {
+        let Some(tab) = self.tabs.get(index) else { return; };
+        if tab.panes.len() != 1 { return; }
+        let page = tab.page;
+        let mut v = self.fresh_view();
+        let id = v.id;
+        if let Some(state) = state { restore(&mut v, state); }
+        unsafe {
+            let width = gtk_widget_get_allocated_width(self.ui.book);
+            gtk_paned_pack2(page, v.w.outer, 1, 0);
+            gtk_widget_show_all(v.w.outer);
+            gtk_paned_set_wide_handle(page, 1);
+            gtk_paned_set_position(page, if position > 0 { position } else { (width / 2).max(200) });
+        }
+        self.rest.push(v);
+        self.tabs[index].panes.push(id);
+        self.with_view(id, |app| app.browse(folder, 0));
+        if index == self.tab { self.show_view(id); }
+    }
+
+    // F3 opens a second pane for the same folder, or closes the inactive one.
+    pub fn toggle_split(&mut self) {
+        let Some(tab) = self.tabs.get(self.tab) else { return; };
+        if tab.panes.len() > 1 {
+            let other = tab.panes.iter().copied().find(|&id| id != self.v.id);
+            if let Some(id) = other { self.close_pane(id); }
+            return;
+        }
+        let state = saved(&self.v);
+        let folder = self.v.cwd.clone();
+        self.split_tab(self.tab, &folder, Some(&state), 0);
+    }
+
+    pub fn close_pane(&mut self, id: usize) {
+        let index = self.tab;
+        let Some(tab) = self.tabs.get(index) else { return; };
+        if tab.panes.len() < 2 || !tab.panes.contains(&id) { return; }
+        let keep = tab.panes.iter().copied().find(|&pane| pane != id);
+        if let Some(keep) = keep { self.focus_view(keep); }
+        self.tabs[index].panes.retain(|&pane| pane != id);
+        self.tabs[index].active = 0;
+        self.drop_view(id);
+        self.chrome();
+        self.focus();
+    }
+
+    pub fn other_pane(&self) -> Option<usize> {
+        self.tabs.get(self.tab)?.panes.iter().copied().find(|&id| id != self.v.id)
+    }
+
+    pub fn swap_pane(&mut self) {
+        if let Some(id) = self.other_pane() { self.focus_view(id); self.focus(); }
+        else { self.notify("Press F3 to open a second pane."); }
+    }
+
+    pub fn to_other_pane(&mut self, moving: bool) {
+        let Some(id) = self.other_pane() else { self.notify("Press F3 to open a second pane."); return; };
+        let Some(v) = self.rest.iter().find(|v| v.id == id) else { return; };
+        let target = v.cwd.clone();
+        if special(&target) || special(&self.v.cwd) { self.notify("Choose a local folder in both panes."); return; }
+        let items = self.chosen();
+        if items.is_empty() { self.notify("Select files to transfer first."); return; }
+        self.transfer_into(items, target, moving);
+    }
+
+    // The user clicked or dragged a tab.
+    pub fn page_changed(&mut self, page: P) {
+        let Some(index) = self.tabs.iter().position(|t| t.page == page) else { return; };
+        let Some(&id) = self.tabs[index].panes.get(self.tabs[index].active) else { return; };
+        self.focus_view(id);
+        self.focus();
+    }
+
+    pub fn pages_moved(&mut self) {
+        let current = self.tabs.get(self.tab).map(|t| t.id);
+        let book = self.ui.book;
+        self.tabs.sort_by_key(|t| unsafe { gtk_notebook_page_num(book, t.page) });
+        if let Some(i) = self.tabs.iter().position(|t| Some(t.id) == current) { self.tab = i; }
+        self.session_dirty = true;
+    }
+
+    pub fn tab_index(&self, id: usize) -> Option<usize> { self.tabs.iter().position(|t| t.id == id) }
+
+    pub fn tab_folder(&self, id: usize) -> Option<PathBuf> {
+        let tab = self.tabs.get(self.tab_index(id)?)?;
+        let pane = tab.panes.get(tab.active)?;
+        if *pane == self.v.id { return Some(self.v.cwd.clone()); }
+        self.rest.iter().find(|v| v.id == *pane).map(|v| v.cwd.clone())
+    }
+
+    // Middle click: folders open in a background tab.
+    pub fn open_in_tab(&mut self, path: &Path) {
+        if special(path) || path.is_dir() { self.new_tab(path, 0, None, false); }
+    }
+}
+
+fn restore(v: &mut View, state: &Saved) {
+    v.past = state.past.clone();
+    v.future = state.future.clone();
+    v.grid = state.grid;
+    v.hidden = state.hidden;
+    v.sort = state.sort;
+    v.descending = state.descending;
+    v.zoom.set_levels(state.zoom.0, state.zoom.1);
+}
+
+// A saved folder may have been deleted or its drive detached.
+fn existing(path: &Path, home: &Path) -> (PathBuf, bool) {
+    if special(path) || path.is_dir() { return (path.to_path_buf(), false); }
+    let mut cursor = path.to_path_buf();
+    while cursor.pop() {
+        if cursor.is_dir() && cursor != Path::new("/") { return (cursor, true); }
+    }
+    (home.to_path_buf(), true)
+}
+
+unsafe fn text_of(entry: P) -> String { unsafe { disk::text(gtk_entry_get_text(entry)) } }
+
+pub extern "C" fn switched(_book: P, page: P, _index: u32, data: P) {
+    crate::dispatch(data, |app| { app.page_changed(page); 0 });
+}
+pub extern "C" fn reordered(_book: P, _page: P, _index: u32, data: P) {
+    crate::dispatch(data, |app| { app.pages_moved(); 0 });
+}
+
+extern "C" fn tab_pressed(w: P, event: P, data: P) -> i32 {
+    unsafe {
+        let mut key = 0;
+        gdk_event_get_button(event, &mut key);
+        if key != 2 && key != 3 { return 0; }
+        let id = (g_object_get_data(w, c"rattle-command".as_ptr()) as usize).wrapping_sub(SELECT_ID);
+        crate::dispatch(data, |app| {
+            let Some(index) = app.tab_index(id) else { return 1; };
+            if key == 2 { app.closing.push((true, id)); return 1; }
+            app.select_tab(index);
+            let menu = gtk_menu_new();
+            gtk_menu_attach_to_widget(menu, app.ui.win, nil());
+            for (command, name) in [(NEW_TAB, "New tab"), (DUPLICATE_TAB, "Duplicate tab"), (REOPEN_TAB, "Reopen closed tab"),
+                                    (SPLIT, "Split view"), (CLOSE_TAB, "Close tab")] {
+                if command == REOPEN_TAB && app.closed.is_empty() { continue; }
+                let line = gtk_menu_item_new_with_label(z(name).as_ptr());
+                connect(line, "activate", command, data);
+                gtk_menu_shell_append(menu, line);
+            }
+            hook(menu, c"selection-done".as_ptr(), crate::actions::dispose_menu, nil(), nil(), 0);
+            gtk_widget_show_all(menu);
+            gtk_menu_popup_at_pointer(menu, event);
+            1
+        })
+    }
+}
+
+// The saved session lists local folders only. Server addresses, searches and
+// anything that could hold credentials are left out.
+fn storable(path: &Path) -> bool {
+    if in_trash(path) || in_network(path) { return true; }
+    if !path.is_absolute() { return false; }
+    let runtime = unsafe { PathBuf::from(disk::text(g_get_user_runtime_dir())) };
+    !(path.starts_with(&runtime) && !runtime.as_os_str().is_empty())
+}
+
+fn session_file() -> PathBuf { settings::config_dir().join("session") }
+
+const HEADER: &[u8] = b"rattle-session-1";
+
+fn number(bytes: Option<&[u8]>) -> Option<i64> {
+    std::str::from_utf8(bytes?).ok()?.parse::<i64>().ok()
+}
+
+fn read_session() -> Option<(usize, Vec<Closed>)> {
+    let bytes = fs::read(session_file()).ok()?;
+    if bytes.len() > 1048576 { return None; }
+    let mut fields = bytes.split(|b| *b == 0);
+    if fields.next()? != HEADER { return None; }
+    let active = number(fields.next())?.max(0) as usize;
+    let count = number(fields.next())?;
+    let mut tabs = Vec::new();
+    for _ in 0..count.clamp(0, LIMIT as i64) {
+        let panes = number(fields.next())?;
+        let current = number(fields.next())?.clamp(0, 1) as usize;
+        let position = number(fields.next())?.clamp(0, 20000) as i32;
+        let mut list = Vec::new();
+        for _ in 0..panes.clamp(0, 2) {
+            let cwd = PathBuf::from(OsStr::from_bytes(fields.next()?));
+            let mut values = [0i64; 6];
+            for value in &mut values { *value = number(fields.next())?; }
+            if !storable(&cwd) { return None; }
+            list.push(Saved { cwd, past: Vec::new(), future: Vec::new(), grid: values[0] == 1, hidden: values[1] == 1,
+                sort: values[2].clamp(0, 3) as i32, descending: values[3] == 1,
+                zoom: (values[4].clamp(0, 8) as usize, values[5].clamp(0, 8) as usize) });
+        }
+        if !list.is_empty() { tabs.push(Closed { active: current.min(list.len() - 1), panes: list, position }); }
+    }
+    if tabs.is_empty() { None } else { Some((active.min(tabs.len() - 1), tabs)) }
+}
+
+impl App {
+    pub fn save_session(&mut self) {
+        self.session_dirty = false;
+        if !self.owns_session { return; }
+        if !self.settings.session { let _ = fs::remove_file(session_file()); return; }
+        let mut tabs = Vec::new();
+        let mut active = 0;
+        for index in 0..self.tabs.len() {
+            let mut tab = self.snapshot(index);
+            tab.panes.retain(|p| storable(&p.cwd));
+            if tab.panes.is_empty() { continue; }
+            if index == self.tab { active = tabs.len(); }
+            tab.active = tab.active.min(tab.panes.len() - 1);
+            tabs.push(tab);
+        }
+        let mut bytes = HEADER.to_vec();
+        let mut field = |value: &[u8]| { bytes.push(0); bytes.extend_from_slice(value); };
+        field(active.to_string().as_bytes());
+        field(tabs.len().to_string().as_bytes());
+        for tab in &tabs {
+            for n in [tab.panes.len() as i64, tab.active as i64, tab.position as i64] { field(n.to_string().as_bytes()); }
+            for p in &tab.panes {
+                field(p.cwd.as_os_str().as_bytes());
+                for n in [p.grid as i64, p.hidden as i64, p.sort as i64, p.descending as i64, p.zoom.0 as i64, p.zoom.1 as i64] {
+                    field(n.to_string().as_bytes());
+                }
+            }
+        }
+        let folder = settings::config_dir();
+        if fs::create_dir_all(&folder).is_err() { return; }
+        let path = disk::path_z(&session_file());
+        unsafe {
+            let mut err = std::ptr::null_mut::<GError>();
+            if g_file_set_contents(path.as_ptr(), bytes.as_ptr() as S, bytes.len() as isize, &mut err) == 0 && !err.is_null() { g_error_free(err); }
+        }
+    }
+
+    // Open the saved tabs after the first pane exists, then drop that pane.
+    pub fn restore_session(&mut self) -> bool {
+        if !self.settings.session { return false; }
+        let Some((active, tabs)) = read_session() else { return false; };
+        let mut missing = 0;
+        for tab in &tabs {
+            self.tab = self.tabs.len() - 1;
+            missing += self.rebuild(tab, true);
+        }
+        if self.tabs.len() < 2 { return false; }
+        self.close_tab(0);
+        self.closed.clear();
+        self.select_tab(active);
+        if missing > 0 { self.notify(&format!("{} saved {} missing. The closest parent was opened.", missing, if missing == 1 { "folder is" } else { "folders are" })); }
+        true
+    }
+}

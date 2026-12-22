@@ -515,11 +515,11 @@ impl App {
         self.close_viewer();
         let mut items = Vec::new();
         let mut position = None;
-        for &idx in &self.visible {
-            let entry = &self.files[idx];
+        for &idx in &self.v.visible {
+            let entry = &self.v.files[idx];
             if supported(entry) {
                 if entry.path == item.path { position = Some(items.len()); }
-                items.push(entry.clone());
+                items.push((**entry).clone());
             }
         }
         let index = match position {

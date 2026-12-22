@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex};
 
 pub const URI: &str = "network:///";
 
-fn add(result: &mut Vec<Item>, path: PathBuf, kind: &str) {
+fn add(result: &mut Vec<Item>, path: PathBuf, kind: &'static str) {
     if !path.is_absolute() || result.iter().any(|i| i.path == path) { return; }
     let mut item = disk::inspect(path);
     if !item.dir { return; }
-    item.icon = "folder-remote".to_string();
-    item.kind = kind.to_string();
+    item.icon = "folder-remote";
+    item.kind = kind;
     result.push(item);
 }
 

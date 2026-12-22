@@ -157,6 +157,18 @@ const STYLE: &str = r#"
 .rf.viewer scale trough { min-height: 5px; background: #45575c; border: 0; border-radius: 6px; }
 .rf.viewer scale highlight { background: #46cfb4; border: 0; border-radius: 6px; }
 .rf.viewer scale slider { background: #e3fff8; border: 0; min-width: 13px; min-height: 13px; }
+.rf notebook, .rf notebook > stack, .rf paned { background: @paper; border: none; padding: 0; }
+.rf notebook > header { background: @side; border: none; border-top: 1px solid @line; border-bottom: 1px solid @line; box-shadow: none; padding: 0 8px; }
+.rf notebook > header tabs { margin: 0; }
+.rf notebook > header tab { background: transparent; border: none; box-shadow: none; outline: none; color: @soft; padding: 2px 4px 2px 13px; min-height: 30px; margin: 0; }
+.rf notebook > header tab:hover { background: @hover; }
+.rf notebook > header tab:checked { background: @paper; color: @ink; font-weight: 600; box-shadow: inset 0 2px 0 @teal; }
+.rf notebook > header tab button.tool { min-height: 22px; min-width: 14px; padding: 0 4px; border-radius: 6px; }
+.rf paned > separator { background: @line; min-width: 5px; }
+.rf .pane-head { background: @side; border-top: 2px solid @line; }
+.rf .pane-head button.tool { min-height: 24px; }
+.rf .pane-head.current { border-top-color: @teal; }
+.rf .pane-head.current label { color: @teal; font-weight: 600; }
 .rf .empty { color: @soft; font-size: 12pt; font-weight: 500; }
 "#;
 

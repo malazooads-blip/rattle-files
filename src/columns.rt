@@ -1,0 +1,77 @@
+//! The columns of the file table. Drag a heading to move it and its edge to
+//! resize it. The heading menu chooses which columns are shown.
+use crate::{App, dispatch};
+use crate::disk::z;
+use crate::ffi::*;
+use crate::settings::COLUMNS;
+use crate::ui::*;
+
+pub const NAMES: [&str; 4] = ["Name", "Size", "Type", "Modified"];
+
+pub extern "C" fn header(w: P, event: P, data: P) -> i32 {
+    unsafe {
+        let mut key = 0;
+        gdk_event_get_button(event, &mut key);
+        if key != 3 { return 0; }
+        dispatch(data, |app| {
+            app.touch(w);
+            app.column_menu(event);
+            1
+        })
+    }
+}
+
+impl App {
+    pub fn column_menu(&self, event: P) {
+        unsafe {
+            let menu = gtk_menu_new();
+            gtk_menu_attach_to_widget(menu, self.ui.win, nil());
+            for id in 1..4 {
+                let shown = self.settings.columns.iter().any(|c| c.id == id && c.shown);
+                let line = gtk_check_menu_item_new_with_label(z(NAMES[id]).as_ptr());
+                gtk_check_menu_item_set_active(line, shown as i32);
+                connect(line, "activate", COLUMN + id, self.data);
+                gtk_menu_shell_append(menu, line);
+            }
+            gtk_menu_shell_append(menu, gtk_separator_menu_item_new());
+            let line = gtk_menu_item_new_with_label(c"Reset columns".as_ptr());
+            connect(line, "activate", COLUMN, self.data);
+            gtk_menu_shell_append(menu, line);
+            hook(menu, c"selection-done".as_ptr(), crate::actions::dispose_menu, nil(), nil(), 0);
+            gtk_widget_show_all(menu);
+            if event.is_null() { gtk_menu_popup_at_widget(menu, self.ui.more, 9, 3, nil()); }
+            else { gtk_menu_popup_at_pointer(menu, event); }
+        }
+    }
+
+    // 0 restores the default layout, any other number toggles that column.
+    pub fn change_column(&mut self, id: usize) {
+        if id == 0 { self.settings.columns = COLUMNS; }
+        else { for column in &mut self.settings.columns { if column.id == id { column.shown = !column.shown; } } }
+        self.spread_columns();
+        self.persist();
+    }
+
+    fn spread_columns(&mut self) {
+        self.each_view(|app| {
+            app.v.apply_columns(&app.settings.columns);
+            unsafe { gtk_widget_queue_resize(app.v.w.rows); }
+        });
+    }
+
+    // GTK reports no single end of a drag. Compare with the stored layout and
+    // save it once it has been stable for one tick.
+    pub fn watch_columns(&mut self) {
+        self.each_view(|app| if unsafe { gtk_widget_get_mapped(app.v.w.row_page) } != 0 {
+            app.v.fit_columns(&app.settings.columns, app.v.room());
+        });
+        let current = self.v.read_columns(&self.settings.columns);
+        if current == self.settings.columns { self.column_drag = None; return; }
+        if self.column_drag != Some(current) { self.column_drag = Some(current); return; }
+        self.column_drag = None;
+        self.settings.columns = current;
+        let id = self.v.id;
+        self.each_view(|app| if app.v.id != id { app.v.apply_columns(&app.settings.columns); });
+        self.persist();
+    }
+}

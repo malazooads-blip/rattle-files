@@ -51,22 +51,22 @@ impl App {
     pub fn resolve_path(&self, input: &str) -> PathBuf {
         if input == "~" { self.home.clone() }
         else if input.starts_with("~/") { self.home.join(&input[2..]) }
-        else if special(&self.cwd) { self.home.join(input) }
-        else { self.cwd.join(input) }
+        else if special(&self.v.cwd) { self.home.join(input) }
+        else { self.v.cwd.join(input) }
     }
 
     pub fn suggest(&mut self, input: &str) {
         let prefix = match input.rfind('/') { Some(i) => &input[..i+1], None => "" };
-        let hidden = self.hidden || input[prefix.len()..].starts_with('.');
+        let hidden = self.v.hidden || input[prefix.len()..].starts_with('.');
         let cache_key = format!("{}{}", if hidden { "." } else { "" }, prefix);
         if self.choices.parent.as_deref() == Some(cache_key.as_str()) { return; }
         self.choices.parent = Some(cache_key);
         self.choices.names.clear();
         let base = self.resolve_path(prefix);
         if !input.contains("://") && !crate::trash::contains(&base) {
-            if base == self.cwd && hidden == self.hidden {
-                for file in &self.files {
-                    if file.dir && file.path.to_str().is_some() && file.path.parent() == Some(self.cwd.as_path()) {
+            if base == self.v.cwd && hidden == self.v.hidden {
+                for file in &self.v.files {
+                    if file.dir && file.path.to_str().is_some() && file.path.parent() == Some(self.v.cwd.as_path()) {
                         self.choices.names.push(format!("{}{}/", prefix, file.name));
                     }
                 }

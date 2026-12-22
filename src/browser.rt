@@ -1,60 +1,96 @@
 //! Keep original filesystem entries in the model. The view is an index into
 //! those entries. Filtering never changes the identity of a selected file.
-use crate::{App, Item, disk};
-use crate::disk::{z, text, display, clean};
+//! Folders are read by the loader. This module applies its results in short
+//! steps and drops anything that belongs to a location the user has left.
+use crate::{App, Item, disk, loader};
+use crate::disk::{z, display};
 use crate::ffi::*;
 use crate::ui::*;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::os::unix::fs::MetadataExt;
+use std::sync::Arc;
+pub use crate::loader::stamp;
 
-pub fn stamp(path: &Path) -> (i64, i64) {
-    if in_trash(path) { return stamp(&crate::trash::root()); }
-    if special(path) { return (0, 0); }
-    match std::fs::metadata(path) {
-        Ok(m) => (m.mtime(), m.mtime_nsec()),
-        Err(_) => (-1, -1),
-    }
+// Small folders finish within this time and appear in a single step.
+const SETTLE: i64 = 20000;
+const INLINE_SORT: usize = 4000;
+
+// What to do once a folder is complete. Paths stay valid whatever the order.
+#[derive(Drop)]
+pub struct Goal {
+    pub select: Vec<PathBuf>,
+    pub open: bool,
+    // Leave the scroll position alone when restoring the selection.
+    pub quiet: bool,
 }
 
-fn contents(path: &Path, hidden: bool) -> Result<Vec<Item>, String> {
-    if in_trash(path) { return crate::trash::list(); }
-    disk::read(path, hidden)
+impl Goal {
+    pub fn none() -> Self { Self { select: Vec::new(), open: false, quiet: false } }
+    pub fn keep(paths: Vec<PathBuf>) -> Self { Self { select: paths, open: false, quiet: true } }
+    pub fn select(paths: Vec<PathBuf>) -> Self { Self { select: paths, open: false, quiet: false } }
+}
+
+#[derive(Drop)]
+pub struct Loading {
+    shared: loader::Shared,
+    requested: PathBuf,
+    how: usize,
+    order: loader::Order,
+    goal: Goal,
+    refresh: bool,
+    committed: bool,
+    staged: loader::Entries,
+    change: (i64, i64),
+}
+
+#[derive(Drop)]
+pub struct Sorting { result: loader::Sorted, order: loader::Order }
+
+extern "C" fn arrived(data: P) -> i32 {
+    // Try again shortly when a dialog is open. Each stream has one wake-up
+    // queued at most, so input always gets its turn between two batches.
+    if crate::dispatch(data, |app| { app.poll_loads(true); 1 }) == 0 {
+        unsafe { g_timeout_add(60, arrived, data); }
+    }
+    0
 }
 
 impl App {
     pub fn chosen(&self) -> Vec<Item> {
         let mut result = Vec::new();
-        for row in unsafe { self.ui.selected(self.grid) } {
-            if let Some(&idx) = self.visible.get(row) {
-                if let Some(item) = self.files.get(idx) { result.push(item.clone()); }
-            }
+        for row in unsafe { self.v.selected() } {
+            if let Some(item) = self.v.item(row) { result.push((**item).clone()); }
         }
         result
     }
 
     pub fn paths(&self) -> Vec<PathBuf> {
-        self.chosen().into_iter().map(|item| item.path).collect()
+        self.v.chosen_items().iter().map(|item| item.path.clone()).collect()
     }
 
     pub fn focus(&self) {
+        if self.background { return; }
         unsafe {
-            let target = if self.grid { self.ui.tiles } else { self.ui.rows };
-            gtk_widget_grab_focus(target);
+            // An empty or loading pane shows no list. Key events must not go
+            // to a list that GTK has not realized.
+            let list = self.v.widget();
+            if gtk_widget_get_mapped(list) != 0 { gtk_widget_grab_focus(list); }
+            else { gtk_window_set_focus(self.ui.win, nil()); }
         }
     }
 
-    pub fn editing(&self, id: usize) {
+    pub fn editing(&mut self, id: usize) {
+        self.v.bar = id;
+        if self.background { return; }
+        self.show_bar();
         unsafe {
-            gtk_widget_set_visible(self.ui.crumbs, if id == 0 { 1 } else { 0 });
-            gtk_widget_set_visible(self.ui.location, if id == LOCATION { 1 } else { 0 });
-            gtk_widget_set_visible(self.ui.lookup, if id == FIND { 1 } else { 0 });
-            gtk_widget_set_visible(self.ui.recursive, (id == FIND && !special(&self.cwd)) as i32);
-            class(self.ui.recursive, "active", self.search.deep);
-            gtk_entry_set_placeholder_text(self.ui.lookup, if self.search.deep { c"Search files and folders, including hidden items".as_ptr() } else { c"Filter this folder".as_ptr() });
-            class(self.ui.find, "active", id == FIND);
             if id == LOCATION {
-                let mut address = display(&self.cwd);
-                if !special(&self.cwd) && !address.ends_with('/') { address.push('/'); }
+                let mut address = display(&self.v.cwd);
+                if !special(&self.v.cwd) && !address.ends_with('/') { address.push('/'); }
+                // Old suggestions must not extend the new address and replace
+                // the selection of the whole field.
+                gtk_list_store_clear(gtk_entry_completion_get_model(gtk_entry_get_completion(self.ui.location)));
+                self.choices.parent = None;
                 gtk_entry_set_text(self.ui.location, z(&address).as_ptr());
                 gtk_widget_grab_focus(self.ui.location);
                 gtk_editable_select_region(self.ui.location, 0, -1);
@@ -67,20 +103,41 @@ impl App {
         }
     }
 
-    pub fn clear_search(&mut self) {
-        if self.search.deep {
-            let folder = self.cwd.as_path();
-            let hidden = self.hidden;
-            self.files.retain(|i| i.path.parent() == Some(folder) && (hidden || !i.name.starts_with('.')));
+    pub fn show_bar(&self) {
+        if self.background { return; }
+        let id = self.v.bar;
+        unsafe {
+            gtk_widget_set_visible(self.ui.crumbs, if id == 0 { 1 } else { 0 });
+            gtk_widget_set_visible(self.ui.location, if id == LOCATION { 1 } else { 0 });
+            gtk_widget_set_visible(self.ui.lookup, if id == FIND { 1 } else { 0 });
+            gtk_widget_set_visible(self.ui.recursive, (id == FIND && !special(&self.v.cwd)) as i32);
+            class(self.ui.recursive, "active", self.v.search.deep);
+            gtk_entry_set_placeholder_text(self.ui.lookup, if self.v.search.deep { c"Search files and folders, including hidden items".as_ptr() } else { c"Filter this folder".as_ptr() });
+            class(self.ui.find, "active", id == FIND);
         }
-        self.search.cancel();
-        self.search.deep = false;
-        self.filter.clear();
-        unsafe { gtk_entry_set_text(self.ui.lookup, c"".as_ptr()); }
+    }
+
+    // Keep only the entries of the folder itself after a recursive search.
+    fn drop_hits(&mut self) {
+        let folder = self.v.cwd.clone();
+        let hidden = self.v.hidden;
+        self.v.files.retain(|i| i.path.parent() == Some(folder.as_path()) && (hidden || !i.name.starts_with('.')));
+    }
+
+    pub fn clear_search(&mut self) {
+        if self.v.search.deep { self.drop_hits(); }
+        self.v.search.cancel();
+        self.v.search.deep = false;
+        self.v.filter.clear();
+        if !self.background { unsafe { gtk_entry_set_text(self.ui.lookup, c"".as_ptr()); } }
         self.editing(0);
     }
 
     pub fn notify(&mut self, message: &str) {
+        if !self.background { self.announce(message); }
+    }
+
+    pub fn announce(&mut self, message: &str) {
         unsafe {
             set_label(self.ui.notice, message);
             self.notice_until = g_get_monotonic_time() + 4200000;
@@ -88,21 +145,17 @@ impl App {
     }
 
     pub fn status(&self) {
-        let rows = unsafe { self.ui.selected(self.grid) };
+        if self.background { return; }
+        let rows = unsafe { self.v.selected() };
         let n = rows.len();
         let mut size: u64 = 0;
-        let mut folders = 0;
-        if n == 0 {
-            for &idx in &self.visible { if self.files[idx].dir { folders += 1; } }
-        } else {
-            for &row in &rows {
-                if let Some(&idx) = self.visible.get(row) {
-                    let item = &self.files[idx];
-                    if item.dir { folders += 1; } else { size = size.saturating_add(item.size); }
-                }
+        let mut folders = if n == 0 { self.v.totals.folders } else { 0 };
+        for &row in &rows {
+            if let Some(item) = self.v.item(row) {
+                if item.dir { folders += 1; } else { size = size.saturating_add(item.size); }
             }
         }
-        let count = self.visible.len();
+        let count = self.v.visible.len();
         let message = if n == 0 {
             let files = count - folders;
             format!("{} {}   ·   {} {}", folders, if folders == 1 { "folder" } else { "folders" },
@@ -117,198 +170,445 @@ impl App {
             self.insights(&rows);
             set_label(ui.status, &message);
             let selected = n != 0;
-            let running = self.job.is_some() || self.connection.is_some() || self.scan.is_some() || self.devices.busy();
-            let bin = in_trash(&self.cwd);
-            let network = in_network(&self.cwd);
-            let local = !special(&self.cwd);
+            let running = self.job.is_some() || self.connection.is_some() || self.v.scan.is_some() || self.v.load.is_some() || self.devices.busy();
+            let bin = in_trash(&self.v.cwd);
+            let network = in_network(&self.v.cwd);
+            let changing = self.job.is_some() || self.connection.is_some() || self.devices.busy();
+            let local = !special(&self.v.cwd);
             gtk_widget_set_visible(ui.server, if network { 1 } else { 0 });
             gtk_widget_set_visible(ui.restore, if bin && selected { 1 } else { 0 });
             gtk_widget_set_visible(ui.purge, if bin && selected { 1 } else { 0 });
-            gtk_widget_set_visible(ui.empty_trash, if bin && !selected && !self.files.is_empty() && self.filter.is_empty() { 1 } else { 0 });
+            gtk_widget_set_visible(ui.empty_trash, if bin && !selected && !self.v.files.is_empty() && self.v.filter.is_empty() { 1 } else { 0 });
             gtk_widget_set_visible(ui.tools, if local && selected { 1 } else { 0 });
             gtk_widget_set_visible(ui.rename, if n == 1 { 1 } else { 0 });
             gtk_widget_set_visible(ui.info, if n == 1 { 1 } else { 0 });
-            gtk_widget_set_visible(ui.paste, if local && !self.clip.is_empty() && !running { 1 } else { 0 });
+            gtk_widget_set_visible(ui.paste, if local && !self.clip.is_empty() && !changing { 1 } else { 0 });
             gtk_widget_set_visible(ui.new_folder, if local && !selected { 1 } else { 0 });
             for w in [ui.cut, ui.rename, ui.trash, ui.new_folder, ui.restore, ui.purge, ui.server, ui.empty_trash] {
-                gtk_widget_set_sensitive(w, if running { 0 } else { 1 });
+                gtk_widget_set_sensitive(w, if changing { 0 } else { 1 });
             }
             gtk_widget_set_visible(ui.spinner, if running { 1 } else { 0 });
             gtk_widget_set_visible(ui.stop, if running && !self.devices.busy() && !(self.job.is_some() && self.operation == crate::Operation::Rpm) { 1 } else { 0 });
             if running { gtk_spinner_start(ui.spinner); } else { gtk_spinner_stop(ui.spinner); }
-            gtk_widget_set_sensitive(ui.back, if self.past.is_empty() { 0 } else { 1 });
-            gtk_widget_set_sensitive(ui.forward, if self.future.is_empty() { 0 } else { 1 });
-            gtk_widget_set_sensitive(ui.up, if local && self.cwd.parent().is_some() { 1 } else { 0 });
+            gtk_widget_set_sensitive(ui.back, if self.v.past.is_empty() { 0 } else { 1 });
+            gtk_widget_set_sensitive(ui.forward, if self.v.future.is_empty() { 0 } else { 1 });
+            gtk_widget_set_sensitive(ui.up, if local && self.v.cwd.parent().is_some() { 1 } else { 0 });
         }
     }
 
-    pub fn render(&mut self, selected: &[PathBuf]) {
-        unsafe {
-            let mut types = [24usize, 64, 64, 64, 64, 64];
-            let store = gtk_list_store_newv(6, types.as_mut_ptr());
-            self.drag.pressed = None;
-            self.visible.clear();
-            self.zoom.anchor = None;
-            for (idx, item) in self.files.iter().enumerate() {
-                if !self.filter.is_empty() && !item.folded.contains(self.filter.as_str()) { continue; }
-                self.visible.push(idx);
-                let size = if item.dir || !item.valid { "—".to_string() } else { disk::bytes(item.size) };
-                let modified = if item.original.is_some() { disk::date(item.deleted) } else if item.valid { disk::date(item.modified) } else { "—".to_string() };
-                let mut full = clean(&item.name);
-                if self.search.deep && !self.grid {
-                    if let Some(parent) = item.path.parent() {
-                        if parent != self.cwd {
-                            let relative = parent.strip_prefix(&self.cwd).unwrap_or(parent);
-                            full.push_str(&format!("     ·     {}", clean(&display(relative))));
-                        }
+    // Show the current entries again. `selected` restores a selection by path.
+    pub fn render(&mut self, selected: &[PathBuf]) { self.show_rows(selected, true); }
+
+    fn show_rows(&mut self, selected: &[PathBuf], reveal: bool) {
+        self.drag.pressed = None;
+        self.v.zoom.anchor = None;
+        self.v.refill();
+        self.sync_rows();
+        self.configure_icons();
+        self.show_page();
+        unsafe { self.v.clear(); }
+        if !selected.is_empty() {
+            let wanted: HashSet<PathBuf> = selected.iter().cloned().collect();
+            let mut first = reveal;
+            let mut lead = true;
+            for row in 0..self.v.visible.len() {
+                let found = match self.v.item(row) { Some(item) => wanted.contains(&item.path), None => false };
+                if found {
+                    unsafe {
+                        if lead { self.v.follow(row); }
+                        self.v.select(row, first);
                     }
+                    first = false;
+                    lead = false;
                 }
-                let name = if self.grid && full.chars().count() > 26 {
-                    let start: String = full.chars().take(18).collect();
-                    let suffix: String = full.chars().rev().take(6).collect::<Vec<char>>().into_iter().rev().collect();
-                    z(&format!("{}…{}", start, suffix))
-                } else { z(&full) };
-                let tooltip = if let Some(original) = &item.original { clean(&display(original)) }
-                    else if self.search.deep || in_network(&self.cwd) { clean(&display(&item.path)) } else { full.clone() };
-                let escaped = g_markup_escape_text(z(&tooltip).as_ptr(), -1);
-                let mut iter = Iter { stamp: 0, a: nil(), b: nil(), c: nil() };
-                gtk_list_store_append(store, &mut iter);
-                fill(store, &mut iter, 0, (self.visible.len() - 1) as i32, 1, name.as_ptr(), 2, z(&size).as_ptr(),
-                    3, z(&item.kind).as_ptr(), 4, z(&modified).as_ptr(), 5, escaped as S, -1);
-                g_free(escaped);
             }
-            self.configure_icons();
-            let ui = &self.ui;
-            let total = self.visible.len();
-            let count = if self.filter.is_empty() {
-                format!("{} {}", total, if total == 1 { "item" } else { "items" })
-            } else if self.search.deep { format!("{} {}", total, if total == 1 { "match" } else { "matches" }) }
-            else { format!("{} of {}", total, self.files.len()) };
-            set_label(ui.count, &count);
-            class(ui.list, "active", !self.grid);
-            class(ui.grid, "active", self.grid);
-            gtk_tree_view_set_model(ui.rows, if self.grid { nil() } else { store });
-            gtk_icon_view_set_model(ui.tiles, if self.grid { store } else { nil() });
-            g_object_unref(store);
-            let bin = in_trash(&self.cwd);
-            let net = in_network(&self.cwd);
-            gtk_tree_view_column_set_title(ui.columns[3], if bin { c"Deleted".as_ptr() } else { c"Modified".as_ptr() });
+        }
+        self.status();
+    }
+
+    // Everything about the list other than its rows.
+    fn show_page(&mut self) {
+        let total = self.v.visible.len();
+        let bin = in_trash(&self.v.cwd);
+        let net = in_network(&self.v.cwd);
+        let heading = Some((self.v.sort, self.v.descending, bin));
+        if self.v.heading != heading {
+            // Every change makes GTK measure all columns again.
+            self.v.heading = heading;
+            unsafe {
+                let columns = &self.v.w.columns;
+                gtk_tree_view_column_set_title(columns[3], if bin { c"Deleted".as_ptr() } else { c"Modified".as_ptr() });
+                for (idx, &col) in columns.iter().enumerate() {
+                    gtk_tree_view_column_set_sort_indicator(col, if self.v.sort == idx as i32 { 1 } else { 0 });
+                    gtk_tree_view_column_set_sort_order(col, if self.v.descending { 1 } else { 0 });
+                }
+            }
+        }
+        unsafe {
+            let w = &self.v.w;
             let page = if total == 0 {
                 let icon = if bin { "user-trash-symbolic" } else if net { "network-workgroup-symbolic" } else { "folder" };
-                gtk_image_set_from_icon_name(ui.empty_icon, z(icon).as_ptr(), 6);
-                gtk_image_set_pixel_size(ui.empty_icon, 64);
-                set_label(ui.empty_text, if !self.filter.is_empty() { "No matching items" }
+                gtk_image_set_from_icon_name(w.empty_icon, z(icon).as_ptr(), 6);
+                gtk_image_set_pixel_size(w.empty_icon, 64);
+                set_label(w.empty_text, if !self.v.filter.is_empty() { "No matching items" }
+                    else if self.v.load.is_some() { "Loading…" }
                     else if bin { "Rattle Files Trash is empty" }
                     else if net { "No connected shares. Choose Connect to server." }
                     else { "This folder is empty" });
-                ui.empty
-            } else if self.grid { ui.tile_page } else { ui.row_page };
-            gtk_stack_set_visible_child(ui.pages, page);
-            for (idx, &col) in ui.columns.iter().enumerate() {
-                gtk_tree_view_column_set_sort_indicator(col, if self.sort == idx as i32 { 1 } else { 0 });
-                gtk_tree_view_column_set_sort_order(col, if self.descending { 1 } else { 0 });
-            }
-            ui.clear();
-            if !selected.is_empty() {
-                let mut first = true;
-                for (row, &idx) in self.visible.iter().enumerate() {
-                    if selected.contains(&self.files[idx].path) {
-                        ui.select(self.grid, row, first);
-                        first = false;
-                    }
-                }
-            }
-            self.status();
+                w.empty
+            } else { self.v.page() };
+            gtk_stack_set_visible_child(w.pages, page);
+            if total > 0 && self.v.bar == 0 && !self.background && gtk_window_get_focus(self.ui.win).is_null() { self.focus(); }
+        }
+        self.show_count();
+    }
+
+    pub fn show_count(&self) {
+        if self.background { return; }
+        let total = self.v.visible.len();
+        let count = if self.v.filter.is_empty() {
+            format!("{} {}", total, if total == 1 { "item" } else { "items" })
+        } else if self.v.search.deep { format!("{} {}", total, if total == 1 { "match" } else { "matches" }) }
+        else { format!("{} of {}", total, self.v.files.len()) };
+        unsafe {
+            set_label(self.ui.count, &count);
+            class(self.ui.list, "active", !self.v.grid);
+            class(self.ui.grid, "active", self.v.grid);
         }
     }
 
-    pub fn refresh(&mut self, selected: &[PathBuf]) {
-        if in_network(&self.cwd) || crate::network::remote(&self.cwd) {
-            let path = self.cwd.clone();
+    // Rows moved because entries were merged or sorted. Follow the selected
+    // entries and the first one on screen to their new positions.
+    fn reflow<F: FnOnce(&mut App) + Drop>(&mut self, change: F) {
+        let held = self.v.chosen_items();
+        let scrolled = self.v.scroll_value() > 1.0;
+        let top = if scrolled { self.v.viewport().and_then(|(first, _)| self.v.item(first).cloned()) } else { None };
+        change(self);
+        if !self.v.extend() { self.v.refill(); }
+        self.drag.pressed = None;
+        let kept = self.sync_rows();
+        self.configure_icons();
+        self.show_page();
+        let order = self.v.order();
+        let locate = |app: &App, item: &Item| -> Option<usize> {
+            let list = &app.v.visible;
+            let spot = list.partition_point(|&idx| match app.v.files.get(idx) {
+                Some(other) => disk::compare(other, item, order.field, order.reverse) == std::cmp::Ordering::Less,
+                None => false,
+            });
+            match app.v.item(spot) { Some(other) if other.path == item.path => Some(spot), _ => None }
+        };
+        unsafe {
+            if !held.is_empty() {
+                let rows: Vec<usize> = held.iter().filter_map(|item| locate(self, item)).collect();
+                if self.v.selected() != rows {
+                    self.v.clear();
+                    if let Some(&row) = rows.first() { self.v.follow(row); }
+                    for row in rows { self.v.select(row, false); }
+                }
+            } else if kept { self.v.clear(); }
+            if let Some(item) = top {
+                if let Some(row) = locate(self, &item) {
+                    let path = gtk_tree_path_new_from_string(z(&row.to_string()).as_ptr());
+                    if self.v.grid { gtk_icon_view_scroll_to_path(self.v.w.tiles, path, 1, 0.0, 0.0); }
+                    else { gtk_tree_view_scroll_to_cell(self.v.w.rows, path, nil(), 1, 0.0, 0.0); }
+                    gtk_tree_path_free(path);
+                }
+            }
+        }
+        self.status();
+    }
+
+    pub fn refresh(&mut self, selected: &[PathBuf]) { self.refresh_to(Goal::select(selected.to_vec())); }
+
+    // Read the folder again and swap it in when complete. The present list
+    // stays usable meanwhile.
+    pub fn refresh_to(&mut self, goal: Goal) {
+        if in_network(&self.v.cwd) || crate::network::remote(&self.v.cwd) {
+            let path = self.v.cwd.clone();
             self.browse(&path, REFRESH);
             return;
         }
-        let change = stamp(&self.cwd);
-        match contents(&self.cwd, self.hidden) {
-            Err(err) => {
-                self.last_change = change;
-                self.error("Could not refresh this folder", &err);
-            }
-            Ok(mut files) => {
-                disk::sort(&mut files, self.sort, self.descending);
-                self.files = files;
-                self.last_change = change;
-                if self.search.deep { self.change_search(); } else { self.render(selected); }
-                unsafe { self.ui.storage(if special(&self.cwd) { &self.home } else { &self.cwd }); }
+        if let Some(load) = &mut self.v.load {
+            // A first listing is still arriving. Finish it, then honor this.
+            if !load.refresh {
+                if load.committed { load.goal = goal; load.change = (-2, -2); }
+                return;
             }
         }
+        self.stop_loading();
+        self.open_stream(self.v.cwd.clone(), REFRESH, goal, true);
     }
 
     // Navigation only commits its history after the new location can be read.
-    pub fn browse(&mut self, requested: &Path, how: usize) {
+    pub fn browse(&mut self, requested: &Path, how: usize) { self.go(requested, how, Goal::none()); }
+
+    pub fn go(&mut self, requested: &Path, how: usize, goal: Goal) {
         self.stop_connecting();
+        self.stop_loading();
         if in_network(requested) || crate::network::remote(requested) {
-            self.scan = Some(crate::network::scan(requested.to_path_buf(), how, self.hidden));
+            self.v.scan = Some(crate::network::scan(requested.to_path_buf(), how, self.v.hidden));
             self.notify("Loading network folders…");
             self.status();
             return;
         }
-        let resolved = if special(requested) { Ok(requested.to_path_buf()) }
-            else { std::fs::canonicalize(requested).map_err(|e| e.to_string()) };
-        let load = resolved.and_then(|path| {
-            let folder = if !special(&path) && crate::trash::contains(&path) {
-                PathBuf::from(crate::trash::URI)
-            } else { path };
-            let change = stamp(&folder);
-            contents(&folder, self.hidden).map(|entries| (folder, change, entries))
-        });
-        let (folder, change, files) = match load {
-            Ok(all) => all,
-            Err(err) => {
-                if how == 0 && requested != self.home {
-                    let home = self.home.clone();
-                    self.browse(&home, 0);
-                } else if how == 0 {
-                    self.render(&[]);
-                    self.clear_search();
-                }
-                self.error("Could not open folder", &format!("{}\n{}", display(requested), err));
-                return;
-            }
-        };
-        self.show_folder(folder, how, change, files);
+        self.open_stream(requested.to_path_buf(), how, goal, false);
     }
 
-    pub fn show_folder(&mut self, folder: PathBuf, how: usize, change: (i64, i64), mut files: Vec<Item>) {
-        let mut highlight = Vec::new();
-        if folder != self.cwd {
-            if self.cwd.parent() == Some(folder.as_path()) { highlight.push(self.cwd.clone()); }
-            if how == BACK {
-                self.past.pop();
-                self.future.push(self.cwd.clone());
-            } else if how == FORWARD {
-                self.future.pop();
-                self.past.push(self.cwd.clone());
-            } else if how != 0 {
-                self.future.clear();
-                self.past.push(self.cwd.clone());
+    fn open_stream(&mut self, requested: PathBuf, how: usize, goal: Goal, refresh: bool) {
+        let order = self.v.order();
+        let wake = loader::Wake { call: arrived, data: self.data as usize };
+        let shared = loader::start(requested.clone(), self.v.hidden, order, refresh, Some(wake));
+        self.v.load = Some(Loading {
+            shared: shared.clone(), requested, how, order, goal, refresh, committed: refresh,
+            staged: Vec::new(), change: (0, 0),
+        });
+        let end = unsafe { g_get_monotonic_time() } + SETTLE;
+        while !shared.lock().finished && unsafe { g_get_monotonic_time() } < end {
+            std::thread::sleep(std::time::Duration::from_micros(400));
+        }
+        self.poll_load(false);
+        if self.v.load.is_some() && !refresh { self.status(); }
+    }
+
+    pub fn stop_loading(&mut self) {
+        if let Some(load) = self.v.load.take() {
+            let mut state = load.shared.lock();
+            state.cancelled = true;
+            state.batches.clear();
+        }
+    }
+
+    pub fn poll_loads(&mut self, woken: bool) {
+        self.each_view(|app| {
+            app.poll_sort();
+            app.poll_load(woken);
+        });
+    }
+
+    fn poll_load(&mut self, woken: bool) {
+        let Some(load) = &self.v.load else { return; };
+        let shared = load.shared.clone();
+        // Add one batch at a time. Idle callbacks run after input and drawing,
+        // so the window keeps responding between batches.
+        let (opened, batch, error, finished, wake) = {
+            let mut state = shared.lock();
+            let batch = if state.batches.is_empty() { None } else { Some(state.batches.remove(0)) };
+            let more = !state.batches.is_empty();
+            if woken { state.waking = false; }
+            let wake = more && !state.waking;
+            if wake { state.waking = true; }
+            (state.opened.take(), batch, state.error.take(), state.finished && !more, wake)
+        };
+        if wake { unsafe { g_idle_add(arrived, self.data); } }
+        if let Some((folder, change)) = opened {
+            let mut how = REFRESH;
+            let mut commit = false;
+            if let Some(load) = &mut self.v.load {
+                if load.change != (-2, -2) { load.change = change; }
+                how = load.how;
+                commit = !load.committed;
+                load.committed = true;
+            }
+            if commit { self.commit(folder, how); }
+        }
+        if let Some(message) = error { self.load_failed(&message); return; }
+        if let Some(load) = &mut self.v.load {
+            if let Some(batch) = batch {
+                if load.staged.is_empty() { load.staged = batch; }
+                else { loader::merge(&mut load.staged, batch, load.order); }
             }
         }
-        self.search.deep = false;
-        self.cwd = folder;
-        if self.job.is_none() { self.notify(""); }
-        self.last_change = change;
-        disk::sort(&mut files, self.sort, self.descending);
-        self.files = files;
+        if finished { self.finish_load(); return; }
+        // Icon views lay out every tile again after a change. Let large grids
+        // grow in doubling steps so that work stays proportional.
+        let Some(load) = &self.v.load else { return; };
+        if load.refresh || !load.committed || load.staged.is_empty() || self.v.sorting.is_some() || self.drag.active() { return; }
+        if self.v.grid && self.v.files.len() > crate::view::HUGE && load.staged.len() < self.v.files.len() { return; }
+        self.take_staged();
+    }
+
+    // Move waiting entries into the list, a bounded number at a time.
+    fn take_staged(&mut self) {
+        let order = self.v.order();
+        let Some(load) = &mut self.v.load else { return; };
+        let mut batch = std::mem::take(&mut load.staged);
+        if load.order != order { disk::sort_shared(&mut batch, order.field, order.reverse); }
+        self.reflow(move |app| { app.v.count_added(&batch); loader::merge(&mut app.v.files, batch, order); });
+    }
+
+    fn finish_load(&mut self) {
+        if self.v.sorting.is_some() || self.drag.active() { return; }
+        let order = self.v.order();
+        let Some(load) = self.v.load.take() else { return; };
+        let Loading { goal, refresh, staged, change, order: sorted, .. } = load;
+        self.v.last_change = change;
+        let mut staged = staged;
+        if refresh {
+            if sorted != order { self.arrange(staged, goal.select); return; }
+            self.replace(staged, &goal.select, goal.quiet);
+        } else {
+            if sorted != order { disk::sort_shared(&mut staged, order.field, order.reverse); }
+            if goal.select.is_empty() {
+                if staged.is_empty() {
+                    if self.v.fresh { self.render(&[]); } else { self.show_page(); self.status(); }
+                }
+                else { self.reflow(move |app| loader::merge(&mut app.v.files, staged, order)); }
+            } else {
+                loader::merge(&mut self.v.files, staged, order);
+                self.render(&goal.select);
+            }
+        }
+        if !self.background { unsafe { self.ui.storage(if special(&self.v.cwd) { &self.home } else { &self.v.cwd }); } }
+        if goal.open {
+            let target = self.chosen();
+            if target.len() == 1 && crate::media::supported(&target[0]) { self.open(&target[0]); }
+        }
+    }
+
+    // A refreshed listing. An unchanged one leaves the view entirely alone.
+    fn replace(&mut self, files: loader::Entries, selected: &[PathBuf], quiet: bool) {
+        let old = std::mem::replace(&mut self.v.files, files);
+        loader::discard(old);
+        if self.v.search.deep { self.change_search(); }
+        else if quiet {
+            let top = self.v.viewport().map(|(first, _)| first).unwrap_or(0);
+            self.show_rows(selected, false);
+            if self.v.grid && top > 0 { self.v.zoom.hold(top); }
+        } else { self.render(selected); }
+    }
+
+    fn load_failed(&mut self, message: &str) {
+        let Some(load) = self.v.load.take() else { return; };
+        if load.refresh {
+            self.v.last_change = stamp(&self.v.cwd);
+            self.status();
+            self.error("Could not refresh this folder", message);
+            return;
+        }
+        if load.how == 0 && load.requested != self.home {
+            let home = self.home.clone();
+            self.browse(&home, 0);
+        } else if load.how == 0 {
+            self.render(&[]);
+            self.clear_search();
+        }
+        self.status();
+        self.error("Could not open folder", &format!("{}\n{}", display(&load.requested), message));
+    }
+
+    // Change the order. Sort small lists at once and large ones on a worker.
+    pub fn reorder(&mut self) {
+        if self.v.files.len() <= INLINE_SORT && self.v.load.is_none() {
+            let order = self.v.order();
+            self.reflow(move |app| disk::sort_shared(&mut app.v.files, order.field, order.reverse));
+            self.follow_selection();
+            return;
+        }
+        let files = self.v.files.clone();
+        let held = self.paths();
+        self.arrange(files, held);
+    }
+
+    fn arrange(&mut self, files: loader::Entries, _selected: Vec<PathBuf>) {
+        let order = self.v.order();
+        let wake = loader::Wake { call: arrived, data: self.data as usize };
+        self.v.sorting = Some(Sorting { result: loader::resort(files, order, Some(wake)), order });
+        self.notify("Sorting…");
+        self.show_page();
+    }
+
+    fn poll_sort(&mut self) {
+        let Some(sorting) = &self.v.sorting else { return; };
+        let Some(files) = sorting.result.lock().take() else { return; };
+        let order = sorting.order;
+        self.v.sorting = None;
+        if order != self.v.order() { self.arrange(files, Vec::new()); return; }
+        self.reflow(move |app| {
+            let old = std::mem::replace(&mut app.v.files, files);
+            loader::discard(old);
+        });
+        self.follow_selection();
+        self.notify("");
+    }
+
+    fn follow_selection(&self) {
         unsafe {
-            self.ui.path_bar(&self.cwd, &self.home, self.data);
-            self.ui.storage(if special(&self.cwd) { &self.home } else { &self.cwd });
-            for scroll in [self.ui.row_page, self.ui.tile_page] {
+            let rows = self.v.selected();
+            if let Some(&row) = rows.first() { self.v.select(row, true); }
+            else { gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(self.v.page()), 0.0); }
+        }
+    }
+
+    // Make a readable folder current and clear the previous listing.
+    fn commit(&mut self, folder: PathBuf, how: usize) {
+        if folder != self.v.cwd {
+            if self.v.cwd.parent() == Some(folder.as_path()) {
+                let child = self.v.cwd.clone();
+                if let Some(load) = &mut self.v.load {
+                    if load.goal.select.is_empty() { load.goal.select.push(child); }
+                }
+            }
+            if how == BACK {
+                self.v.past.pop();
+                self.v.future.push(self.v.cwd.clone());
+            } else if how == FORWARD {
+                self.v.future.pop();
+                self.v.past.push(self.v.cwd.clone());
+            } else if how != 0 {
+                self.v.future.clear();
+                self.v.past.push(self.v.cwd.clone());
+            }
+        }
+        self.v.search.cancel();
+        self.v.search.deep = false;
+        self.v.cwd = folder;
+        if self.job.is_none() { self.notify(""); }
+        self.v.sorting = None;
+        loader::discard(std::mem::take(&mut self.v.files));
+        self.v.visible.clear();
+        self.v.totals = crate::view::Totals::new();
+        self.v.fresh = true;
+        unsafe { self.v.clear(); }
+        self.choices.parent = None;
+        unsafe {
+            for scroll in [self.v.w.row_page, self.v.w.tile_page] {
                 gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(scroll), 0.0);
             }
         }
+        self.show_place();
         self.clear_search();
-        self.render(&highlight);
+        // Replace the old rows together with the first new ones.
+        let pending = match &self.v.load { Some(load) => load.shared.lock().batches.is_empty() && !load.shared.lock().finished, None => false };
+        if pending { self.render(&[]); }
+        self.focus();
+    }
+
+    // Names and addresses that depend on the current folder.
+    pub fn show_place(&mut self) {
+        unsafe {
+            set_label(self.v.w.head_title, &short_title(&self.v.cwd, &self.home));
+            tip(self.v.w.head_title, &display(&self.v.cwd));
+        }
+        self.show_tab();
+        if self.background { return; }
+        unsafe {
+            self.ui.path_bar(&self.v.cwd, &self.home, self.data);
+            self.ui.storage(if special(&self.v.cwd) { &self.home } else { &self.v.cwd });
+        }
+    }
+
+    // Results from a network scan arrive complete.
+    pub fn show_folder(&mut self, folder: PathBuf, how: usize, change: (i64, i64), files: Vec<Item>) {
+        let same = folder == self.v.cwd;
+        let paths = if same { self.paths() } else { Vec::new() };
+        self.commit(folder, how);
+        self.v.last_change = change;
+        let mut entries: loader::Entries = files.into_iter().map(|item| Arc::new(item)).collect();
+        let order = self.v.order();
+        disk::sort_shared(&mut entries, order.field, order.reverse);
+        self.v.files = entries;
+        self.render(&paths);
         self.focus();
     }
 
@@ -320,18 +620,8 @@ impl App {
             Err(error) => { self.error("Could not locate file", &error.to_string()); return; }
         };
         let absolute = parent.join(name);
-        if name.as_bytes().starts_with(b".") { self.hidden = true; }
-        self.browse(&parent, how);
-        if self.cwd != parent { return; }
-        for (row, &idx) in self.visible.iter().enumerate() {
-            if self.files[idx].path == absolute {
-                let item = self.files[idx].clone();
-                unsafe { self.ui.clear(); self.ui.select(self.grid, row, true); }
-                self.status();
-                if open_media && crate::media::supported(&item) { self.open(&item); }
-                return;
-            }
-        }
+        if name.as_bytes().starts_with(b".") { self.v.hidden = true; }
+        self.go(&parent, how, Goal { select: vec![absolute], open: open_media, quiet: false });
     }
 
     pub fn activate(&mut self, path: P) {
@@ -339,10 +629,8 @@ impl App {
         unsafe {
             let index = gtk_tree_path_get_indices(path);
             if index.is_null() || *index < 0 { return; }
-            if let Some(&idx) = self.visible.get(*index as usize) {
-                let item = self.files[idx].clone();
-                self.open(&item);
-            }
+            let item = self.v.item(*index as usize).cloned();
+            if let Some(item) = item { self.open(&item); }
         }
     }
 
@@ -359,7 +647,7 @@ impl App {
             }
             return;
         }
-        if in_trash(&self.cwd) && !crate::media::supported(item) { self.properties(item); return; }
+        if in_trash(&self.v.cwd) && !crate::media::supported(item) { self.properties(item); return; }
         if let Err(err) = disk::unchanged(item) { self.error("Unable to open", &err); return; }
         if item.dir { self.browse(&item.path, OPEN); }
         else if crate::media::supported(item) { self.preview(item); }
@@ -369,67 +657,62 @@ impl App {
 
 impl App {
     pub fn change_search(&mut self) {
-        self.search.cancel();
-        if self.search.deep {
-            let folder = self.cwd.as_path();
-            let hidden = self.hidden;
-            self.files.retain(|i| i.path.parent() == Some(folder) && (hidden || !i.name.starts_with('.')));
-        }
+        self.v.search.cancel();
+        if self.v.search.deep { self.drop_hits(); }
         let now = unsafe { g_get_monotonic_time() };
-        if self.search.deep && !self.filter.is_empty() { self.search.due = now + 90000; }
-        if self.files.len() > 1600 { self.search.render_at = now + 35000; }
+        if self.v.search.deep && !self.v.filter.is_empty() { self.v.search.due = now + 90000; }
+        if self.v.files.len() > 1600 { self.v.search.render_at = now + 35000; }
         else { self.render(&[]); }
     }
 
     pub fn poll_search(&mut self) {
-        if self.search.render_at == 0 && self.search.due == 0 && self.search.job.is_none() { return; }
-        if self.drag.active() || self.job.is_some() { return; }
+        if self.v.search.render_at == 0 && self.v.search.due == 0 && self.v.search.job.is_none() { return; }
+        if self.drag.active() || self.v.sorting.is_some() { return; }
         let now = unsafe { g_get_monotonic_time() };
-        if self.search.render_at != 0 && now >= self.search.render_at {
-            self.search.render_at = 0;
+        if self.v.search.render_at != 0 && now >= self.v.search.render_at {
+            self.v.search.render_at = 0;
             self.render(&[]);
         }
-        if self.search.due != 0 && now >= self.search.due {
-            self.search.due = 0;
-            self.search.job = Some(crate::search::start(self.cwd.clone(), self.filter.clone(), self.hidden));
+        if self.v.search.due != 0 && now >= self.v.search.due {
+            self.v.search.due = 0;
+            self.v.search.job = Some(crate::search::start(self.v.cwd.clone(), self.v.filter.clone(), self.v.hidden));
             self.notify("Searching subfolders…");
         }
-        let Some(job) = self.search.job.clone() else { return; };
+        let Some(job) = self.v.search.job.clone() else { return; };
         let mut result = job.lock();
         let seen = result.seen;
         let done = result.finished;
         let limit = result.limited;
         let skipped = result.skipped;
         let elapsed = result.elapsed;
-        let mut batch = std::mem::take(&mut result.found);
+        let batch = std::mem::take(&mut result.found);
         drop(result);
-        if done { self.search.job = None; }
+        if done { self.v.search.job = None; }
         if !batch.is_empty() || done {
-            let paths = self.paths();
-            self.files.append(&mut batch);
-            disk::sort(&mut self.files, self.sort, self.descending);
-            self.render(&paths);
+            let order = self.v.order();
+            let mut hits: loader::Entries = batch.into_iter().map(|item| Arc::new(item)).collect();
+            disk::sort_shared(&mut hits, order.field, order.reverse);
+            self.reflow(move |app| loader::merge(&mut app.v.files, hits, order));
         }
         if done {
-            let mut line = format!("{} {}   ·   {} checked   ·   {} ms", self.visible.len(), if self.visible.len() == 1 { "hit" } else { "hits" }, seen, (elapsed / 1000).max(1));
+            let mut line = format!("{} {}   ·   {} checked   ·   {} ms", self.v.visible.len(), if self.v.visible.len() == 1 { "hit" } else { "hits" }, seen, (elapsed / 1000).max(1));
             if limit { line.push_str("   ·   Refine search for more"); }
             if skipped > 0 { line.push_str(&format!("   ·   {} skipped", skipped)); }
             self.activity.record(line.clone());
             self.notify(&line);
-        } else if seen != self.search.scanned {
-            self.search.scanned = seen;
+        } else if seen != self.v.search.scanned {
+            self.v.search.scanned = seen;
             self.notify(&format!("Searching…   ·   {} checked", seen));
         }
     }
 
     pub fn reveal(&mut self) {
         let items = self.chosen();
-        if items.len() != 1 || special(&self.cwd) { return; }
+        if items.len() != 1 || special(&self.v.cwd) { return; }
         let path = &items[0].path;
         if let Some(parent) = path.parent() {
-            if disk::basename(path).starts_with('.') { self.hidden = true; }
-            self.browse(parent, OPEN);
-            if self.cwd == parent { self.render(&[path.clone()]); self.focus(); }
+            if disk::basename(path).starts_with('.') { self.v.hidden = true; }
+            self.go(parent, OPEN, Goal::select(vec![path.clone()]));
         }
     }
 }

@@ -12,7 +12,11 @@ mod storage;
 mod ffi;
 mod theme;
 mod ui;
+mod loader;
 mod browser;
+mod view;
+mod tabs;
+mod columns;
 mod clipboard;
 mod actions;
 mod dialogs;
@@ -25,7 +29,6 @@ mod complete;
 mod settings;
 mod activity;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use disk::{Item, Operation, Job, text, z};
@@ -40,33 +43,30 @@ struct App {
     devices: devices::Devices,
     details_panel: metadata::Panel,
     viewer: Option<media::Viewer>,
-    thumbs: thumbnails::Thumbnails,
-    zoom: zoom::Zoom,
     drag: drag::Drag,
     choices: complete::Choices,
     connection: Option<network::Connection>,
-    scan: Option<network::Scan>,
-    search: search::Search,
+    icons: *mut thumbnails::Icons,
     data: P,
     home: PathBuf,
-    cwd: PathBuf,
-    past: Vec<PathBuf>,
-    future: Vec<PathBuf>,
-    files: Vec<Item>,
-    visible: Vec<usize>,
-    icons: HashMap<String, P>,
-    filter: String,
-    grid: bool,
+    // The active pane, the other ones and the tabs that arrange them.
+    v: Box<view::View>,
+    rest: Vec<Box<view::View>>,
+    tabs: Vec<tabs::Tab>,
+    tab: usize,
+    closed: Vec<tabs::Closed>,
+    background: bool,
+    next_id: usize,
+    session_dirty: bool,
+    owns_session: bool,
+    column_drag: Option<[settings::Column; 4]>,
+    closing: Vec<(bool, usize)>,
     delete_held: bool,
-    hidden: bool,
-    sort: i32,
-    descending: bool,
     clip: Vec<Item>,
     cut: bool,
     job: Option<Job>,
     operation: Operation,
     notice_until: i64,
-    last_change: (i64, i64),
     ticks: usize,
 }
 
@@ -91,13 +91,17 @@ fn dispatch<F: FnOnce(&mut App) -> i32 + Drop>(data: P, callback: F) -> i32 {
 
 extern "C" fn clicked(w: P, data: P) {
     let id = unsafe { g_object_get_data(w, c"rattle-command".as_ptr()) as usize };
-    dispatch(data, |app| { app.action(id); 0 });
+    dispatch(data, |app| {
+        app.touch(w);
+        if id == CLOSE_PANE { app.closing.push((false, app.v.id)); } else { app.action(id); }
+        0
+    });
 }
-extern "C" fn row_open(_w: P, path: P, _col: P, data: P) {
-    dispatch(data, |app| { app.activate(path); 0 });
+extern "C" fn row_open(w: P, path: P, _col: P, data: P) {
+    dispatch(data, |app| { app.touch(w); app.activate(path); 0 });
 }
-extern "C" fn tile_open(_w: P, path: P, data: P) {
-    dispatch(data, |app| { app.activate(path); 0 });
+extern "C" fn tile_open(w: P, path: P, data: P) {
+    dispatch(data, |app| { app.touch(w); app.activate(path); 0 });
 }
 extern "C" fn mouse(w: P, e: P, data: P) -> i32 {
     dispatch(data, |app| app.mouse(w, e))
@@ -118,7 +122,7 @@ extern "C" fn delete_release(_w: P, e: P, data: P) -> i32 {
     0
 }
 extern "C" fn previews(data: P) -> i32 {
-    dispatch(data, |app| { app.drag_scroll(); app.poll_search(); app.restore_anchor(); app.thumbnails(); 1 });
+    dispatch(data, |app| { app.close_requested(); app.drag_scroll(); app.poll_loads(false); app.warm_icons(); app.each_view(|app| { app.poll_search(); app.restore_anchor(); app.thumbnails(); }); 1 });
     1
 }
 extern "C" fn tick(data: P) -> i32 {
@@ -146,21 +150,29 @@ fn main() -> u8 {
         }
         let mut bridge = Box::new(Bridge { busy: true, app: None });
         let data = ptr::from_mut(&mut *bridge) as P;
-        let mut thumbs = thumbnails::Thumbnails::new();
-        let art = ptr::from_mut(&mut *thumbs.cells) as P;
         let settings = settings::Settings::load();
-        let widgets = build(data, &home, art, &settings);
+        let widgets = build(data, &home, &settings);
         let win = widgets.win;
+        let icons = thumbnails::Icons::new();
+        let first = view::create(1, data, &home, &settings, icons);
+        first.apply_columns(&settings.columns);
+        let outer = first.w.outer;
+        let explicit = std::env::args_os().nth(1).is_some();
         let mut app = App {
-            ui: widgets, settings, devices: devices::Devices::new(), details_panel: metadata::Panel::new(), activity: activity::Activity::new(), viewer: None, thumbs, zoom: zoom::Zoom::new(), drag: drag::Drag::new(), choices: complete::Choices::new(), connection: None, scan: None, search: search::Search::new(), data, home: home.clone(), cwd: home, past: Vec::new(), future: Vec::new(),
-            files: Vec::new(), visible: Vec::new(), icons: HashMap::new(), filter: String::new(),
-            grid: settings.grid, delete_held: false, hidden: false, sort: 0, descending: false, clip: Vec::new(), cut: false,
-            job: None, operation: Operation::Copy, notice_until: 0, last_change: (0, 0), ticks: 0,
+            ui: widgets, settings, devices: devices::Devices::new(), details_panel: metadata::Panel::new(), activity: activity::Activity::new(),
+            viewer: None, drag: drag::Drag::new(), choices: complete::Choices::new(), connection: None, icons, data, home,
+            v: first, rest: Vec::new(), tabs: Vec::new(), tab: 0, closed: Vec::new(), background: false, next_id: 1,
+            session_dirty: false, owns_session: !explicit, column_drag: None, closing: Vec::new(),
+            delete_held: false, clip: Vec::new(), cut: false,
+            job: None, operation: Operation::Copy, notice_until: 0, ticks: 0,
         };
+        app.add_page(1, outer, 0);
         gtk_widget_show_all(win);
         app.update_devices();
-        if path.is_file() { app.locate(&path, 0, true); }
-        else { app.browse(&path, 0); }
+        if explicit || !app.restore_session() {
+            if path.is_file() { app.locate(&path, 0, true); }
+            else { app.browse(&path, 0); }
+        }
         bridge.app = Some(app);
         bridge.busy = false;
         let timer = g_timeout_add(150, tick, data);
@@ -174,8 +186,8 @@ fn main() -> u8 {
         if let Some(mut app) = bridge.app.take() {
             app.devices.cancel();
             g_object_unref(app.devices.monitor);
-            app.thumbs.shutdown();
-            for (_, pix) in app.icons { if !pix.is_null() { g_object_unref(pix); } }
+            app.each_view(|app| app.v.thumbs.shutdown());
+            (*app.icons).clear();
         }
         0
     }

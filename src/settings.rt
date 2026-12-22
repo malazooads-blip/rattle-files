@@ -6,6 +6,33 @@ use std::ffi::{CStr, OsStr};
 use std::path::PathBuf;
 use std::fs;
 
+// One column of the file table, listed in display order. Zero keeps the
+// automatic width. The Name column (0) always stays visible.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Column { pub id: usize, pub width: i32, pub shown: bool }
+
+pub const COLUMNS: [Column; 4] = [
+    Column { id: 0, width: 0, shown: true }, Column { id: 1, width: 0, shown: true },
+    Column { id: 2, width: 0, shown: true }, Column { id: 3, width: 0, shown: true },
+];
+
+fn parse_columns(raw: &str) -> Option<[Column; 4]> {
+    let mut result = COLUMNS;
+    let mut seen = [false; 4];
+    let mut count = 0;
+    for part in raw.split(',') {
+        let mut fields = part.split(':');
+        let id = fields.next()?.parse::<usize>().ok()?;
+        let width = fields.next()?.parse::<i32>().ok()?;
+        let shown = fields.next()? == "1";
+        if id > 3 || count > 3 || seen[id] || width < 0 || width > 4000 { return None; }
+        seen[id] = true;
+        result[count] = Column { id, width, shown: shown || id == 0 };
+        count += 1;
+    }
+    if count == 4 { Some(result) } else { None }
+}
+
 #[derive(Clone, Copy)]
 pub struct Settings {
     pub scheme: i32,
@@ -15,6 +42,8 @@ pub struct Settings {
     pub previews: bool,
     pub sidebar: bool,
     pub insights: bool,
+    pub session: bool,
+    pub columns: [Column; 4],
 }
 
 pub fn config_dir() -> PathBuf {
@@ -26,7 +55,7 @@ pub fn config_dir() -> PathBuf {
 
 impl Settings {
     pub fn defaults() -> Self {
-        Self { scheme: 0, accent: 0, density: 1, grid: false, previews: true, sidebar: true, insights: true }
+        Self { scheme: 0, accent: 0, density: 1, grid: false, previews: true, sidebar: true, insights: true, session: false, columns: COLUMNS }
     }
 
     pub fn load() -> Self {
@@ -34,6 +63,10 @@ impl Settings {
         if let Ok(data) = fs::read_to_string(config_dir().join("appearance.conf")) {
             for line in data.lines() {
                 if let Some((key, raw)) = line.split_once('=') {
+                    if key == "columns" {
+                        if let Some(columns) = parse_columns(raw) { s.columns = columns; }
+                        continue;
+                    }
                     let Ok(value) = raw.parse::<i32>() else { continue; };
                     match key {
                         "theme" if value >= 0 && value <= 2 => s.scheme = value,
@@ -43,6 +76,7 @@ impl Settings {
                         "previews" => s.previews = value == 1,
                         "sidebar" => s.sidebar = value == 1,
                         "insights" => s.insights = value == 1,
+                        "session" => s.session = value == 1,
                         _ => (),
                     }
                 }
@@ -52,8 +86,10 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let text = format!("theme={}\naccent={}\ndensity={}\ngrid={}\npreviews={}\nsidebar={}\ninsights={}\n",
-            self.scheme, self.accent, self.density, self.grid as i32, self.previews as i32, self.sidebar as i32, self.insights as i32);
+        let columns: Vec<String> = self.columns.iter().map(|c| format!("{}:{}:{}", c.id, c.width, c.shown as i32)).collect();
+        let text = format!("theme={}\naccent={}\ndensity={}\ngrid={}\npreviews={}\nsidebar={}\ninsights={}\nsession={}\ncolumns={}\n",
+            self.scheme, self.accent, self.density, self.grid as i32, self.previews as i32, self.sidebar as i32, self.insights as i32,
+            self.session as i32, columns.join(","));
         let dir = config_dir();
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = disk::path_z(&dir.join("appearance.conf"));
@@ -65,7 +101,7 @@ impl Settings {
     }
 }
 
-unsafe fn option(pane: P, caption: &str, values: &[&str], chosen: i32) -> P {
+pub unsafe fn option(pane: P, caption: &str, values: &[&str], chosen: i32) -> P {
     unsafe {
         let row = gtk_box_new(0, 12);
         pack(row, label(caption, ""), true);
@@ -79,7 +115,7 @@ unsafe fn option(pane: P, caption: &str, values: &[&str], chosen: i32) -> P {
     }
 }
 
-unsafe fn check(pane: P, caption: &str, checked: bool) -> P {
+pub unsafe fn check(pane: P, caption: &str, checked: bool) -> P {
     unsafe {
         let w = gtk_check_button_new_with_label(disk::z(caption).as_ptr());
         gtk_toggle_button_set_active(w, checked as i32);
@@ -101,6 +137,7 @@ impl App {
             let previews = check(pane, "Show photo and video previews", s.previews);
             let sidebar = check(pane, "Show sidebar", s.sidebar);
             let insights = check(pane, "Show insights and transfer speeds", s.insights);
+            let session = check(pane, "Reopen tabs from the last session", s.session);
             gtk_dialog_add_button(dialog, c"Reset".as_ptr(), 1);
             crate::dialogs::buttons(dialog, "Apply", false);
             gtk_widget_show_all(dialog);
@@ -111,15 +148,21 @@ impl App {
                     density: gtk_combo_box_get_active(density), grid: gtk_combo_box_get_active(layout) == 1,
                     previews: gtk_toggle_button_get_active(previews) != 0, sidebar: gtk_toggle_button_get_active(sidebar) != 0,
                     insights: gtk_toggle_button_get_active(insights) != 0,
+                    session: gtk_toggle_button_get_active(session) != 0, columns: s.columns,
                 };
             } else if result == 1 { self.settings = Settings::defaults(); }
             gtk_widget_destroy(dialog);
             if result == -5 || result == 1 {
-                if self.settings.grid != s.grid { self.grid = self.settings.grid; }
-                let paths = self.paths();
+                if self.settings.grid != s.grid { self.v.grid = self.settings.grid; }
                 theme::restyle(self.ui.css, self.ui.dark, &self.settings);
-                self.render(&paths);
+                self.each_view(|app| {
+                    let paths = app.paths();
+                    app.v.apply_columns(&app.settings.columns);
+                    app.v.fresh = true;
+                    app.render(&paths);
+                });
                 self.persist();
+                self.save_session();
             }
         }
     }

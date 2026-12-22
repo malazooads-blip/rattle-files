@@ -8,10 +8,12 @@ impl App {
             self.media_action(id);
             return;
         }
-        let bin = in_trash(&self.cwd);
-        if special(&self.cwd) && matches!(id, CUT | PASTE | RENAME | NEW_FOLDER | NEW_FILE | UP) { return; }
-        if (bin || in_network(&self.cwd)) && id == COPY { return; }
-        if !bin && special(&self.cwd) && matches!(id, TRASH | PURGE) { return; }
+        if id >= tabs::SELECT_ID { if let Some(i) = self.tab_index(id - tabs::SELECT_ID) { self.select_tab(i); } return; }
+        if id >= tabs::CLOSE_ID { self.closing.push((true, id - tabs::CLOSE_ID)); return; }
+        let bin = in_trash(&self.v.cwd);
+        if special(&self.v.cwd) && matches!(id, CUT | PASTE | RENAME | NEW_FOLDER | NEW_FILE | UP) { return; }
+        if (bin || in_network(&self.v.cwd)) && id == COPY { return; }
+        if !bin && special(&self.v.cwd) && matches!(id, TRASH | PURGE) { return; }
         if (self.job.is_some() || self.connection.is_some() || self.devices.busy()) && matches!(id, CUT | PASTE | RENAME | TRASH | NEW_FOLDER | NEW_FILE | RESTORE | PURGE | EMPTY_TRASH | CONNECT) {
             self.notify("Wait for the current operation to finish.");
             return;
@@ -22,12 +24,24 @@ impl App {
             20000..=49999 => self.edit_places(id),
             50000..=50999 => self.open_device(id - 50000),
             51000..=51006 => self.manage_device(id),
+            52000..=52003 => self.change_column(id - COLUMN),
+            NEW_TAB => { let home = self.home.clone(); self.new_tab(&home, 0, None, true); }
+            CLOSE_TAB => self.close_tab(self.tab),
+            REOPEN_TAB => self.reopen_tab(),
+            DUPLICATE_TAB => self.duplicate_tab(),
+            SPLIT => self.toggle_split(),
+            OTHER_PANE => self.swap_pane(),
+            COPY_PANE | MOVE_PANE => self.to_other_pane(id == MOVE_PANE),
+            COLUMN_MENU => self.column_menu(nil()),
+            OPEN_TAB => {
+                for item in self.chosen() { if item.dir { self.open_in_tab(&item.path); } }
+            }
             APPEARANCE => self.appearance(),
             REVEAL => self.reveal(),
             MOVE_TO | COPY_TO => self.send_to(id == MOVE_TO),
-            RECURSIVE if !special(&self.cwd) => {
-                if self.search.deep { self.search.cancel(); self.search.deep = false; self.editing(FIND); self.refresh(&[]); return; }
-                self.search.deep = !self.search.deep;
+            RECURSIVE if !special(&self.v.cwd) => {
+                if self.v.search.deep { self.v.search.cancel(); self.v.search.deep = false; self.editing(FIND); self.refresh(&[]); return; }
+                self.v.search.deep = !self.v.search.deep;
                 self.editing(FIND);
                 self.change_search();
             }
@@ -41,8 +55,8 @@ impl App {
             LARGEST => self.largest(),
             SMALLER | LARGER | NORMAL => self.resize_icons(id),
             BACK | FORWARD | UP => {
-                let path = if id == UP { self.cwd.parent().map(|p| p.to_path_buf()) }
-                    else if id == BACK { self.past.last().cloned() } else { self.future.last().cloned() };
+                let path = if id == UP { self.v.cwd.parent().map(|p| p.to_path_buf()) }
+                    else if id == BACK { self.v.past.last().cloned() } else { self.v.future.last().cloned() };
                 if let Some(dir) = path { self.browse(&dir, id); }
             }
             REFRESH => {
@@ -50,7 +64,7 @@ impl App {
                 self.refresh(&paths);
             }
             LOCATION => {
-                if self.search.deep || !self.filter.is_empty() { self.clear_search(); self.render(&[]); }
+                if self.v.search.deep || !self.v.filter.is_empty() { self.clear_search(); self.render(&[]); }
                 self.choices.parent = None;
                 self.editing(LOCATION);
             }
@@ -73,28 +87,29 @@ impl App {
                 if unsafe { gtk_widget_get_visible(self.ui.lookup) } != 0 {
                     self.clear_search();
                     self.render(&[]);
-                } else { self.search.deep = !special(&self.cwd); self.editing(FIND); self.change_search(); }
+                } else { self.v.search.deep = !special(&self.v.cwd); self.editing(FIND); self.change_search(); }
             }
             FILTER => {
                 let input = unsafe { text(gtk_entry_get_text(self.ui.lookup)) }.to_lowercase();
-                if input != self.filter {
-                    self.filter = input;
+                if input != self.v.filter {
+                    self.v.filter = input;
                     self.change_search();
                 }
             }
             LIST | GRID => {
-                if self.grid != (id == GRID) {
+                if self.v.grid != (id == GRID) {
                     let paths = self.paths();
-                    self.grid = id == GRID;
+                    self.v.grid = id == GRID;
+                    self.v.fresh = true;
                     self.render(&paths);
                     self.focus();
                 }
             }
             HIDDEN => {
-                self.hidden = !self.hidden;
+                self.v.hidden = !self.v.hidden;
                 let paths = self.paths();
                 self.refresh(&paths);
-                self.notify(if self.hidden { "Hidden files shown" } else { "Hidden files hidden" });
+                self.notify(if self.v.hidden { "Hidden files shown" } else { "Hidden files hidden" });
             }
             NEW_FOLDER | NEW_FILE => self.name_dialog(id, &[]),
             RENAME => { let items = self.chosen(); self.name_dialog(id, &items); }
@@ -118,7 +133,7 @@ impl App {
                 self.start_job(self.clip.clone(), op);
             }
             ZIP_KEEP | ZIP_TRASH | CONVERT => {
-                if self.job.is_some() || self.connection.is_some() || special(&self.cwd) { return; }
+                if self.job.is_some() || self.connection.is_some() || special(&self.v.cwd) { return; }
                 let items = self.chosen();
                 if items.len() != 1 || items[0].dir || items[0].link || !items[0].valid { return; }
                 if id == CONVERT {
@@ -130,7 +145,7 @@ impl App {
                 }
             }
             EXTRACT | INSTALL | RPM => {
-                if self.job.is_some() || self.connection.is_some() || special(&self.cwd) { return; }
+                if self.job.is_some() || self.connection.is_some() || special(&self.v.cwd) { return; }
                 let items = self.chosen();
                 if items.len() != 1 || items[0].link || items[0].dir { return; }
                 let item = &items[0];
@@ -147,8 +162,8 @@ impl App {
                 self.start_job(items, Operation::Restore);
             }
             PURGE | EMPTY_TRASH | TRASH if bin => {
-                if id == EMPTY_TRASH && !self.filter.is_empty() { return; }
-                let items = if id == EMPTY_TRASH { self.files.clone() } else { self.chosen() };
+                if id == EMPTY_TRASH && !self.v.filter.is_empty() { return; }
+                let items = if id == EMPTY_TRASH { self.v.files.iter().map(|i| (**i).clone()).collect() } else { self.chosen() };
                 if !items.is_empty() && self.confirm_purge(&items, id == EMPTY_TRASH) {
                     self.start_job(items, Operation::Purge);
                 }
@@ -170,17 +185,17 @@ impl App {
             INFO => {
                 let items = self.chosen();
                 if items.len() == 1 { self.properties(&items[0]); }
-                else if items.is_empty() && !special(&self.cwd) { self.properties(&disk::inspect(self.cwd.clone())); }
+                else if items.is_empty() && !special(&self.v.cwd) { self.properties(&disk::inspect(self.v.cwd.clone())); }
             }
             ALL => unsafe {
-                if self.grid { gtk_icon_view_select_all(self.ui.tiles); }
-                else { gtk_tree_selection_select_all(self.ui.selection); }
+                if self.v.grid { gtk_icon_view_select_all(self.v.w.tiles); }
+                else { gtk_tree_selection_select_all(self.v.w.selection); }
                 self.status();
             }
             COPY_PATH => {
                 let items = self.chosen();
                 let lines: Vec<String> = items.iter().map(|i| display(i.original.as_ref().unwrap_or(&i.path))).collect();
-                let message = if lines.is_empty() { display(&self.cwd) } else { lines.join("\n") };
+                let message = if lines.is_empty() { display(&self.v.cwd) } else { lines.join("\n") };
                 self.copy_text(&message);
                 self.notify("Path copied to the clipboard");
             }
@@ -189,7 +204,8 @@ impl App {
                     self.notify("Use the system authorization dialog to cancel.");
                     return;
                 }
-                if self.connection.is_some() || self.scan.is_some() { self.stop_connecting(); }
+                if self.connection.is_some() || self.v.scan.is_some() { self.stop_connecting(); }
+                else if self.v.load.is_some() { self.stop_loading(); self.show_place(); self.render(&[]); self.notify("Loading stopped"); }
                 else if let Some(job) = &self.job {
                     let mut state = job.lock();
                     state.cancel = true;
@@ -202,7 +218,7 @@ impl App {
             _ => {
                 if id >= CRUMB {
                     if let Some(path) = self.ui.trail.get(id - CRUMB).cloned() {
-                        if path == self.cwd { self.action(LOCATION); }
+                        if path == self.v.cwd { self.action(LOCATION); }
                         else { self.browse(&path, id); }
                     }
                 } else if id >= PLACE {
@@ -214,19 +230,27 @@ impl App {
                         } else { self.browse(&path, id); }
                     }
                 } else if id >= SORT && id < SORT + 4 {
-                    let selected = self.paths();
                     let field = (id - SORT) as i32;
-                    self.descending = if field == self.sort { !self.descending } else { field == 3 };
-                    self.sort = field;
-                    disk::sort(&mut self.files, field, self.descending);
-                    self.render(&selected);
+                    self.v.descending = if field == self.v.sort { !self.v.descending } else { field == 3 };
+                    self.v.sort = field;
+                    self.reorder();
                 }
             }
         }
     }
 
     fn start_job(&mut self, items: Vec<Item>, op: Operation) {
-        self.start_transfer(items, self.cwd.clone(), op);
+        self.start_transfer(items, self.v.cwd.clone(), op);
+    }
+
+    // Move within one filesystem, otherwise copy, exactly like the pickers.
+    pub fn transfer_into(&mut self, items: Vec<Item>, folder: PathBuf, moving: bool) {
+        let Ok(path) = std::fs::canonicalize(&folder) else { self.notify("Folder unavailable"); return; };
+        if !path.is_dir() || trash::contains(&path) || items.iter().any(|i| i.dir && !i.link && path.starts_with(&i.path)) {
+            self.notify("Choose another destination folder.");
+            return;
+        }
+        self.start_transfer(items, path, if moving { Operation::Move } else { Operation::Copy });
     }
 
     pub fn start_transfer(&mut self, items: Vec<Item>, destination: PathBuf, op: Operation) {
@@ -242,6 +266,8 @@ impl App {
     pub fn tick(&mut self) {
         self.ticks += 1;
         if self.ticks % 8 == 0 { self.update_devices(); }
+        if self.ticks % 2 == 0 { self.watch_columns(); }
+        if self.ticks % 20 == 0 && self.session_dirty { self.save_session(); }
         self.update_details_panel();
         self.check_device_mount();
         self.check_device_work();
@@ -294,7 +320,7 @@ impl App {
             if self.operation == Operation::Trash { self.clip.retain(|i| network::remote(&i.path) || disk::unchanged(i).is_ok()); }
             if matches!(self.operation, Operation::Move | Operation::Trash) && self.owns_clipboard() { self.publish(); }
             self.job = None;
-            let here = state.written.iter().any(|p| p.parent() == Some(self.cwd.as_path()));
+            let here = state.written.iter().any(|p| p.parent() == Some(self.v.cwd.as_path()));
             if here { self.clear_search(); }
             if here || matches!(self.operation, Operation::Move | Operation::Trash | Operation::Restore | Operation::Purge | Operation::Delete) { self.refresh(&state.written); }
             else { self.status(); }
@@ -310,11 +336,17 @@ impl App {
                 unsafe { set_label(self.ui.notice, ""); }
                 self.notice_until = 0;
             }
-            if self.ticks % 8 == 0 && !self.drag.active() && stamp(&self.cwd) != self.last_change {
-                let selected = self.paths();
-                self.refresh(&selected);
-            }
+            if self.ticks % 8 == 0 && !self.drag.active() { self.each_view(|app| app.follow_changes()); }
         }
+    }
+
+    // Reread a pane on screen after its folder changed. Hidden tabs catch up
+    // when they are shown.
+    fn follow_changes(&mut self) {
+        if self.v.load.is_some() || self.v.sorting.is_some() || unsafe { gtk_widget_get_mapped(self.v.w.outer) } == 0 { return; }
+        if self.v.last_change == (0, 0) || stamp(&self.v.cwd) == self.v.last_change { return; }
+        let selected = self.paths();
+        self.refresh_to(browser::Goal::keep(selected));
     }
 
     pub fn quit(&mut self) {
@@ -324,7 +356,8 @@ impl App {
             return;
         }
         self.stop_connecting();
-        self.search.cancel();
+        self.save_session();
+        self.each_view(|app| app.stop_view());
         self.details_panel.clear();
         unsafe { gtk_main_quit(); }
     }
@@ -333,21 +366,21 @@ impl App {
         unsafe {
             let menu = gtk_menu_new();
             gtk_menu_attach_to_widget(menu, self.ui.win, nil());
-            let n = self.ui.selected(self.grid).len();
+            let n = self.v.selected().len();
             let mut actions = Vec::new();
-            if in_trash(&self.cwd) {
+            if in_trash(&self.v.cwd) {
                 if n > 0 {
                     actions.push((RESTORE, "Restore"));
                     if n == 1 { actions.push((INFO, "Properties")); }
                     actions.push((COPY_PATH, "Copy original path"));
                     actions.push((PURGE, "Delete forever…"));
-                } else if !self.files.is_empty() && self.filter.is_empty() {
+                } else if !self.v.files.is_empty() && self.v.filter.is_empty() {
                     actions.push((EMPTY_TRASH, "Empty Trash…"));
                 }
-            } else if network::remote(&self.cwd) {
+            } else if network::remote(&self.v.cwd) {
                 if n == 1 { actions.push((OPEN, "Open")); }
                 if n > 0 { actions.push((COPY, "Copy files")); actions.push((COPY_PATH, "Copy address")); }
-            } else if in_network(&self.cwd) {
+            } else if in_network(&self.v.cwd) {
                 if n == 1 { actions.push((OPEN, "Open share")); }
                 actions.push((CONNECT, "Connect to server…"));
             } else {
@@ -360,7 +393,7 @@ impl App {
                                 actions.push((ZIP_KEEP, "Extract ZIP to folder"));
                                 actions.push((ZIP_TRASH, "Extract ZIP and move archive to Trash"));
                                 actions.push((0, ""));
-                            } else if item.valid && !item.link && !crate::file_tools::formats(&item.kind).is_empty() {
+                            } else if item.valid && !item.link && !crate::file_tools::formats(item.kind).is_empty() {
                                 actions.push((CONVERT, "Convert format…"));
                                 actions.push((0, ""));
                             } else if item.kind == "AppImage" && !item.link {
@@ -373,10 +406,15 @@ impl App {
                             }
                         }
                     }
+                    if self.chosen().iter().any(|i| i.dir) { actions.push((OPEN_TAB, "Open in new tab")); }
                     actions.push((PIN, "Pin to Places"));
-                    if self.search.deep && n == 1 { actions.push((REVEAL, "Show in folder")); }
+                    if self.v.search.deep && n == 1 { actions.push((REVEAL, "Show in folder")); }
                     actions.push((MOVE_TO, "Move to folder…"));
                     actions.push((COPY_TO, "Copy to folder…"));
+                    if self.other_pane().is_some() {
+                        actions.push((MOVE_PANE, "Move to other pane"));
+                        actions.push((COPY_PANE, "Copy to other pane"));
+                    }
                     actions.push((CUT, "Cut"));
                     actions.push((COPY, "Copy"));
                     actions.push((COPY_PATH, "Copy path"));
@@ -392,11 +430,17 @@ impl App {
             }
             actions.push((ALL, "Select all"));
             actions.push((0, ""));
-            if !special(&self.cwd) { actions.push((HIDDEN, if self.hidden { "Hide hidden files" } else { "Show hidden files" })); }
+            if !special(&self.v.cwd) { actions.push((HIDDEN, if self.v.hidden { "Hide hidden files" } else { "Show hidden files" })); }
             if !context || n == 0 {
                 actions.push((LOCATION, "Go to location…"));
                 actions.push((REFRESH, "Refresh"));
-                if n == 0 && !special(&self.cwd) { actions.push((INFO, "Folder properties")); }
+                if n == 0 && !special(&self.v.cwd) { actions.push((INFO, "Folder properties")); }
+                actions.push((0, ""));
+                actions.push((NEW_TAB, "New tab"));
+                actions.push((DUPLICATE_TAB, "Duplicate tab"));
+                if !self.closed.is_empty() { actions.push((REOPEN_TAB, "Reopen closed tab")); }
+                actions.push((SPLIT, if self.other_pane().is_some() { "Close other pane" } else { "Split view" }));
+                if !self.v.grid { actions.push((COLUMN_MENU, "Columns…")); }
                 actions.push((0, ""));
                 actions.push((RESET_PLACES, "Restore default places"));
                 actions.push((APPEARANCE, "Appearance…"));
@@ -426,24 +470,33 @@ impl App {
                 self.action(if key == 8 { BACK } else { FORWARD });
                 return 1;
             }
-            if key != 3 && key != 1 { return 0; }
+            self.touch(w);
+            if key != 3 && key != 1 && key != 2 { return 0; }
             let (mut x, mut y) = (0.0, 0.0);
             gdk_event_get_coords(e, &mut x, &mut y);
             let mut path = nil();
-            if w == self.ui.tiles { path = gtk_icon_view_get_path_at_pos(w, x as i32, y as i32); }
+            if w == self.v.w.tiles { path = gtk_icon_view_get_path_at_pos(w, x as i32, y as i32); }
             else { gtk_tree_view_get_path_at_pos(w, x as i32, y as i32, &mut path, nil(), nil(), nil()); }
+            if key == 2 {
+                if path.is_null() { return 0; }
+                let index = gtk_tree_path_get_indices(path);
+                let item = if index.is_null() || *index < 0 { None } else { self.v.item(*index as usize).cloned() };
+                gtk_tree_path_free(path);
+                if let Some(item) = item { if item.dir { self.open_in_tab(&item.path); } }
+                return 1;
+            }
             if key == 1 { self.press_file(w, e, path, x as i32, y as i32); }
             if path.is_null() {
-                self.ui.clear();
+                self.v.clear();
                 self.status();
             } else {
                 if key == 3 {
-                    let selected = if self.grid { gtk_icon_view_path_is_selected(w, path) }
-                        else { gtk_tree_selection_path_is_selected(self.ui.selection, path) };
+                    let selected = if self.v.grid { gtk_icon_view_path_is_selected(w, path) }
+                        else { gtk_tree_selection_path_is_selected(self.v.w.selection, path) };
                     if selected == 0 {
-                        self.ui.clear();
-                        if self.grid { gtk_icon_view_select_path(w, path); }
-                        else { gtk_tree_selection_select_path(self.ui.selection, path); }
+                        self.v.clear();
+                        if self.v.grid { gtk_icon_view_select_path(w, path); }
+                        else { gtk_tree_selection_select_path(self.v.w.selection, path); }
                         self.status();
                     }
                 }
@@ -480,32 +533,35 @@ impl App {
             let focus = gtk_window_get_focus(self.ui.win);
             let entry = focus == self.ui.location || focus == self.ui.lookup;
             if code == 0xff1b {
-                if self.connection.is_some() || self.scan.is_some() { self.stop_connecting(); return 1; }
+                if self.connection.is_some() || self.v.scan.is_some() { self.stop_connecting(); return 1; }
                 if gtk_widget_get_visible(self.ui.crumbs) == 0 {
                     self.clear_search();
                     self.render(&[]);
-                } else if !self.ui.selected(self.grid).is_empty() {
-                    self.ui.clear(); self.status();
+                } else if !self.v.selected().is_empty() {
+                    self.v.clear(); self.status();
                 } else if self.job.is_none() { self.action(CANCEL); }
                 return 1;
             }
             if ctrl && code == 113 { self.quit(); return 1; }
+            if ctrl && (code == 0xff09 || code == 0xfe20) { self.cycle_tab(!shift && code != 0xfe20); return 1; }
+            if ctrl && !alt && code == 116 { self.action(if shift { REOPEN_TAB } else { NEW_TAB }); return 1; }
+            if ctrl && !alt && code == 119 { self.action(CLOSE_TAB); return 1; }
+            if code == 0xffc0 { self.action(if shift { OTHER_PANE } else { SPLIT }); return 1; }
             if ctrl && code == 108 { self.action(LOCATION); return 1; }
-            if ctrl && code == 102 { self.action(if shift && !special(&self.cwd) { RECURSIVE } else { FIND }); return 1; }
+            if ctrl && code == 102 { self.action(if shift && !special(&self.v.cwd) { RECURSIVE } else { FIND }); return 1; }
             if ctrl && code == 0xff0d && !entry { self.action(REVEAL); return 1; }
             if entry {
                 if code == 0xff09 && focus == self.ui.location && !shift { self.complete_path(); return 1; }
                 if code == 0xff0d && focus == self.ui.lookup {
-                    if self.search.render_at != 0 { self.search.render_at = 0; self.render(&[]); }
+                    if self.v.search.render_at != 0 { self.v.search.render_at = 0; self.render(&[]); }
                     self.focus();
-                    if ctrl && !self.visible.is_empty() && !special(&self.cwd) {
-                        self.ui.clear();
-                        self.ui.select(self.grid, 0, true);
+                    if ctrl && !self.v.visible.is_empty() && !special(&self.v.cwd) {
+                        self.v.clear();
+                        self.v.select(0, true);
                         self.reveal();
-                    } else if self.visible.len() == 1 {
-                        let item = self.files[self.visible[0]].clone();
-                        self.open(&item);
-                    } else if !self.visible.is_empty() { self.ui.select(self.grid, 0, true); self.status(); }
+                    } else if self.v.visible.len() == 1 {
+                        if let Some(item) = self.v.item(0).cloned() { self.open(&item); }
+                    } else if !self.v.visible.is_empty() { self.v.select(0, true); self.status(); }
                     return 1;
                 }
                 return 0;
@@ -549,12 +605,12 @@ impl App {
                     0xffbe => HELP,
                     0xffbf => RENAME,
                     0xffc2 => REFRESH,
-                    0xffc3 => MOVE_TO,
-                    0xffc4 => COPY_TO,
+                    0xffc3 => if shift { MOVE_PANE } else { MOVE_TO },
+                    0xffc4 => if shift { COPY_PANE } else { COPY_TO },
                     0xffc6 => SIDEBAR,
                     0xffff | 0xff9f => TRASH,
                     0x20 => INFO,
-                    0xff0d | 0xff8d => if self.ui.selected(self.grid).len() == 1 { OPEN } else { 0 },
+                    0xff0d | 0xff8d => if self.v.selected().len() == 1 { OPEN } else { 0 },
                     0xff67 => MORE,
                     47 => {
                         self.action(LOCATION);
@@ -589,12 +645,17 @@ impl App {
         self.status();
     }
 
-    pub fn stop_connecting(&mut self) {
-        if let Some(scan) = self.scan.take() {
+    pub fn stop_scan(&mut self) {
+        if let Some(scan) = self.v.scan.take() {
             unsafe { g_cancellable_cancel(scan.cancel); g_object_unref(scan.cancel); }
             self.notify("");
             self.status();
         }
+    }
+
+    pub fn stop_connecting(&mut self) {
+        self.stop_scan();
+        if self.background { return; }
         if let Some(request) = self.connection.take() {
             unsafe { g_cancellable_cancel(request.cancel); g_object_unref(request.cancel); }
             self.notify("");
@@ -602,19 +663,23 @@ impl App {
         }
     }
 
-    fn check_connection(&mut self) {
-        if let Some(scan) = &self.scan {
+    fn check_scan(&mut self) {
+        if let Some(scan) = &self.v.scan {
             let answer = scan.result.lock().take();
             if let Some(result) = answer {
                 let folder = scan.folder.clone();
                 let how = scan.how;
-                self.stop_connecting();
+                self.stop_scan();
                 match result {
                     Ok(files) => self.show_folder(folder, how, (0, 0), files),
                     Err(err) => self.error("Could not read the server folder", &err),
                 }
             }
         }
+    }
+
+    fn check_connection(&mut self) {
+        self.each_view(|app| app.check_scan());
         let Some(request) = &self.connection else { return; };
         let answer = request.reply.lock().take();
         let Some(result) = answer else { return; };

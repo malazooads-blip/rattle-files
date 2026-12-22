@@ -110,7 +110,7 @@ impl App {
             while gtk_dialog_run(dialog) == -5 {
                 let name = text(gtk_entry_get_text(entry));
                 let result = if is_rename { disk::rename(&chosen[0], &name) }
-                    else { disk::create(&self.cwd, &name, command == NEW_FOLDER) };
+                    else { disk::create(&self.v.cwd, &name, command == NEW_FOLDER) };
                 match result {
                     Err(err) => {
                         set_label(warning, &err);
@@ -119,7 +119,7 @@ impl App {
                     }
                     Ok(path) => {
                         gtk_widget_destroy(dialog);
-                        if name.starts_with('.') { self.hidden = true; }
+                        if name.starts_with('.') { self.v.hidden = true; }
                         self.clear_search();
                         self.refresh(&[path]);
                         self.activity.record(format!("{}   ·   {}", if is_rename { "Renamed" } else { "Created" }, clean(&name)));
@@ -136,7 +136,7 @@ impl App {
         unsafe {
             let (dialog, pane) = dialog(self.ui.win, "Properties");
             let row = gtk_box_new(0, 13);
-            pack(row, symbol(&item.icon, 50), false);
+            pack(row, symbol(item.icon, 50), false);
             let name = short_label(&clean(&item.name), "strong", 35);
             tip(name, &clean(&item.name));
             pack(row, name, true);
@@ -241,6 +241,13 @@ impl App {
                 ("Ctrl+0", "Reset icon size"),
                 ("F5", "Refresh"),
             ]);
+            shortcut_group(left, "TABS AND PANES", &[
+                ("Ctrl+T / W", "New / close tab"),
+                ("Ctrl+Shift+T", "Reopen closed tab"),
+                ("Ctrl+Tab", "Next tab"),
+                ("F3 / Shift+F3", "Split / switch pane"),
+                ("Shift+F6 / F7", "Move / copy to other pane"),
+            ]);
             shortcut_group(left, "WINDOW", &[
                 ("F1", "Keyboard shortcuts"),
                 ("Esc", "Clear or cancel"),
@@ -332,12 +339,12 @@ impl App {
         use std::ffi::{CStr, OsStr};
         use std::path::PathBuf;
         let items = self.chosen();
-        if items.is_empty() || self.job.is_some() || special(&self.cwd) { return; }
+        if items.is_empty() || self.job.is_some() || special(&self.v.cwd) { return; }
         unsafe {
             let (dialog, pane) = dialog(self.ui.win, if moving { "Move to folder" } else { "Copy to folder" });
             gtk_window_set_default_size(dialog, 725, 480);
             let widget = gtk_file_chooser_widget_new(2);
-            gtk_file_chooser_set_current_folder(widget, disk::path_z(&self.cwd).as_ptr());
+            gtk_file_chooser_set_current_folder(widget, disk::path_z(&self.v.cwd).as_ptr());
             pack(pane, widget, true);
             buttons(dialog, if moving { "Move here" } else { "Copy here" }, false);
             gtk_widget_show_all(dialog);
@@ -346,12 +353,7 @@ impl App {
             if raw.is_null() { return; }
             let target = PathBuf::from(OsStr::from_bytes(CStr::from_ptr(raw as S).to_bytes()));
             g_free(raw);
-            let Ok(path) = std::fs::canonicalize(&target) else { self.notify("Folder unavailable"); return; };
-            if !path.is_dir() || crate::trash::contains(&path) || items.iter().any(|i| i.dir && !i.link && path.starts_with(&i.path)) {
-                self.notify("Choose another destination folder.");
-                return;
-            }
-            self.start_transfer(items, path, if moving { crate::Operation::Move } else { crate::Operation::Copy });
+            self.transfer_into(items, target, moving);
         }
     }
 }
@@ -367,7 +369,7 @@ extern "C" fn purge_key_release(_widget: P, event: P, held: P) -> i32 {
 
 impl App {
     pub fn choose_conversion(&self, item: &Item) -> Option<crate::file_tools::Format> {
-        let formats = crate::file_tools::formats(&item.kind);
+        let formats = crate::file_tools::formats(item.kind);
         if formats.is_empty() { return None; }
         unsafe {
             let (dialog, pane) = dialog(self.ui.win, "Convert format");

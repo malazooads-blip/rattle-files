@@ -4,6 +4,8 @@ use crate::{App, Item, Operation, clipboard, disk, dispatch};
 use crate::disk::{basename, clean, z};
 use crate::ffi::*;
 use crate::ui::{nil, class, special, in_trash, CRUMB, PLACE, UP};
+use crate::tabs::SELECT_ID;
+use crate::view::owner;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -21,20 +23,27 @@ pub struct Drag {
     urls: String,
     pending: Option<(P, Item)>,
     trash_drop: Vec<Item>,
+    accepted: Option<(Vec<Item>, PathBuf, Operation)>,
     pub over: bool,
-    highlight: Option<usize>,
-    edge: Option<(i32, i32, i32, bool, u32)>,
+    highlight: Option<(usize, usize)>,
+    edge: Option<(usize, i32, i32, i32, bool, u32)>,
 }
 
 impl Drag {
     pub fn new() -> Self {
         Self {
             pressed: None, source: nil(), context: nil(), items: Vec::new(),
-            urls: String::new(), pending: None, trash_drop: Vec::new(), over: false, highlight: None, edge: None,
+            urls: String::new(), pending: None, trash_drop: Vec::new(), accepted: None, over: false, highlight: None, edge: None,
         }
     }
 
     pub fn active(&self) -> bool { !self.source.is_null() || self.over }
+
+    // The pane is being removed. Its rows can no longer be drag targets.
+    pub fn forget(&mut self, id: usize) {
+        if self.highlight.map(|h| h.0) == Some(id) { self.highlight = None; }
+        if self.edge.map(|e| e.0) == Some(id) { self.edge = None; }
+    }
 
     fn local(&self, context: P) -> bool {
         !self.source.is_null() && (self.context == context ||
@@ -76,14 +85,14 @@ impl App {
     pub fn press_file(&mut self, w: P, event: P, path: P, x: i32, y: i32) {
         self.drag.pressed = None;
         unsafe {
-            if special(&self.cwd) || path.is_null() || gdk_event_get_event_type(event) != 4 || self.job.is_some() { return; }
+            if special(&self.v.cwd) || path.is_null() || gdk_event_get_event_type(event) != 4 || self.job.is_some() { return; }
             let index = gtk_tree_path_get_indices(path);
             if index.is_null() || *index < 0 { return; }
             let row = *index as usize;
-            if row >= self.visible.len() { return; }
-            let selected = if w == self.ui.tiles { gtk_icon_view_path_is_selected(w, path) }
-                else { gtk_tree_selection_path_is_selected(self.ui.selection, path) };
-            let rows = if selected != 0 { self.ui.selected(self.grid) } else { vec![row] };
+            if self.v.item(row).is_none() { return; }
+            let selected = if w == self.v.w.tiles { gtk_icon_view_path_is_selected(w, path) }
+                else { gtk_tree_selection_path_is_selected(self.v.w.selection, path) };
+            let rows = if selected != 0 { self.v.selected() } else { vec![row] };
             self.drag.pressed = Some((row, x, y, rows));
         }
     }
@@ -100,14 +109,13 @@ impl App {
             let Some((row, _, _, rows)) = self.drag.pressed.take() else { return 0; };
             let mut items = Vec::new();
             for &i in &rows {
-                let Some(&idx) = self.visible.get(i) else { return 0; };
-                let item = &self.files[idx];
+                let Some(item) = self.v.item(i) else { return 0; };
                 if !item.valid { return 0; }
-                items.push(item.clone());
+                items.push((**item).clone());
             }
             if items.is_empty() { return 0; }
-            self.ui.clear();
-            for &i in &rows { self.ui.select(self.grid, i, false); }
+            self.v.clear();
+            for &i in &rows { self.v.select(i, false); }
             self.status();
             self.drag.urls = format!("{}\r\n", clipboard::file_urls(&items).replace("\n", "\r\n"));
             self.drag.items = items;
@@ -118,7 +126,8 @@ impl App {
             gtk_target_list_unref(list);
             if context.is_null() { self.end_drag(); return 0; }
             self.drag.context = context;
-            if let Some(&pix) = self.thumbs.cells.icons.get(row) {
+            {
+                let pix = self.v.picture(row);
                 if !pix.is_null() {
                     let width = gdk_pixbuf_get_width(pix);
                     let height = gdk_pixbuf_get_height(pix);
@@ -147,7 +156,7 @@ impl App {
 }
 
 extern "C" fn motion(w: P, event: P, data: P) -> i32 {
-    dispatch(data, |app| app.begin_drag(w, event))
+    dispatch(data, |app| { if app.drag.pressed.is_some() { app.touch(w); } app.begin_drag(w, event) })
 }
 
 extern "C" fn release(_w: P, _e: P, data: P) -> i32 {
@@ -175,32 +184,34 @@ impl App {
     // view, including its header and scroll offset, before looking up rows.
     fn drop_location(&self, widget: P, x: i32, y: i32) -> Option<(PathBuf, Option<usize>)> {
         unsafe {
-            if special(&self.cwd) && widget == self.ui.pages { return None; }
-            if widget != self.ui.pages {
+            if special(&self.v.cwd) && widget == self.v.w.pages { return None; }
+            if widget != self.v.w.pages {
                 let id = g_object_get_data(widget, c"rattle-command".as_ptr()) as usize;
-                let path = if id == UP { self.cwd.parent()?.to_path_buf() }
+                let path = if id == UP { self.v.cwd.parent()?.to_path_buf() }
+                    else if id >= SELECT_ID { self.tab_folder(id - SELECT_ID)? }
                     else if id >= CRUMB { self.ui.trail.get(id - CRUMB)?.clone() }
                     else if id >= PLACE { self.ui.places.get(id - PLACE)?.0.clone() }
                     else { return None; };
+                if special(&path) && !in_trash(&path) { return None; }
                 return Some((path, None));
             }
-            if self.visible.is_empty() { return Some((self.cwd.clone(), None)); }
-            let view = if self.grid { self.ui.tiles } else { self.ui.rows };
+            if self.v.visible.is_empty() { return Some((self.v.cwd.clone(), None)); }
+            let view = if self.v.grid { self.v.w.tiles } else { self.v.w.rows };
             let (mut dx, mut dy) = (0, 0);
             if gtk_widget_translate_coordinates(widget, view, x, y, &mut dx, &mut dy) == 0 { return None; }
             let (mut path, mut pos) = (nil(), 0);
-            if self.grid { gtk_icon_view_get_dest_item_at_pos(view, dx, dy, &mut path, &mut pos); }
+            if self.v.grid { gtk_icon_view_get_dest_item_at_pos(view, dx, dy, &mut path, &mut pos); }
             else { gtk_tree_view_get_dest_row_at_pos(view, dx, dy, &mut path, &mut pos); }
             if !path.is_null() {
                 let index = gtk_tree_path_get_indices(path);
                 let row = if index.is_null() { -1 } else { *index };
                 gtk_tree_path_free(path);
                 if row >= 0 {
-                    let item = &self.files[*self.visible.get(row as usize)?];
+                    let item = self.v.item(row as usize)?;
                     if item.dir { return Some((item.path.clone(), Some(row as usize))); }
                 }
             }
-            Some((self.cwd.clone(), None))
+            Some((self.v.cwd.clone(), None))
         }
     }
 
@@ -215,8 +226,7 @@ impl App {
             if self.drag.items.iter().any(|i| i.dir && location.starts_with(&i.path)) { return 0; }
             if ctrl { return actions & COPY; }
             if self.drag.items.iter().any(|i| i.path.parent() == Some(location)) { return 0; }
-            let dev = if let Some(i) = row {
-                let target = &self.files[self.visible[i]];
+            let dev = if let Some(target) = row.and_then(|i| self.v.item(i)) {
                 if !target.link { Some(target.identity.0) } else { std::fs::metadata(location).ok().map(|m| m.dev()) }
             } else { std::fs::metadata(location).ok().map(|m| m.dev()) };
             if actions & MOVE != 0 && self.drag.items.iter().all(|i| Some(i.identity.0) == dev) { MOVE }
@@ -226,10 +236,10 @@ impl App {
 
     fn mark_drop(&mut self, w: P, row: Option<usize>, active: bool) {
         unsafe {
-            let highlight = if active { row } else { None };
+            let highlight = if active { row.map(|r| (self.v.id, r)) } else { None };
             if self.drag.highlight != highlight {
                 self.drag.highlight = highlight;
-                gtk_widget_queue_draw(if self.grid { self.ui.tiles } else { self.ui.rows });
+                gtk_widget_queue_draw(self.v.widget());
             }
             class(w, "drop-target", active && row.is_none());
         }
@@ -237,7 +247,7 @@ impl App {
 
     fn unmark_drop(&mut self, w: P) {
         self.mark_drop(w, None, false);
-        if self.drag.over && self.job.is_none() { self.notify(""); }
+        if self.drag.over && self.job.is_none() { self.announce(""); }
         self.drag.over = false;
         self.drag.edge = None;
     }
@@ -247,10 +257,10 @@ impl App {
         let action = self.drop_action(local, actions, &folder, row);
         self.mark_drop(w, row, action != 0);
         self.drag.edge = None;
-        if w == self.ui.pages {
+        if w == self.v.w.pages {
             let bottom = unsafe { gtk_widget_get_allocated_height(w) };
-            if y > bottom - 30 { self.drag.edge = Some((1, x, y, local, actions)); }
-            else if y < (if self.grid { 30 } else { 55 }) { self.drag.edge = Some((-1, x, y, local, actions)); }
+            if y > bottom - 30 { self.drag.edge = Some((self.v.id, 1, x, y, local, actions)); }
+            else if y < (if self.v.grid { 30 } else { 55 }) { self.drag.edge = Some((self.v.id, -1, x, y, local, actions)); }
         }
         if action != 0 {
             self.drag.over = true;
@@ -258,25 +268,24 @@ impl App {
             let hint = if in_trash(&folder) { "Move to Rattle Files Trash…".to_string() }
                 else if action == MOVE { format!("Move to {}   ·   Ctrl to copy", name) }
                 else { format!("Copy to {}", name) };
-            self.notify(&hint);
+            self.announce(&hint);
         } else if self.drag.over {
             self.drag.over = false;
-            self.notify("");
+            self.announce("");
         }
         action
     }
 
     pub fn drag_scroll(&mut self) {
-        let Some((direction, x, y, local, actions)) = self.drag.edge else { return; };
-        unsafe {
-            let page = if self.grid { self.ui.tile_page } else { self.ui.row_page };
-            let scroll = gtk_scrolled_window_get_vadjustment(page);
+        let Some((id, direction, x, y, local, actions)) = self.drag.edge else { return; };
+        self.with_view(id, |app| unsafe {
+            let scroll = gtk_scrolled_window_get_vadjustment(app.v.page());
             let before = gtk_adjustment_get_value(scroll);
             gtk_adjustment_set_value(scroll, (before + (direction * 18) as f64).max(0.0));
             if before != gtk_adjustment_get_value(scroll) {
-                self.hover_drop(self.ui.pages, local, actions, x, y);
+                app.hover_drop(app.v.w.pages, local, actions, x, y);
             }
-        }
+        });
     }
 
     // Wait for the native drag grab to end before opening a modal dialog.
@@ -299,14 +308,14 @@ impl App {
             self.drag.trash_drop = self.drag.items.clone();
             return 1;
         }
-        if let Some(i) = row {
-            if disk::unchanged(&self.files[self.visible[i]]).is_err() {
-                self.notify("The destination has changed. Refresh and try again.");
+        if let Some(item) = row.and_then(|i| self.v.item(i)) {
+            if disk::unchanged(item).is_err() {
+                self.announce("The destination has changed. Refresh and try again.");
                 return 0;
             }
         }
-        let Ok(dest) = std::fs::canonicalize(&folder) else { self.notify("Folder unavailable"); return 0; };
-        let Ok(meta) = std::fs::metadata(&dest) else { self.notify("Folder unavailable"); return 0; };
+        let Ok(dest) = std::fs::canonicalize(&folder) else { self.announce("Folder unavailable"); return 0; };
+        let Ok(meta) = std::fs::metadata(&dest) else { self.announce("Folder unavailable"); return 0; };
         if !meta.is_dir() || crate::trash::contains(&dest) { return 0; }
         if self.drag.local(context) {
             if self.drag.items.is_empty() || self.drag.items.iter().any(|i| {
@@ -315,7 +324,7 @@ impl App {
             let op = if action == MOVE && self.drag.items.iter().all(|i| i.identity.0 == meta.dev()) {
                 Operation::Move
             } else { Operation::Copy };
-            self.start_transfer(self.drag.items.clone(), dest, op);
+            self.drag.accepted = Some((self.drag.items.clone(), dest, op));
             return 1;
         }
         self.drag.pending = Some((context, disk::inspect(dest)));
@@ -327,12 +336,21 @@ impl App {
 // even on themes without a visible drop indicator.
 extern "C" fn outline(w: P, cr: P, data: P) -> i32 {
     dispatch(data, |app| {
-        let Some(row) = app.drag.highlight else { return 0; };
-        if row >= app.visible.len() || (w == app.ui.tiles) != app.grid { return 0; }
+        let Some((id, row)) = app.drag.highlight else { return 0; };
+        if id != unsafe { owner(w) } { return 0; }
+        app.with_view(id, |app| app.draw_target(w, cr, row));
+        0
+    })
+}
+
+impl App {
+    fn draw_target(&self, w: P, cr: P, row: usize) {
+        let app = self;
+        if row >= app.v.visible.len() || w != app.v.widget() { return; }
         unsafe {
             let path = gtk_tree_path_new_from_string(z(&row.to_string()).as_ptr());
             let mut r = Rect { x: 0, y: 0, width: 0, height: 0 };
-            if app.grid {
+            if app.v.grid {
                 gtk_icon_view_get_cell_rect(w, path, nil(), &mut r);
             } else {
                 gtk_tree_view_get_background_area(w, path, nil(), &mut r);
@@ -340,7 +358,7 @@ extern "C" fn outline(w: P, cr: P, data: P) -> i32 {
                 r.width = gtk_widget_get_allocated_width(w);
             }
             gtk_tree_path_free(path);
-            if r.width < 18 || r.height < 18 { return 0; }
+            if r.width < 18 || r.height < 18 { return; }
             cairo_save(cr);
             cairo_new_path(cr);
             cairo_translate(cr, (r.x + 3) as f64, (r.y + 2) as f64);
@@ -352,28 +370,34 @@ extern "C" fn outline(w: P, cr: P, data: P) -> i32 {
             cairo_stroke(cr);
             cairo_restore(cr);
         }
-        0
-    })
+    }
 }
 
 extern "C" fn hovering(w: P, ctx: P, x: i32, y: i32, time: u32, data: P) -> i32 {
     unsafe {
         if gtk_drag_dest_find_target(w, ctx, nil()).is_null() { return 0; }
-        let action = dispatch(data, |app| app.hover_drop(w, app.drag.local(ctx), gdk_drag_context_get_actions(ctx), x, y) as i32);
+        let action = dispatch(data, |app| {
+            let local = app.drag.local(ctx);
+            app.with_view(owner(w), |app| app.hover_drop(w, local, gdk_drag_context_get_actions(ctx), x, y)).unwrap_or(0) as i32
+        });
         gdk_drag_status(ctx, action as u32, time);
         1
     }
 }
 
 extern "C" fn leave(w: P, _ctx: P, _time: u32, data: P) {
-    dispatch(data, |app| { app.unmark_drop(w); 0 });
+    dispatch(data, |app| { app.with_view(unsafe { owner(w) }, |app| app.unmark_drop(w)); 0 });
 }
 
 extern "C" fn dropped(w: P, ctx: P, x: i32, y: i32, time: u32, data: P) -> i32 {
     unsafe {
         let atom = gtk_drag_dest_find_target(w, ctx, nil());
         if atom.is_null() { return 0; }
-        let result = dispatch(data, |app| app.accept_drop(w, ctx, x, y));
+        let result = dispatch(data, |app| {
+            let answer = app.with_view(owner(w), |app| app.accept_drop(w, ctx, x, y)).unwrap_or(0);
+            if let Some((items, folder, op)) = app.drag.accepted.take() { app.start_transfer(items, folder, op); }
+            answer
+        });
         // GTK may synchronously emit another signal here. Release the App
         // borrow before requesting data or signalling completion.
         if result == 2 { gtk_drag_get_data(w, ctx, atom, time); }

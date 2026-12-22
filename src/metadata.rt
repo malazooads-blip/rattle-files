@@ -9,7 +9,7 @@ pub enum Tool { Media, Image, Pdf, Exif }
 
 pub fn tool(item: &Item) -> Option<Tool> {
     if !item.valid || item.link || item.dir || !item.path.is_absolute() { return None; }
-    match item.kind.as_str() {
+    match item.kind {
         "Video" | "Audio" => Some(Tool::Media),
         "Image" => Some(Tool::Image),
         "PDF document" => Some(Tool::Pdf),
@@ -204,15 +204,17 @@ impl crate::App {
             let ui = &self.ui;
             let panel = &mut self.details_panel;
             if gtk_widget_get_visible(ui.panel_scroll) == 0 { panel.clear(); return; }
-            let rows = ui.selected(self.grid);
+            let count = self.v.selected_count();
+            let rows = if count == 1 { self.v.selected() } else { Vec::new() };
             if rows.len() != 1 {
                 panel.clear();
-                let text = if rows.is_empty() { "Select a file or folder.".to_string() }
-                    else { format!("{} items selected", rows.len()) };
+                let text = if count == 0 { "Select a file or folder.".to_string() }
+                    else { format!("{} items selected", count) };
                 set_label(ui.panel_summary, &text);
                 return;
             }
-            let Some(item) = self.visible.get(rows[0]).and_then(|i| self.files.get(*i)) else { return; };
+            let Some(item) = self.v.item(rows[0]).cloned() else { return; };
+            let item = &*item;
             let key = (item.path.clone(), item.modified, item.modified_ns, item.size);
             if panel.key.as_ref() == Some(&key) { return; }
             panel.clear();

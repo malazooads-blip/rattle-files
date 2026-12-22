@@ -1,6 +1,6 @@
 //! Icon sizes are independent for list and grid. The model stays attached
 //! while an icon size changes, so selection and keyboard focus are preserved.
-use crate::{App, dispatch, media, theme};
+use crate::{App, dispatch};
 use crate::disk::z;
 use crate::ffi::*;
 use crate::ui::{nil, SMALLER, LARGER, NORMAL};
@@ -19,11 +19,25 @@ pub struct Zoom {
     pub anchor: Option<(usize, f32)>,
     last_zoom: i64,
     restore: bool,
+    shape: Option<(bool, i32, i32, i32, bool)>,
 }
 
 impl Zoom {
+    pub fn levels(&self) -> (usize, usize) { (self.list, self.grid) }
+    pub fn set_levels(&mut self, list: usize, grid: usize) {
+        self.list = list.min(LIST.len() - 1);
+        self.grid = grid.min(GRID.len() - 1);
+    }
+
     pub fn new() -> Self {
-        Self { list: LIST_DEFAULT, grid: GRID_DEFAULT, delta: 0.0, last_scroll: 0, anchor: None, last_zoom: 0, restore: false }
+        Self { list: LIST_DEFAULT, grid: GRID_DEFAULT, delta: 0.0, last_scroll: 0, anchor: None, last_zoom: 0, restore: false, shape: None }
+    }
+
+    // Return to a row after GTK has laid the tiles out again.
+    pub fn hold(&mut self, row: usize) {
+        self.anchor = Some((row, 0.0));
+        self.last_zoom = unsafe { g_get_monotonic_time() };
+        self.restore = true;
     }
 
     fn level(&self, grid: bool) -> usize {
@@ -35,12 +49,13 @@ impl Zoom {
     }
 }
 
-pub extern "C" fn wheel(_widget: P, event: P, data: P) -> i32 {
+pub extern "C" fn wheel(widget: P, event: P, data: P) -> i32 {
     unsafe {
         let mut state = 0u32;
         gdk_event_get_state(event, &mut state);
         if state & 4 == 0 { return 0; }
         dispatch(data, |app| {
+            app.touch(widget);
             let mut direction = 0;
             if gdk_event_get_scroll_direction(event, &mut direction) != 0 {
                 if direction == 0 { app.resize_icons(LARGER); }
@@ -50,13 +65,13 @@ pub extern "C" fn wheel(_widget: P, event: P, data: P) -> i32 {
             let (mut dx, mut dy) = (0.0, 0.0);
             if gdk_event_get_scroll_deltas(event, &mut dx, &mut dy) != 0 && dy != 0.0 {
                 let now = g_get_monotonic_time();
-                if now - app.zoom.last_scroll > 350000 || app.zoom.delta * dy < 0.0 {
-                    app.zoom.delta = 0.0;
+                if now - app.v.zoom.last_scroll > 350000 || app.v.zoom.delta * dy < 0.0 {
+                    app.v.zoom.delta = 0.0;
                 }
-                app.zoom.last_scroll = now;
-                app.zoom.delta += dy;
-                if app.zoom.delta <= -0.75 || app.zoom.delta >= 0.75 {
-                    app.zoom.delta = 0.0;
+                app.v.zoom.last_scroll = now;
+                app.v.zoom.delta += dy;
+                if app.v.zoom.delta <= -0.75 || app.v.zoom.delta >= 0.75 {
+                    app.v.zoom.delta = 0.0;
                     app.resize_icons(if dy < 0.0 { LARGER } else { SMALLER });
                 }
             }
@@ -66,99 +81,110 @@ pub extern "C" fn wheel(_widget: P, event: P, data: P) -> i32 {
 }
 
 impl App {
+    pub fn warm_icons(&mut self) {
+        if self.v.load.is_none() && self.viewer.is_none() {
+            unsafe { (*self.icons).prepare(self.v.zoom.size(self.v.grid)); }
+        }
+    }
+
     pub fn icon_bounds(&self) -> (i32, i32) {
-        let px = self.zoom.size(self.grid);
-        let width = if self.grid { px * 4 / 3 }
-            else if self.thumbs.wide { (px * 16 / 9).min(180) }
+        let px = self.v.zoom.size(self.v.grid);
+        let width = if self.v.grid { px * 4 / 3 }
+            else if self.v.thumbs.wide { (px * 16 / 9).min(180) }
             else { px };
         (width, px)
     }
 
     pub fn configure_icons(&mut self) {
-        self.thumbs.reset();
-        let size = self.zoom.size(self.grid);
-        for &idx in &self.visible {
-            let item = &self.files[idx];
-            if self.settings.previews && media::supported(item) { self.thumbs.wide = true; }
-            let hidden = item.name.starts_with('.');
-            let key = format!("{}:{}:{}", size, hidden, item.icon);
-            let pix = match self.icons.get(&key) {
-                Some(&value) => value,
-                None => {
-                    let icon = unsafe { crate::thumbnails::dim(theme::icon(&item.icon, size), hidden) };
-                    self.icons.insert(key, icon);
-                    icon
-                }
-            };
-            self.thumbs.cells.icons.push(pix);
-        }
+        let size = self.v.zoom.size(self.v.grid);
+        self.v.thumbs.resize(size);
+        self.v.thumbs.repaint();
+        self.v.thumbs.wide = self.settings.previews && self.v.totals.media;
         let (w, h) = self.icon_bounds();
-        let ui = &self.ui;
+        let padding = [2, 6, 11][self.settings.density.clamp(0, 2) as usize];
+        // Give very large grids one shared tile size. Measuring the text of
+        // every tile would hold up the window for several seconds.
+        let fixed = self.v.grid && self.v.visible.len() > crate::view::HUGE;
+        let shape = (self.v.grid, w, h, padding, fixed);
+        let changed = self.v.zoom.shape != Some(shape);
+        self.v.zoom.shape = Some(shape);
+        if !changed { self.show_scale(); return; }
+        self.v.thumbs.reset();
         unsafe {
-            let padding = [2, 6, 11][self.settings.density as usize];
-            if self.grid {
-                gtk_cell_renderer_set_fixed_size(ui.tile_picture, w, h + 6);
-                gtk_icon_view_set_item_width(ui.tiles, w.max(88));
-                gtk_icon_view_set_item_padding(ui.tiles, padding + if size < 64 { 0 } else { 4 });
-                gtk_widget_queue_resize(ui.tiles);
+            let pane = &self.v.w;
+            if self.v.grid {
+                gtk_cell_renderer_set_fixed_size(pane.tile_picture, w, h + 6);
+                gtk_cell_renderer_set_fixed_size(pane.tile_text, if fixed { w.max(88) } else { -1 }, if fixed { 42 } else { -1 });
+                gtk_icon_view_set_item_width(pane.tiles, w.max(88));
+                gtk_icon_view_set_item_padding(pane.tiles, padding + if size < 64 { 0 } else { 4 });
+                gtk_widget_queue_resize(pane.tiles);
             } else {
-                gtk_cell_renderer_set_padding(ui.row_picture, 11, padding);
-                gtk_cell_renderer_set_fixed_size(ui.row_picture, w + 22, h + 2 * padding);
-                gtk_tree_view_column_set_min_width(ui.columns[0], (w + 92).max(146));
-                gtk_tree_view_column_queue_resize(ui.columns[0]);
-                gtk_widget_queue_resize(ui.rows);
+                gtk_cell_renderer_set_padding(pane.row_picture, 11, padding);
+                gtk_cell_renderer_set_fixed_size(pane.row_picture, w + 22, h + 2 * padding);
+                gtk_tree_view_column_set_min_width(pane.columns[0], (w + 92).max(146));
+                gtk_tree_view_column_queue_resize(pane.columns[0]);
+                self.measure_rows();
             }
-            let unit = if self.grid { GRID[GRID_DEFAULT] } else { LIST[LIST_DEFAULT] };
+        }
+        self.show_scale();
+    }
+
+    pub fn show_scale(&self) {
+        if self.background { return; }
+        let ui = &self.ui;
+        let size = self.v.zoom.size(self.v.grid);
+        unsafe {
+            let unit = if self.v.grid { GRID[GRID_DEFAULT] } else { LIST[LIST_DEFAULT] };
             let percent = (100 * size + unit / 2) / unit;
             gtk_button_set_label(ui.scale, z(&format!("{}%", percent)).as_ptr());
-            let step = self.zoom.level(self.grid);
+            let step = self.v.zoom.level(self.v.grid);
             gtk_widget_set_sensitive(ui.smaller, if step > 0 { 1 } else { 0 });
             gtk_widget_set_sensitive(ui.larger, if step + 1 < LIST.len() { 1 } else { 0 });
         }
     }
 
     pub fn resize_icons(&mut self, command: usize) {
-        let before = self.zoom.level(self.grid);
+        let before = self.v.zoom.level(self.v.grid);
         let after = match command {
             LARGER => (before + 1).min(LIST.len() - 1),
             SMALLER => before.saturating_sub(1),
-            NORMAL => if self.grid { GRID_DEFAULT } else { LIST_DEFAULT },
+            NORMAL => if self.v.grid { GRID_DEFAULT } else { LIST_DEFAULT },
             _ => return,
         };
         if before == after { return; }
         // Keep the same anchor over a burst of wheel events even while GTK
         // is rearranging the rows. Prefer a selected file already in view.
         let now = unsafe { g_get_monotonic_time() };
-        if self.zoom.anchor.is_none() || now - self.zoom.last_zoom > 350000 {
-            self.zoom.anchor = None;
-            if !self.visible.is_empty() {
-                if let Some((first, last)) = self.ui.viewport(self.grid) {
-                    let chosen = unsafe { self.ui.selected(self.grid) };
+        if self.v.zoom.anchor.is_none() || now - self.v.zoom.last_zoom > 350000 {
+            self.v.zoom.anchor = None;
+            if !self.v.visible.is_empty() {
+                if let Some((first, last)) = self.v.viewport() {
+                    let chosen = unsafe { self.v.selected() };
                     let selected = chosen.into_iter().find(|&row| first <= row && row < last);
-                    self.zoom.anchor = match selected {
+                    self.v.zoom.anchor = match selected {
                         Some(row) => Some((row, ((row - first) as f32 + 0.5) / (last - first) as f32)),
                         None => Some((first, 0.0)),
                     };
                 }
             }
         }
-        self.zoom.last_zoom = now;
-        self.zoom.restore = true;
-        if self.grid { self.zoom.grid = after; } else { self.zoom.list = after; }
+        self.v.zoom.last_zoom = now;
+        self.v.zoom.restore = true;
+        if self.v.grid { self.v.zoom.grid = after; } else { self.v.zoom.list = after; }
         self.configure_icons();
         self.thumbnails();
     }
 
     pub fn restore_anchor(&mut self) {
-        if !self.zoom.restore { return; }
-        if unsafe { g_get_monotonic_time() } - self.zoom.last_zoom < 18000 { return; }
-        self.zoom.restore = false;
-        let Some((row, align)) = self.zoom.anchor else { return; };
-        if row >= self.visible.len() { return; }
+        if !self.v.zoom.restore { return; }
+        if unsafe { g_get_monotonic_time() } - self.v.zoom.last_zoom < 18000 { return; }
+        self.v.zoom.restore = false;
+        let Some((row, align)) = self.v.zoom.anchor else { return; };
+        if row >= self.v.visible.len() { return; }
         unsafe {
             let path = gtk_tree_path_new_from_string(z(&row.to_string()).as_ptr());
-            if self.grid { gtk_icon_view_scroll_to_path(self.ui.tiles, path, 1, align, 0.0); }
-            else { gtk_tree_view_scroll_to_cell(self.ui.rows, path, nil(), 1, align, 0.0); }
+            if self.v.grid { gtk_icon_view_scroll_to_path(self.v.w.tiles, path, 1, align, 0.0); }
+            else { gtk_tree_view_scroll_to_cell(self.v.w.rows, path, nil(), 1, align, 0.0); }
             gtk_tree_path_free(path);
         }
     }

@@ -1,0 +1,186 @@
+//! Read, inspect and sort folders away from the GTK thread. A listing is a
+//! stream of sorted batches. The queue is bounded, so a busy window holds the
+//! reader back instead of collecting an unlimited backlog.
+use crate::{disk, trash};
+use crate::disk::Item;
+use crate::ffi::{g_get_monotonic_time, g_idle_add, Timer, P};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const FIRST: usize = 256;
+const BATCH: usize = 1024;
+const INTERVAL: i64 = 25000;
+const QUEUE: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Order { pub field: i32, pub reverse: bool }
+
+pub type Entries = Vec<Arc<Item>>;
+
+#[derive(Drop)]
+pub struct Stream {
+    pub opened: Option<(PathBuf, (i64, i64))>,
+    pub batches: Vec<Entries>,
+    pub error: Option<String>,
+    pub finished: bool,
+    pub cancelled: bool,
+    pub waking: bool,
+}
+
+pub type Shared = Arc<Mutex<Stream>>;
+
+// The callback and its argument belong to the GTK thread. The reader only
+// asks GLib to run it from the main loop and never dereferences the argument.
+#[derive(Clone, Copy)]
+pub struct Wake { pub call: Timer, pub data: usize }
+
+pub fn is_trash(path: &Path) -> bool { path.to_str() == Some(trash::URI) }
+
+pub fn stamp(path: &Path) -> (i64, i64) {
+    if is_trash(path) { return stamp(&trash::root()); }
+    if !path.is_absolute() { return (0, 0); }
+    match fs::metadata(path) {
+        Ok(m) => (m.mtime(), m.mtime_nsec()),
+        Err(_) => (-1, -1),
+    }
+}
+
+fn wake(state: &Shared, notify: Option<Wake>) {
+    let Some(target) = notify else { return; };
+    {
+        let mut out = state.lock();
+        if out.waking || out.cancelled { return; }
+        out.waking = true;
+    }
+    unsafe { g_idle_add(target.call, target.data as P); }
+}
+
+// Returns false once the listing is no longer wanted.
+fn publish(state: &Shared, batch: &mut Entries, order: Order, notify: Option<Wake>) -> bool {
+    if batch.is_empty() { return !state.lock().cancelled; }
+    let mut ready = std::mem::take(batch);
+    disk::sort_shared(&mut ready, order.field, order.reverse);
+    loop {
+        {
+            let mut out = state.lock();
+            if out.cancelled { return false; }
+            if out.batches.len() < QUEUE {
+                out.batches.push(ready);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    wake(state, notify);
+    true
+}
+
+fn list(requested: &Path, hidden: bool, order: Order, whole: bool, state: &Shared, notify: Option<Wake>) -> Result<(), String> {
+    let folder = if is_trash(requested) { requested.to_path_buf() } else {
+        let path = fs::canonicalize(requested).map_err(|e| e.to_string())?;
+        if trash::contains(&path) { PathBuf::from(trash::URI) } else { path }
+    };
+    let change = stamp(&folder);
+    let mut batch: Entries = Vec::new();
+    if is_trash(&folder) {
+        batch = trash::list()?.into_iter().map(|item| Arc::new(item)).collect();
+        state.lock().opened = Some((folder, change));
+        publish(state, &mut batch, order, notify);
+        return Ok(());
+    }
+    let stream = fs::read_dir(&folder).map_err(|e| e.to_string())?;
+    state.lock().opened = Some((folder, change));
+    let mut last = unsafe { g_get_monotonic_time() };
+    let mut limit = FIRST;
+    for child in stream {
+        let entry = child.map_err(|e| e.to_string())?;
+        if !hidden && entry.file_name().as_bytes().starts_with(b".") { continue; }
+        batch.push(Arc::new(disk::inspect(entry.path())));
+        if batch.len() % 64 == 0 && state.lock().cancelled { return Ok(()); }
+        if whole { continue; }
+        // A time limit keeps slow and remote folders progressing as well.
+        let now = unsafe { g_get_monotonic_time() };
+        if batch.len() >= limit || now - last >= INTERVAL {
+            if !publish(state, &mut batch, order, notify) { return Ok(()); }
+            last = now;
+            limit = BATCH;
+        }
+    }
+    publish(state, &mut batch, order, notify);
+    Ok(())
+}
+
+// `whole` waits for the complete listing and publishes one sorted batch. It
+// is used to refresh a folder that is already on screen.
+pub fn start(requested: PathBuf, hidden: bool, order: Order, whole: bool, notify: Option<Wake>) -> Shared {
+    let state = Arc::new(Mutex::new(Stream {
+        opened: None, batches: Vec::new(), error: None, finished: false, cancelled: false, waking: false,
+    }));
+    let out = state.clone();
+    std::thread::spawn_detached(move || {
+        let result = list(&requested, hidden, order, whole, &out, notify);
+        {
+            let mut end = out.lock();
+            if let Err(message) = result { end.error = Some(message); }
+            end.finished = true;
+        }
+        wake(&out, notify);
+    });
+    state
+}
+
+pub type Sorted = Arc<Mutex<Option<Entries>>>;
+
+// Large lists change their order on a worker as well. Sharing the entries
+// makes the copy handed to the worker inexpensive.
+pub fn resort(mut entries: Entries, order: Order, notify: Option<Wake>) -> Sorted {
+    let result = Arc::new(Mutex::new(None));
+    let out = result.clone();
+    std::thread::spawn_detached(move || {
+        disk::sort_shared(&mut entries, order.field, order.reverse);
+        *out.lock() = Some(entries);
+        if let Some(target) = notify { unsafe { g_idle_add(target.call, target.data as P); } }
+    });
+    result
+}
+
+// Merge one sorted batch into a sorted list. Only the entries that move are
+// touched and the comparisons grow with the batch, not with the folder.
+pub fn merge(files: &mut Entries, batch: Entries, order: Order) {
+    if files.is_empty() { *files = batch; return; }
+    let old = std::mem::take(files);
+    let mut spots = Vec::with_capacity(batch.len());
+    let mut low = 0usize;
+    for item in &batch {
+        let mut high = old.len();
+        while low < high {
+            let middle = low + (high - low) / 2;
+            let before = match old.get(middle) {
+                Some(other) => disk::compare(other, item, order.field, order.reverse) == std::cmp::Ordering::Less,
+                None => false,
+            };
+            if before { low = middle + 1; } else { high = middle; }
+        }
+        spots.push(low);
+    }
+    let mut merged = Vec::with_capacity(old.len() + batch.len());
+    let mut rest = old.into_iter();
+    let mut taken = 0usize;
+    for (item, spot) in batch.into_iter().zip(spots.into_iter()) {
+        while taken < spot {
+            if let Some(next) = rest.next() { merged.push(next); }
+            taken += 1;
+        }
+        merged.push(item);
+    }
+    merged.extend(rest);
+    *files = merged;
+}
+
+// Releasing a very large folder takes long enough to drop a frame.
+pub fn discard(files: Entries) {
+    if files.len() > 5000 { std::thread::spawn_detached(move || drop(files)); }
+}
