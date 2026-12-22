@@ -265,7 +265,7 @@ pub fn launch(path: &Path) -> Result<(), String> {
 
 // Work on a separate thread so the window stays usable during large transfers.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Operation { Copy, Move, Trash, Restore, Purge, Delete, Extract, Install, Rpm, Zip(bool), Pack, Convert(crate::file_tools::Format), Undo, Redo }
+pub enum Operation { Copy, Move, Trash, Restore, Purge, Delete, Extract, Install, Rpm, Zip(bool), Pack, Rename, Convert(crate::file_tools::Format), Undo, Redo }
 
 #[derive(Drop)]
 pub struct Progress {
@@ -294,6 +294,7 @@ pub struct Progress {
     pub answer: Option<(Choice, bool)>,
     pub policy: Vec<(Clash, Choice)>,
     pub archive: Option<crate::archive::Plan>,
+    pub renames: Vec<crate::bulk::Row>,
 }
 
 impl Progress {
@@ -301,7 +302,7 @@ impl Progress {
         Progress {
             completed: 0, total, skipped: 0, bytes: 0, expected: 0, known: false, name: String::new(), cancel: false, pause: false,
             idle: 0, child: 0, download: 0, finished: false, errors: Vec::new(), failures: Vec::new(), written: Vec::new(),
-            steps: Vec::new(), ask: false, conflict: None, answer: None, policy: Vec::new(), archive: None,
+            steps: Vec::new(), ask: false, conflict: None, answer: None, policy: Vec::new(), archive: None, renames: Vec::new(),
         }
     }
 }
@@ -319,6 +320,16 @@ pub fn perform(item: &Item, base: &Path, op: Operation, progress: &Job) -> Resul
             Ok(None)
         }
         Operation::Zip(trash) => crate::archive::extract(item, trash, progress).map(Some),
+        Operation::Rename => {
+            let rows = std::mem::take(&mut progress.lock().renames);
+            let (steps, names) = crate::bulk::apply(&rows, |_| !progress.lock().cancel)?;
+            let mut p = progress.lock();
+            p.completed = names.len().saturating_sub(1);
+            p.total = names.len();
+            p.steps.extend(steps);
+            p.written.extend(names);
+            Ok(None)
+        }
         Operation::Pack => crate::archive::create(item, progress).map(Some),
         Operation::Convert(format) => crate::file_tools::convert(item, format, progress).map(|p| made(p, progress)),
         Operation::Extract => crate::packages::extract(item, progress).map(|p| made(p, progress)),

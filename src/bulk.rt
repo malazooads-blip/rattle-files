@@ -1,0 +1,245 @@
+//! Rename many items at once. A proposal is computed without touching files.
+//! Swaps and cycles pass through private names, and a small record allows the
+//! next start to put those back if the program stops halfway.
+use crate::disk::{self, Item, z};
+use crate::ffi::*;
+use crate::undo::{mark, Step};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, PartialEq, Drop)]
+pub struct Scheme {
+    pub base: String,
+    pub find: String,
+    pub replace: String,
+    pub regex: bool,
+    pub prefix: String,
+    pub suffix: String,
+    // 0 keep, 1 lower, 2 upper, 3 first letter of each word.
+    pub case: i32,
+    // 0 none, 1 before the name, 2 after it.
+    pub number: i32,
+    pub start: i64,
+    pub digits: usize,
+    // 0 keep, 1 lower, 2 upper, 3 change to `suffixed`, 4 remove.
+    pub extension: i32,
+    pub suffixed: String,
+}
+
+impl Scheme {
+    pub fn new() -> Scheme {
+        Scheme { base: String::new(), find: String::new(), replace: String::new(), regex: false, prefix: String::new(), suffix: String::new(),
+            case: 0, number: 0, start: 1, digits: 2, extension: 0, suffixed: String::new() }
+    }
+}
+
+#[derive(Clone, Drop)]
+pub struct Row { pub from: PathBuf, pub to: PathBuf, pub mark: (u64, u64), pub problem: Option<String> }
+
+fn split(item: &Item) -> (String, String) {
+    let name = item.name.as_str();
+    if item.dir { return (name.to_string(), String::new()); }
+    let Some(mut at) = name.rfind('.') else { return (name.to_string(), String::new()); };
+    if let Some(before) = name.get(..at) { if at > 4 && before.to_lowercase().ends_with(".tar") { at -= 4; } }
+    if at == 0 { return (name.to_string(), String::new()); }
+    (name[..at].to_string(), name[at..].to_string())
+}
+
+fn recase(text: &str, how: i32) -> String {
+    match how {
+        1 => text.to_lowercase(),
+        2 => text.to_uppercase(),
+        3 => {
+            let mut out = String::new();
+            let mut fresh = true;
+            for c in text.chars() {
+                if fresh { out.push_str(&c.to_uppercase().to_string()); } else { out.push_str(&c.to_lowercase().to_string()); }
+                fresh = !c.is_alphanumeric() && c != '\'';
+            }
+            out
+        }
+        _ => text.to_string(),
+    }
+}
+
+// {n}, {date}, {time}, {year}, {month} and {day} in the added text.
+fn fill(text: &str, number: &str, item: &Item) -> String {
+    if !text.contains('{') { return text.to_string(); }
+    // yyyy/mm/dd   hh:mm AM without the characters a name cannot hold.
+    let date = disk::date(item.modified);
+    let part = |a: usize, b: usize| date.get(a..b).unwrap_or("").to_string();
+    text.replace("{n}", number).replace("{date}", &format!("{}-{}-{}", part(0, 4), part(5, 7), part(8, 10)))
+        .replace("{time}", &format!("{}-{} {}", part(13, 15), part(16, 18), part(19, 21)))
+        .replace("{year}", &part(0, 4)).replace("{month}", &part(5, 7)).replace("{day}", &part(8, 10))
+}
+
+fn regex_replace(regex: P, text: &str, with: &str) -> Result<String, String> {
+    unsafe {
+        let mut err = std::ptr::null_mut::<GError>();
+        let raw = g_regex_replace(regex, z(text).as_ptr(), -1, 0, z(with).as_ptr(), 0, &mut err);
+        if raw.is_null() { return Err(disk::gio_error(err)); }
+        let result = disk::text(raw as S);
+        g_free(raw);
+        Ok(result)
+    }
+}
+
+pub fn propose(items: &[Item], scheme: &Scheme) -> Result<Vec<Row>, String> {
+    let mut regex = std::ptr::null_mut::<u8>();
+    if scheme.regex && !scheme.find.is_empty() {
+        unsafe {
+            let mut err = std::ptr::null_mut::<GError>();
+            regex = g_regex_new(z(&scheme.find).as_ptr(), 0, 0, &mut err);
+            if regex.is_null() { return Err(disk::gio_error(err)); }
+            if g_regex_check_replacement(z(&scheme.replace).as_ptr(), std::ptr::null_mut::<i32>(), &mut err) == 0 { g_regex_unref(regex); return Err(disk::gio_error(err)); }
+        }
+    }
+    let mut rows: Vec<Row> = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let (stem, ext) = split(item);
+        let number = format!("{:0width$}", scheme.start.saturating_add(index as i64), width = scheme.digits.clamp(1, 12));
+        let mut problem = if item.name.contains('\u{fffd}') && item.path.file_name().is_some_and(|n| n.to_str().is_none()) {
+            Some("Rename this item alone. Its name is not valid UTF-8.".to_string()) } else { None };
+        let mut name = if scheme.base.is_empty() { stem } else { fill(&scheme.base, &number, item) };
+        if !scheme.find.is_empty() {
+            if regex.is_null() { name = name.replace(&scheme.find, &scheme.replace); }
+            else { match regex_replace(regex, &name, &scheme.replace) { Ok(text) => name = text, Err(e) => problem = Some(e) } }
+        }
+        name = recase(&name, scheme.case);
+        if scheme.number == 1 { name = format!("{} {}", number, name); }
+        if scheme.number == 2 { name = format!("{} {}", name, number); }
+        name = format!("{}{}{}", fill(&scheme.prefix, &number, item), name, fill(&scheme.suffix, &number, item));
+        let ext = if item.dir { ext } else { match scheme.extension {
+            1 => ext.to_lowercase(), 2 => ext.to_uppercase(), 4 => String::new(),
+            3 => { let new = scheme.suffixed.trim().trim_start_matches('.'); if new.is_empty() { ext } else { format!(".{}", new) } }
+            _ => ext,
+        } };
+        name.push_str(&ext);
+        if problem.is_none() { problem = disk::check_name(&name).err(); }
+        let to = if problem.is_some() { item.path.clone() } else { item.path.with_file_name(&name) };
+        rows.push(Row { from: item.path.clone(), to, mark: item.identity, problem });
+    }
+    if !regex.is_null() { unsafe { g_regex_unref(regex); } }
+    judge(&mut rows);
+    Ok(rows)
+}
+
+// Mark duplicate results and names taken by items outside the selection.
+fn judge(rows: &mut Vec<Row>) {
+    let sources: HashSet<PathBuf> = rows.iter().filter(|r| r.from != r.to).map(|r| r.from.clone()).collect();
+    let mut wanted: HashMap<PathBuf, usize> = HashMap::new();
+    for row in rows.iter() { if row.problem.is_none() { *wanted.entry(row.to.clone()).or_insert(0) += 1; } }
+    for row in rows.iter_mut() {
+        if row.problem.is_some() { continue; }
+        if wanted.get(&row.to).copied().unwrap_or(0) > 1 { row.problem = Some("Two items would get this name.".to_string()); continue; }
+        if row.from == row.to { continue; }
+        if row.from.ancestors().skip(1).any(|p| sources.contains(p)) { row.problem = Some("Its folder is being renamed too.".to_string()); continue; }
+        // On a drive that ignores case the new spelling finds the item itself.
+        if !sources.contains(&row.to) && mark(&row.to).is_some_and(|m| m != row.mark) {
+            row.problem = Some("This name is already in use.".to_string());
+        }
+    }
+}
+
+fn records() -> PathBuf { crate::trash::root().with_file_name("renames") }
+
+fn escape(path: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    for b in path.as_os_str().as_bytes() {
+        match *b {
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape(raw: &[u8]) -> PathBuf {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() { i += 1; out.push(match raw[i] { b'n' => b'\n', b't' => b'\t', other => other }); } else { out.push(raw[i]); }
+        i += 1;
+    }
+    PathBuf::from(std::ffi::OsStr::from_bytes(&out))
+}
+
+fn write_record(pairs: &[(PathBuf, PathBuf)]) -> Result<PathBuf, String> {
+    let dir = records();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{}-{}", std::process::id(), unsafe { g_get_monotonic_time() }));
+    let mut data = Vec::new();
+    for (temp, old) in pairs { data.append(&mut escape(temp)); data.push(b'\t'); data.append(&mut escape(old)); data.push(b'\n'); }
+    let mut file = fs::File::create_new(&path).map_err(|e| e.to_string())?;
+    file.write_all(&data).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+// Put back items left under private names by a process that has ended.
+pub fn recover() -> usize {
+    let mut count = 0;
+    let Ok(entries) = fs::read_dir(records()) else { return 0; };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let pid = name.split('-').next().unwrap_or("");
+        if pid.parse::<u32>().is_ok_and(|p| p != std::process::id()) && !Path::new("/proc").join(pid).exists() {
+            let Ok(data) = fs::read(entry.path()) else { continue; };
+            let mut kept = false;
+            for line in data.split(|b| *b == b'\n') {
+                let Some(tab) = line.iter().position(|b| *b == b'\t') else { continue; };
+                let (temp, old) = (unescape(&line[..tab]), unescape(&line[tab + 1..]));
+                if fs::symlink_metadata(&temp).is_err() { continue; }
+                let mut dest = old.clone();
+                if fs::symlink_metadata(&dest).is_ok() { dest = crate::transfer::free_name(&old, false).unwrap_or(old); }
+                if disk::move_to(&temp, &dest).is_ok() { count += 1; } else { kept = true; }
+            }
+            if !kept { let _ = fs::remove_file(entry.path()); }
+        }
+    }
+    count
+}
+
+// All or nothing: a failure puts every finished rename back.
+pub fn apply<F: FnMut(usize) -> bool + Drop>(rows: &[Row], mut progress: F) -> Result<(Vec<Step>, Vec<PathBuf>), String> {
+    let mut rows: Vec<Row> = rows.iter().filter(|r| r.from != r.to || r.problem.is_some()).cloned().collect();
+    for row in &mut rows { row.problem = None; }
+    judge(&mut rows);
+    if let Some(row) = rows.iter().find(|r| r.problem.is_some()) {
+        return Err(format!("“{}”: {}", disk::clean(&disk::basename(&row.to)), row.problem.clone().unwrap_or_default()));
+    }
+    for row in &rows { if mark(&row.from) != Some(row.mark) { return Err(format!("“{}” changed since. Nothing was renamed.", disk::clean(&disk::basename(&row.from)))); } }
+    let stamp = unsafe { g_get_monotonic_time() };
+    let (mut first, mut direct, mut last) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, row) in rows.iter().enumerate() {
+        if fs::symlink_metadata(&row.to).is_ok() {
+            let temp = row.from.with_file_name(format!(".rattle-rename-{}-{}-{}", std::process::id(), stamp, i));
+            first.push((row.from.clone(), temp.clone(), row.mark));
+            last.push((temp, row.to.clone(), row.mark));
+        } else { direct.push((row.from.clone(), row.to.clone(), row.mark)); }
+    }
+    let record = if first.is_empty() { None } else { Some(write_record(&first.iter().map(|m| (m.1.clone(), m.0.clone())).collect::<Vec<_>>())?) };
+    let mut steps: Vec<Step> = Vec::new();
+    let mut failure = None;
+    // A direct rename may wait for a name that another one still holds, so
+    // everything in the way has moved aside before the first of them.
+    for (from, to, known) in first.iter().chain(direct.iter()).chain(last.iter()) {
+        let result = if !progress(steps.len()) { Err("Cancelled.".to_string()) } else if mark(from) != Some(*known) { Err("It changed during the operation.".to_string()) } else { disk::move_to(from, to) };
+        match result {
+            Ok(()) => steps.push(Step::Moved { from: from.clone(), to: to.clone(), mark: *known }),
+            Err(e) => { failure = Some(format!("“{}”: {}", disk::clean(&disk::basename(to)), e)); break; }
+        }
+    }
+    if let Some(message) = failure {
+        let mut stuck = 0;
+        while let Some(Step::Moved { from, to, .. }) = steps.pop() { if disk::move_to(&to, &from).is_err() { stuck += 1; } }
+        if stuck > 0 { return Err(format!("{} {} items could not be put back and will be recovered at the next start.", message, stuck)); }
+        if let Some(record) = record { let _ = fs::remove_file(record); }
+        return Err(format!("{} All names were put back.", message));
+    }
+    if let Some(record) = record { let _ = fs::remove_file(record); }
+    Ok((steps, rows.iter().map(|r| r.to.clone()).collect()))
+}

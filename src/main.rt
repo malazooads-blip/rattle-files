@@ -5,9 +5,11 @@ mod trash;
 mod undo;
 mod transfer;
 mod archive;
+mod bulk;
 mod tasks;
 mod packing;
 mod filters;
+mod renaming;
 mod content;
 mod preview;
 mod network;
@@ -179,12 +181,14 @@ fn main() -> u8 {
         app.add_page(1, outer, 0);
         gtk_widget_show_all(win);
         app.update_devices();
+        let recovered = bulk::recover();
         if explicit || !app.restore_session() {
             if path.is_file() { app.locate(&path, 0, true); }
             else { app.browse(&path, 0); }
         }
         bridge.app = Some(app);
         bridge.busy = false;
+        if recovered > 0 { if let Some(app) = &mut bridge.app { app.notify("An interrupted rename was put back."); } }
         let timer = g_timeout_add(150, tick, data);
         let loader = g_timeout_add(50, previews, data);
         gtk_main();

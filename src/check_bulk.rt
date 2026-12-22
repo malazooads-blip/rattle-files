@@ -1,0 +1,113 @@
+//! Bulk rename proposals, cycles, failures, recovery and undo.
+#![targets("x86_64-linux")]
+mod disk;
+mod trash;
+mod undo;
+mod transfer;
+mod storage;
+mod archive;
+mod bulk;
+mod network;
+mod packages;
+mod file_tools;
+mod ffi;
+use bulk::{apply, propose, Row, Scheme};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+fn put(dir: &Path, names: &[&str]) -> Vec<disk::Item> {
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(dir).unwrap();
+    names.iter().map(|n| {
+        let path = dir.join(n);
+        if let Some(plain) = n.strip_suffix("/") { fs::create_dir(dir.join(plain)).unwrap(); return disk::inspect(dir.join(plain)); }
+        fs::write(&path, n.as_bytes()).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1709208000)).unwrap();
+        disk::inspect(path)
+    }).collect()
+}
+fn new_names(rows: &[Row]) -> Vec<String> { rows.iter().map(|r| disk::basename(&r.to)).collect() }
+fn list(dir: &Path) -> Vec<String> {
+    let mut all: Vec<String> = fs::read_dir(dir).unwrap().map(|e| format!("{}={}", e.as_ref().unwrap().file_name().to_string_lossy(), fs::read_to_string(e.unwrap().path()).unwrap_or_default())).collect();
+    all.sort();
+    all
+}
+fn rows(items: &[disk::Item], names: &[&str]) -> Vec<Row> {
+    items.iter().zip(names.iter()).map(|(i, n)| Row { from: i.path.clone(), to: i.path.with_file_name(n), mark: i.identity, problem: None }).collect()
+}
+fn scheme(change: fn(&mut Scheme)) -> Scheme { let mut s = Scheme::new(); change(&mut s); s }
+fn travel(steps: Vec<undo::Step>) -> Vec<undo::Step> {
+    let job = Arc::new(Mutex::new(disk::Progress::new(1)));
+    let (left, done, problem) = undo::reverse(steps, &job);
+    assert!(left.is_empty() && problem.is_none(), "{:?}", problem);
+    done
+}
+
+#[unconfined]
+fn main() {
+    let dir = PathBuf::from(std::env::var("RATTLE_TEST_DIR").unwrap());
+    if let Ok(mode) = std::env::var("RATTLE_BULK") {
+        if mode == "recover" { println!("{}", bulk::recover()); return; }
+        // Stop dead after two of the three names of a cycle moved aside.
+        let items = put(&dir, &["a", "b", "c"]);
+        let _ = apply(&rows(&items, &["b", "c", "a"]), |n| { if n == 2 { std::process::abort(); } true });
+        return;
+    }
+    let items = put(&dir, &["IMG_1.JPG", "IMG_2.JPG", "صورة قديمة.tar.gz", ".hidden", "photos.old/"]);
+    assert!(new_names(&propose(&items, &Scheme::new()).unwrap()).join("|") == "IMG_1.JPG|IMG_2.JPG|صورة قديمة.tar.gz|.hidden|photos.old");
+    let s = scheme(|s| { s.prefix = "{date} ".to_string(); s.suffix = " {time}".to_string(); s.extension = 1; });
+    assert!(new_names(&propose(&items[..2], &s).unwrap())[0] == "2024-02-29 IMG_1 12-00 PM.jpg");
+    let s = scheme(|s| { s.base = "رحلة".to_string(); s.number = 2; s.digits = 3; s.start = 9; });
+    assert!(new_names(&propose(&items[..3], &s).unwrap()).join("|") == "رحلة 009.JPG|رحلة 010.JPG|رحلة 011.tar.gz");
+    let s = scheme(|s| { s.find = "^IMG_(\\d+)$".to_string(); s.replace = "Photo \\1".to_string(); s.regex = true; s.case = 2; s.extension = 3; s.suffixed = ".png".to_string(); });
+    assert!(new_names(&propose(&items[..2], &s).unwrap()).join("|") == "PHOTO 1.png|PHOTO 2.png");
+    assert!(propose(&items, &scheme(|s| { s.find = "(".to_string(); s.regex = true; })).is_err());
+    assert!(recount(&propose(&items[..2], &scheme(|s| s.base = "same".to_string())).unwrap()) == 2);
+    assert!(recount(&propose(&items[..2], &scheme(|s| s.prefix = "a/b".to_string())).unwrap()) == 2);
+    assert!(recount(&propose(&items[..1], &scheme(|s| { s.find = "1".to_string(); s.replace = "2".to_string(); })).unwrap()) == 1);
+    assert!(recount(&propose(&items[..2], &scheme(|s| { s.base = "x".repeat(300); })).unwrap()) == 2);
+    println!("Proposals and collisions passed");
+
+    for (names, wanted) in [(vec!["a", "b"], vec!["b", "a"]), (vec!["a", "b", "c"], vec!["b", "c", "a"]), (vec!["a", "b", "c"], vec!["b", "c", "d"]), (vec!["اسم", "Name", "e\u{301}"], vec!["Name", "NAME", "é"])] {
+        let items = put(&dir, &names);
+        let before = list(&dir);
+        let (steps, _) = apply(&rows(&items, &wanted), |_| true).unwrap();
+        for (old, new) in names.iter().zip(wanted.iter()) { assert!(fs::read_to_string(dir.join(new)).unwrap() == *old); }
+        let after = list(&dir);
+        assert!(after.len() == names.len());
+        let redo = travel(steps);
+        assert!(list(&dir) == before);
+        travel(redo);
+        assert!(list(&dir) == after);
+    }
+    println!("Swaps, cycles, chains and undo passed");
+
+    let items = put(&dir, &["a", "b", "c"]);
+    let before = list(&dir);
+    for stop in 0..6 { assert!(apply(&rows(&items, &["b", "c", "a"]), |n| n != stop).is_err()); assert!(list(&dir) == before); }
+    // Someone takes a wanted name in the middle.
+    let taken = dir.join("z");
+    let result = apply(&rows(&items, &["x", "y", "z"]), |n| { if n == 2 { fs::write(&taken, b"other").unwrap(); } true });
+    assert!(result.is_err());
+    fs::remove_file(&taken).unwrap();
+    assert!(list(&dir) == before);
+    fs::remove_file(dir.join("b")).unwrap();
+    fs::write(dir.join("b"), b"replaced").unwrap();
+    assert!(apply(&rows(&items, &["x", "y", "z"]), |_| true).is_err());
+    println!("Rollback after every possible failure passed");
+
+    let names: Vec<String> = (0..10000).map(|n| format!("{:05}", n)).collect();
+    let refs: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+    let items = put(&dir, &refs);
+    let s = scheme(|s| { s.base = "{n}".to_string(); s.start = 1; s.digits = 5; });
+    let start = unsafe { ffi::g_get_monotonic_time() };
+    let plan = propose(&items, &s).unwrap();
+    let (steps, _) = apply(&plan, |_| true).unwrap();
+    travel(steps);
+    let elapsed = (unsafe { ffi::g_get_monotonic_time() } - start) / 1000;
+    assert!(fs::read_to_string(dir.join("00000")).unwrap() == "00000");
+    println!("10,000 overlapping renames and undo passed in {} ms", elapsed);
+}
+
+fn recount(rows: &[Row]) -> usize { rows.iter().filter(|r| r.problem.is_some()).count() }

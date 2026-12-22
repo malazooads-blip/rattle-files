@@ -117,7 +117,7 @@ impl App {
                 self.notify(if self.v.hidden { "Hidden files shown" } else { "Hidden files hidden" });
             }
             NEW_FOLDER | NEW_FILE => self.name_dialog(id, &[]),
-            RENAME => { let items = self.chosen(); self.name_dialog(id, &items); }
+            RENAME => { let items = self.chosen(); if items.len() > 1 { self.rename_many(items); } else { self.name_dialog(id, &items); } }
             COPY | CUT => {
                 let items = self.chosen();
                 if items.is_empty() { return; }
@@ -368,7 +368,7 @@ impl App {
                     actions.push((CUT, "Cut"));
                     actions.push((COPY, "Copy"));
                     actions.push((COPY_PATH, "Copy path"));
-                    if n == 1 { actions.push((RENAME, "Rename…")); }
+                    actions.push((RENAME, "Rename…"));
                     actions.push((TRASH, "Move to Trash…"));
                     if n == 1 { actions.push((INFO, "Properties")); }
                     actions.push((0, ""));

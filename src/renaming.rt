@@ -1,0 +1,158 @@
+//! The dialog for renaming several items, with a live list of the results.
+use crate::{App, Item, Operation, disk};
+use crate::bulk::{propose, Row, Scheme};
+use crate::dialogs::{dialog, buttons};
+use crate::disk::{z, text, Progress};
+use crate::ffi::*;
+use crate::settings::{check, option};
+use crate::ui::*;
+
+const SHOWN: usize = 3000;
+
+#[derive(Drop)]
+struct Form { items: Vec<Item>, rows: Vec<Row>, last: Option<Scheme>, dialog: P, model: P, note: P, fields: [P; 12] }
+
+impl Form {
+    unsafe fn read(&self) -> Scheme {
+        unsafe {
+            let f = &self.fields;
+            let entry = |i: usize| text(gtk_entry_get_text(f[i]));
+            Scheme { base: entry(0), find: entry(1), replace: entry(2), regex: gtk_toggle_button_get_active(f[3]) != 0, prefix: entry(4), suffix: entry(5),
+                case: gtk_combo_box_get_active(f[6]), number: gtk_combo_box_get_active(f[7]), start: entry(8).trim().parse().unwrap_or(1),
+                digits: entry(9).trim().parse().unwrap_or(1), extension: gtk_combo_box_get_active(f[10]), suffixed: entry(11) }
+        }
+    }
+
+    unsafe fn update(&mut self) {
+        unsafe {
+            let scheme = self.read();
+            if self.last.as_ref() == Some(&scheme) { return; }
+            let result = propose(&self.items, &scheme);
+            self.last = Some(scheme);
+            gtk_list_store_clear(self.model);
+            let mut good = false;
+            match result {
+                Ok(rows) => {
+                    let changed = rows.iter().filter(|r| r.from != r.to).count();
+                    let bad = rows.iter().filter(|r| r.problem.is_some()).count();
+                    for row in rows.iter().take(SHOWN) {
+                        let old = z(&disk::clean(&disk::basename(&row.from)));
+                        let new = z(&disk::clean(&disk::basename(&row.to)));
+                        let problem = z(row.problem.as_deref().unwrap_or(if row.from == row.to { "No change" } else { "" }));
+                        let mut iter = Iter { stamp: 0, a: nil(), b: nil(), c: nil() };
+                        gtk_list_store_append(self.model, &mut iter);
+                        set_entry(self.model, &mut iter, 0, old.as_ptr(), 1, new.as_ptr(), 2, problem.as_ptr(), -1);
+                    }
+                    let mut line = format!("{} of {} names change", changed, rows.len());
+                    if bad > 0 { line.push_str(&format!("   ·   {} {}", bad, if bad == 1 { "problem" } else { "problems" })); }
+                    if rows.len() > SHOWN { line.push_str(&format!("   ·   First {} shown", SHOWN)); }
+                    set_label(self.note, &line);
+                    class(self.note, "danger", bad > 0);
+                    good = changed > 0 && bad == 0;
+                    self.rows = rows;
+                }
+                Err(e) => { set_label(self.note, &e); class(self.note, "danger", true); self.rows.clear(); }
+            }
+            gtk_dialog_set_response_sensitive(self.dialog, -5, good as i32);
+        }
+    }
+}
+
+extern "C" fn refresh(data: P) -> i32 {
+    unsafe { (*(data as *mut Form)).update(); }
+    1
+}
+
+unsafe fn pair(pane: P, caption: &str, hints: [&str; 2]) -> (P, P) {
+    unsafe {
+        let line = gtk_box_new(0, 8);
+        pack(line, label(caption, ""), true);
+        let make = |hint: &str| {
+            let entry = gtk_entry_new();
+            gtk_entry_set_placeholder_text(entry, z(hint).as_ptr());
+            gtk_entry_set_width_chars(entry, 8);
+            gtk_entry_set_activates_default(entry, 1);
+            gtk_widget_set_size_request(entry, 176, -1);
+            pack(line, entry, false);
+            entry
+        };
+        let (a, b) = (make(hints[0]), make(hints[1]));
+        pack(pane, line, false);
+        (a, b)
+    }
+}
+
+impl App {
+    pub fn rename_many(&mut self, items: Vec<Item>) {
+        let mut chosen = None;
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, "Rename items");
+            gtk_window_set_default_size(dialog, 720, 600);
+            gtk_box_set_spacing(pane, 8);
+            let (base, blank) = pair(pane, "New base name", ["Keep current names", ""]);
+            gtk_widget_destroy(blank);
+            gtk_widget_set_size_request(base, 360, -1);
+            tip(base, "Use {n}, {date}, {time}, {year}, {month} or {day}. They also work in added text.");
+            let (find, replace) = pair(pane, "Find and replace", ["Find", "Replace with"]);
+            let regex = check(pane, "Regular expression, with \\1 for the first group", false);
+            let (prefix, suffix) = pair(pane, "Add text", ["Before", "After"]);
+            tip(prefix, "Use {n}, {date}, {time}, {year}, {month} or {day}."); tip(suffix, "Use {n}, {date}, {time}, {year}, {month} or {day}.");
+            let case = option(pane, "Letters", &["Keep", "lower case", "UPPER CASE", "First Letters"], 0);
+            let number = option(pane, "Number", &["None", "Before the name", "After the name"], 0);
+            let (start, digits) = pair(pane, "First number and digits", ["1", "2"]);
+            gtk_entry_set_text(start, c"1".as_ptr());
+            gtk_entry_set_text(digits, c"2".as_ptr());
+            let extension = option(pane, "Extension", &["Keep", "lower case", "UPPER CASE", "Change to", "Remove"], 0);
+            let (suffixed, blank) = pair(pane, "New extension", ["jpg", ""]);
+            gtk_widget_destroy(blank);
+            let mut types = [64usize, 64, 64];
+            let model = gtk_list_store_newv(3, types.as_mut_ptr());
+            let view = gtk_tree_view_new();
+            gtk_tree_view_set_model(view, model);
+            g_object_unref(model);
+            gtk_tree_view_set_enable_search(view, 0);
+            for (index, title) in ["Current name", "New name", "Problem"].iter().enumerate() {
+                let column = gtk_tree_view_column_new();
+                gtk_tree_view_column_set_title(column, z(title).as_ptr());
+                let cell = gtk_cell_renderer_text_new();
+                gtk_tree_view_column_pack_start(column, cell, 1);
+                gtk_tree_view_column_add_attribute(column, cell, c"text".as_ptr(), index as i32);
+                gtk_tree_view_column_set_expand(column, 1);
+                gtk_tree_view_column_set_resizable(column, 1);
+                gtk_tree_view_append_column(view, column);
+            }
+            let frame = scroll(view);
+            gtk_scrolled_window_set_policy(frame, 1, 1);
+            class(frame, "preview", true);
+            gtk_widget_set_size_request(frame, -1, 150);
+            pack(pane, frame, true);
+            let note = label("", "muted");
+            gtk_label_set_line_wrap(note, 1);
+            pack(pane, note, false);
+            buttons(dialog, "Rename", false);
+            gtk_widget_show_all(dialog);
+            gtk_widget_grab_focus(find);
+            let form = Box::into_raw(Box::new(Form { items, rows: Vec::new(), last: None, dialog, model, note,
+                fields: [base, find, replace, regex, prefix, suffix, case, number, start, digits, extension, suffixed] }));
+            (*form).update();
+            let timer = g_timeout_add(110, refresh, form as P);
+            while gtk_dialog_run(dialog) == -5 {
+                // Return may arrive before the timer has seen the last letter.
+                (*form).last = None;
+                (*form).update();
+                let rows = &(*form).rows;
+                if !rows.is_empty() && rows.iter().all(|r| r.problem.is_none()) && rows.iter().any(|r| r.from != r.to) { chosen = Some((rows.clone(), (*form).items[0].clone())); break; }
+            }
+            g_source_remove(timer);
+            gtk_widget_destroy(dialog);
+            drop(Box::from_raw(form));
+        }
+        if let Some((rows, first)) = chosen {
+            let count = rows.iter().filter(|r| r.from != r.to).count();
+            let mut progress = Progress::new(1);
+            progress.renames = rows;
+            let base = self.v.cwd.clone();
+            self.submit_with(vec![(first, None)], base, Operation::Rename, format!("rename of {} items", count), Vec::new(), progress);
+        }
+    }
+}

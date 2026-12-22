@@ -185,7 +185,7 @@ impl App {
             gtk_widget_set_visible(ui.purge, if bin && selected { 1 } else { 0 });
             gtk_widget_set_visible(ui.empty_trash, if bin && !selected && !self.v.files.is_empty() && !self.v.filtering() { 1 } else { 0 });
             gtk_widget_set_visible(ui.tools, if local && selected { 1 } else { 0 });
-            gtk_widget_set_visible(ui.rename, if n == 1 { 1 } else { 0 });
+            gtk_widget_set_visible(ui.rename, if n > 0 { 1 } else { 0 });
             gtk_widget_set_visible(ui.info, if n == 1 { 1 } else { 0 });
             gtk_widget_set_visible(ui.paste, if local && !self.clip.is_empty() && !changing { 1 } else { 0 });
             gtk_widget_set_visible(ui.new_folder, if local && !selected { 1 } else { 0 });

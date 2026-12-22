@@ -6,6 +6,7 @@ mod undo;
 mod transfer;
 mod storage;
 mod archive;
+mod bulk;
 mod network;
 mod packages;
 mod file_tools;

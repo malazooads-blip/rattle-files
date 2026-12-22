@@ -16,6 +16,8 @@ unsafe extern "C" {
     pub fn g_date_time_format(time: P, pattern: S) -> P;
     pub fn g_regex_new(pattern: S, flags: u32, options: u32, error: *mut *mut GError) -> P;
     pub fn g_regex_match(regex: P, text: S, options: u32, info: *mut P) -> i32;
+    pub fn g_regex_replace(regex: P, text: S, size: isize, start: i32, with: S, options: u32, error: *mut *mut GError) -> P;
+    pub fn g_regex_check_replacement(with: S, refs: *mut i32, error: *mut *mut GError) -> i32;
     pub fn g_regex_unref(regex: P);
     pub fn g_date_time_new_local(y: i32, m: i32, d: i32, h: i32, min: i32, s: f64) -> P;
     pub fn g_date_time_add_days(time: P, days: i32) -> P;
@@ -142,6 +144,7 @@ unsafe extern "C" {
     pub fn gtk_entry_set_visibility(entry: P, on: i32);
     pub fn gtk_entry_set_input_purpose(entry: P, purpose: i32);
     pub fn gtk_entry_set_width_chars(entry: P, n: i32);
+    pub fn gtk_box_set_spacing(container: P, px: i32);
     pub fn gtk_widget_destroy(widget: P);
     pub fn gtk_widget_grab_focus(widget: P);
     pub fn gtk_widget_set_size_request(widget: P, w: i32, h: i32);

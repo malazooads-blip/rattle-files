@@ -3,6 +3,7 @@
 //! or withdrawn items are kept in a private store and never deleted here.
 use crate::disk::{self, Job};
 use crate::{trash, transfer};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -107,21 +108,28 @@ fn invert(step: &Step, job: &Job) -> Result<Step, String> {
 // Find an obvious obstacle before touching anything. Later steps may supply
 // an item for an earlier one, so only final positions can be checked.
 fn check(steps: &[Step]) -> Result<(), String> {
-    for (i, step) in steps.iter().enumerate() {
-        let rest = steps.get(i + 1..).unwrap_or(&[]);
-        let at = match step { Step::Moved { to, .. } => to, Step::Appeared { path, .. } => path, _ => continue };
-        let superseded = rest.iter().any(|s| match s {
-            Step::Moved { from, to, .. } => at.starts_with(from) || at.starts_with(to) || to.starts_with(at) || from.starts_with(at),
-            Step::Stashed { path, .. } | Step::Appeared { path, .. } | Step::MadeFolder { path, .. }
-                | Step::RemovedFolder { path, .. } => at.starts_with(path) || path.starts_with(at),
-        });
-        if superseded { continue; }
-        match step {
-            Step::Moved { to, mark: known, .. } if mark(to) != Some(*known) =>
-                return Err(format!("“{}” was moved or replaced since.", name(to))),
-            Step::Appeared { path, print: known } if print(path).ok() != Some(*known) =>
-                return Err(format!("“{}” changed since. It was left in place.", name(path))),
-            _ => {}
+    // Paths touched by later steps, and every folder above them.
+    let (mut later, mut above): (HashSet<PathBuf>, HashSet<PathBuf>) = (HashSet::new(), HashSet::new());
+    for step in steps.iter().rev() {
+        let at = match step { Step::Moved { to, .. } => Some(to), Step::Appeared { path, .. } => Some(path), _ => None };
+        if let Some(at) = at {
+            if !above.contains(at) && !at.ancestors().any(|p| later.contains(p)) {
+                match step {
+                    Step::Moved { to, mark: known, .. } if mark(to) != Some(*known) =>
+                        return Err(format!("“{}” was moved or replaced since.", name(to))),
+                    Step::Appeared { path, print: known } if print(path).ok() != Some(*known) =>
+                        return Err(format!("“{}” changed since. It was left in place.", name(path))),
+                    _ => {}
+                }
+            }
+        }
+        let touched = match step {
+            Step::Moved { from, to, .. } => vec![from, to],
+            Step::Stashed { path, .. } | Step::Appeared { path, .. } | Step::MadeFolder { path, .. } | Step::RemovedFolder { path, .. } => vec![path],
+        };
+        for path in touched {
+            later.insert(path.clone());
+            for parent in path.ancestors().skip(1) { if !above.insert(parent.to_path_buf()) { break; } }
         }
     }
     Ok(())
