@@ -47,6 +47,8 @@ impl App {
                 self.change_search();
             }
             DISKS => self.disks(),
+            TERMINAL => self.open_terminals(),
+            OPEN_WITH => self.open_with(),
             FILTERS if !special(&self.v.cwd) => self.search_filters(),
             MISSED => self.show_missed(),
             SIDEBAR => { self.settings.sidebar = !self.settings.sidebar; self.status(); self.persist(); }
@@ -328,7 +330,8 @@ impl App {
                 }
             } else if network::remote(&self.v.cwd) {
                 if n == 1 { actions.push((OPEN, "Open")); }
-                if n > 0 { actions.push((COPY, "Copy files")); actions.push((COPY_PATH, "Copy address")); }
+                if n > 0 { actions.push((COPY, "Copy files")); actions.push((COPY_PATH, "Copy address")); actions.push((OPEN_WITH, "Open with…")); }
+                else { actions.push((TERMINAL, "Open terminal here")); }
             } else if in_network(&self.v.cwd) {
                 if n == 1 { actions.push((OPEN, "Open share")); }
                 actions.push((CONNECT, "Connect to server…"));
@@ -357,7 +360,8 @@ impl App {
                             }
                         }
                     }
-                    if self.chosen().iter().any(|i| i.dir) { actions.push((OPEN_TAB, "Open in new tab")); }
+                    actions.push((OPEN_WITH, "Open with…"));
+                    if self.chosen().iter().any(|i| i.dir) { actions.push((OPEN_TAB, "Open in new tab")); actions.push((TERMINAL, "Open terminal here")); }
                     actions.push((PIN, "Pin to Places"));
                     if self.v.search.deep && n == 1 { actions.push((REVEAL, "Show in folder")); }
                     actions.push((MOVE_TO, "Move to folder…"));
@@ -378,7 +382,7 @@ impl App {
                 if !self.clip.is_empty() || gtk_clipboard_wait_is_uris_available(clipboard::board()) != 0 { actions.push((PASTE, "Paste here")); }
                 actions.push((NEW_FOLDER, "New folder…"));
                 actions.push((NEW_FILE, "New file…"));
-                if n == 0 { actions.push((PIN, "Pin this folder to Places")); actions.push((COPY_PATH, "Copy folder path")); }
+                if n == 0 { actions.push((PIN, "Pin this folder to Places")); actions.push((COPY_PATH, "Copy folder path")); actions.push((TERMINAL, "Open terminal here")); }
             }
             actions.push((ALL, "Select all"));
             actions.push((0, ""));
@@ -416,6 +420,15 @@ impl App {
             if context { gtk_menu_popup_at_pointer(menu, event); }
             else { gtk_menu_popup_at_widget(menu, self.ui.more, 9, 3, nil()); }
         }
+    }
+
+    pub fn empty_menu(&mut self, event: P) -> i32 {
+        let mut button = 0;
+        unsafe { gdk_event_get_button(event, &mut button); }
+        if button != 3 { return 0; }
+        unsafe { self.v.clear(); }
+        self.menu(event, true);
+        1
     }
 
     pub fn mouse(&mut self, w: P, e: P) -> i32 {
@@ -563,6 +576,7 @@ impl App {
                     0xff08 => UP,
                     0xffbe => HELP,
                     0xffbf => RENAME,
+                    0xffc1 => if shift { TERMINAL } else { 0 },
                     0xffc2 => REFRESH,
                     0xffc3 => if shift { MOVE_PANE } else { MOVE_TO },
                     0xffc4 => if shift { COPY_PANE } else { COPY_TO },

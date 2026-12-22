@@ -260,7 +260,7 @@ unsafe fn widgets(id: usize, data: P, cells: P) -> Widgets {
         }
         // Empty panes have no focusable child. A click still activates them.
         gtk_widget_add_events(pages, 256);
-        hook_event(pages, c"button-press-event".as_ptr(), focused, data, nil(), 0);
+        hook_event(pages, c"button-press-event".as_ptr(), pressed, data, nil(), 0);
         crate::drag::destination(pages, data);
         Widgets { outer, head, head_title, pages, rows, tiles, row_page, tile_page, empty, empty_icon, empty_text,
             selection, columns, row_picture, tile_picture, tile_text, date_width }
@@ -270,6 +270,11 @@ unsafe fn widgets(id: usize, data: P, cells: P) -> Widgets {
 extern "C" fn focused(w: P, _event: P, data: P) -> i32 {
     dispatch(data, |app| { app.touch(w); 0 });
     0
+}
+
+// Lists handle their own clicks. This is the message of an empty folder.
+extern "C" fn pressed(w: P, event: P, data: P) -> i32 {
+    dispatch(data, |app| { app.touch(w); if app.v.visible.is_empty() { app.empty_menu(event) } else { 0 } })
 }
 
 // Drawing callbacks. The argument is the pane created with these widgets.

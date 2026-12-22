@@ -1,0 +1,194 @@
+//! The desktop's terminal and the applications registered for a file.
+//! Every program gets separate arguments, so names are never parsed by a shell.
+use crate::{App, Item, disk};
+use crate::dialogs::{dialog, buttons};
+use crate::disk::{path_z, text, z};
+use crate::ffi::*;
+use crate::settings::check;
+use crate::ui::*;
+use std::path::{Path, PathBuf};
+
+const LOCAL: &str = "This works with local folders only. Copy the items to a folder on this computer first.";
+const WINDOWS: usize = 8;
+
+fn installed(program: &str) -> bool {
+    unsafe {
+        let found = g_find_program_in_path(z(program).as_ptr());
+        let yes = !found.is_null();
+        g_free(found);
+        yes
+    }
+}
+
+// Split a configured command. It may hold arguments such as "kitty --single-instance".
+fn split(command: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    unsafe {
+        let mut count = 0;
+        let mut argv = std::ptr::null_mut::<S>();
+        if g_shell_parse_argv(z(command).as_ptr(), &mut count, &mut argv, std::ptr::null_mut::<*mut GError>()) != 0 {
+            for n in 0..count.max(0) as usize { words.push(text(*argv.add(n))); }
+            g_strfreev(argv);
+        }
+    }
+    if words.first().is_some_and(|w| installed(w)) { words } else { Vec::new() }
+}
+
+fn plasma() -> Option<String> {
+    let mut folders = vec![unsafe { PathBuf::from(text(g_get_user_config_dir())) }];
+    folders.push(PathBuf::from("/etc/xdg"));
+    for folder in folders {
+        let Ok(settings) = std::fs::read_to_string(folder.join("kdeglobals")) else { continue; };
+        let mut general = false;
+        for line in settings.lines() {
+            let line = line.trim();
+            if line.starts_with('[') { general = line == "[General]"; continue; }
+            if !general { continue; }
+            if let Some((name, value)) = line.split_once('=') {
+                if name.trim().trim_end_matches("[$e]") == "TerminalApplication" && !value.trim().is_empty() { return Some(value.trim().to_string()); }
+            }
+        }
+    }
+    None
+}
+
+fn gnome() -> Option<String> {
+    let id = c"org.gnome.desktop.default-applications.terminal";
+    unsafe {
+        let schema = g_settings_schema_source_lookup(g_settings_schema_source_get_default(), id.as_ptr(), 1);
+        if schema.is_null() { return None; }
+        g_settings_schema_unref(schema);
+        let settings = g_settings_new(id.as_ptr());
+        let value = g_settings_get_string(settings, c"exec".as_ptr());
+        let command = text(value as S);
+        g_free(value);
+        g_object_unref(settings);
+        if command.is_empty() { None } else { Some(command) }
+    }
+}
+
+fn terminal() -> Vec<String> {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase();
+    if installed("xdg-terminal-exec") { return vec!["xdg-terminal-exec".to_string()]; }
+    let mut wanted = Vec::new();
+    if desktop.contains("gnome") || desktop.contains("cinnamon") || desktop.contains("unity") { wanted.extend(gnome()); wanted.extend(plasma()); }
+    else { wanted.extend(plasma()); }
+    for name in ["konsole", "ptyxis", "gnome-terminal", "kgx", "xfce4-terminal", "kitty", "alacritty", "foot", "xterm"] { wanted.push(name.to_string()); }
+    for command in wanted { let words = split(&command); if !words.is_empty() { return words; } }
+    Vec::new()
+}
+
+fn open_terminal(folder: &Path) -> Result<(), String> {
+    if !folder.is_absolute() || !folder.is_dir() { return Err(format!("{} is not an available folder.", disk::clean(&disk::display(folder)))); }
+    let words = terminal();
+    if words.is_empty() { return Err("No terminal application was found. Install Konsole or choose a default terminal in the desktop settings.".to_string()); }
+    let mut held: Vec<_> = words.iter().map(|w| z(w)).collect();
+    // Terminals that hand over to a running server ignore the process folder.
+    let name = words[0].rsplit('/').next().unwrap_or("");
+    let place = path_z(folder);
+    match name {
+        "konsole" => { held.push(z("--workdir")); held.push(place.clone()); }
+        "gnome-terminal" | "ptyxis" | "kgx" | "xfce4-terminal" => {
+            if name == "ptyxis" { held.push(z("--new-window")); }
+            let mut joined = std::ffi::OsString::from("--working-directory=");
+            joined.push(folder.as_os_str());
+            held.push(path_z(Path::new(&joined)));
+        }
+        _ => {}
+    }
+    let mut argv: Vec<S> = held.iter().map(|w| w.as_ptr()).collect();
+    argv.push(std::ptr::null::<i8>());
+    unsafe {
+        let mut err = std::ptr::null_mut::<GError>();
+        // Output of the terminal itself is not ours to show.
+        let launcher = g_subprocess_launcher_new(8 | 32);
+        g_subprocess_launcher_set_cwd(launcher, place.as_ptr());
+        g_subprocess_launcher_setenv(launcher, c"PWD".as_ptr(), place.as_ptr(), 1);
+        let child = g_subprocess_launcher_spawnv(launcher, argv.as_ptr(), &mut err);
+        g_object_unref(launcher);
+        if child.is_null() { return Err(disk::gio_error(err)); }
+        g_object_unref(child);
+    }
+    Ok(())
+}
+
+fn kind(path: &Path) -> String {
+    unsafe {
+        let file = g_file_new_for_path(path_z(path).as_ptr());
+        let info = g_file_query_info(file, c"standard::content-type".as_ptr(), 0, nil(), std::ptr::null_mut::<*mut GError>());
+        g_object_unref(file);
+        if info.is_null() { return String::new(); }
+        let kind = text(g_file_info_get_content_type(info));
+        g_object_unref(info);
+        kind
+    }
+}
+
+impl App {
+    pub fn open_terminals(&mut self) {
+        let mut folders: Vec<PathBuf> = self.chosen().iter().filter(|i| i.dir).map(|i| i.path.clone()).collect();
+        if folders.is_empty() { folders.push(self.v.cwd.clone()); }
+        if special(&self.v.cwd) { self.error("Open terminal here", LOCAL); return; }
+        if folders.len() > WINDOWS { self.error("Open terminal here", &format!("Select up to {} folders.", WINDOWS)); return; }
+        for folder in folders {
+            if let Err(err) = open_terminal(&folder) { self.error("Open terminal here", &err); return; }
+        }
+        self.notify("Terminal opened");
+    }
+
+    pub fn open_with(&mut self) {
+        let items: Vec<Item> = self.chosen();
+        if items.is_empty() { return; }
+        if special(&self.v.cwd) { self.error("Open with", LOCAL); return; }
+        for item in &items { if let Err(err) = disk::unchanged(item) { self.error("Open with", &err); return; } }
+        let mut kinds: Vec<String> = Vec::new();
+        for item in &items { let kind = kind(&item.path); if !kind.is_empty() && !kinds.contains(&kind) { kinds.push(kind); } }
+        let Some(first) = kinds.first().cloned() else { self.error("Open with", "The type of this item is unknown."); return; };
+        let mut problem = None;
+        unsafe {
+            let (dialog, pane) = dialog(self.ui.win, "Open with");
+            let name = if items.len() == 1 { disk::clean(&items[0].name) } else { format!("{} items", items.len()) };
+            pack(pane, short_label(&name, "strong", 45), false);
+            let chooser = gtk_app_chooser_widget_new(z(&first).as_ptr());
+            gtk_app_chooser_widget_set_show_default(chooser, 1);
+            gtk_app_chooser_widget_set_show_recommended(chooser, 1);
+            gtk_app_chooser_widget_set_show_fallback(chooser, 1);
+            gtk_app_chooser_widget_set_show_other(chooser, 1);
+            gtk_widget_set_size_request(chooser, 420, 330);
+            pack(pane, chooser, true);
+            let types = if kinds.len() == 1 { first.clone() } else { format!("these {} file types", kinds.len()) };
+            let remember = check(pane, &format!("Always use this application for {}", types), false);
+            tip(remember, "Changes the default for every application on this desktop.");
+            buttons(dialog, "Open", false);
+            hook_event(chooser, c"application-activated".as_ptr(), activated, dialog, nil(), 0);
+            gtk_widget_show_all(dialog);
+            gtk_widget_grab_focus(chooser);
+            if gtk_dialog_run(dialog) == -5 {
+                let app = gtk_app_chooser_get_app_info(chooser);
+                if app.is_null() { problem = Some("Choose an application first.".to_string()); }
+                else {
+                    let mut list = std::ptr::null_mut::<Link>();
+                    for item in items.iter().rev() { list = g_list_prepend(list, g_file_new_for_path(path_z(&item.path).as_ptr())); }
+                    let context = gdk_display_get_app_launch_context(gtk_widget_get_display(dialog));
+                    let mut err = std::ptr::null_mut::<GError>();
+                    if g_app_info_launch(app, list, context, &mut err) == 0 { problem = Some(disk::gio_error(err)); }
+                    else if gtk_toggle_button_get_active(remember) != 0 {
+                        for kind in &kinds {
+                            let mut err = std::ptr::null_mut::<GError>();
+                            if g_app_info_set_as_default_for_type(app, z(kind).as_ptr(), &mut err) == 0 { problem = Some(disk::gio_error(err)); }
+                        }
+                    }
+                    let mut node = list;
+                    while !node.is_null() { g_object_unref((*node).data); node = (*node).next; }
+                    g_list_free(list);
+                    g_object_unref(context);
+                    g_object_unref(app);
+                }
+            }
+            gtk_widget_destroy(dialog);
+        }
+        if let Some(problem) = problem { self.error("Open with", &problem); }
+    }
+}
+
+extern "C" fn activated(_chooser: P, _app: P, dialog: P) -> i32 { unsafe { gtk_dialog_response(dialog, -5); } 0 }

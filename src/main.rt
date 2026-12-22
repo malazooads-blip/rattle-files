@@ -11,6 +11,7 @@ mod tasks;
 mod packing;
 mod filters;
 mod renaming;
+mod apps;
 mod properties;
 mod content;
 mod preview;
