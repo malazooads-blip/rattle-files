@@ -121,6 +121,12 @@ extern "C" fn tile_open(w: P, path: P, data: P) {
 extern "C" fn mouse(w: P, e: P, data: P) -> i32 {
     dispatch(data, |app| app.mouse(w, e))
 }
+extern "C" fn path_pressed(_w: P, e: P, data: P) -> i32 {
+    let mut button = 0;
+    unsafe { gdk_event_get_button(e, &mut button); }
+    if button != 1 { return 0; }
+    dispatch(data, |app| { app.action(ui::LOCATION); 1 })
+}
 extern "C" fn close(_w: P, _e: P, data: P) -> i32 {
     dispatch(data, |app| { app.quit(); 1 });
     1

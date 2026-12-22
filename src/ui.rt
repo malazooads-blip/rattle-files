@@ -505,7 +505,11 @@ impl Ui {
                 pack(self.crumbs, w, false);
                 if i == 0 && len > 3 { pack(self.crumbs, label("  …", "muted"), false); }
             }
-            pack(self.crumbs, gtk_box_new(0, 0), true);
+            // The empty rest of the path bar opens the address for typing.
+            let blank = gtk_event_box_new();
+            gtk_event_box_set_visible_window(blank, 0);
+            hook_event(blank, c"button-press-event".as_ptr(), crate::path_pressed, data, nil(), 0);
+            pack(self.crumbs, blank, true);
             let edit = button("document-edit-symbolic", "", "Edit location  ·  Ctrl+L", "tool", LOCATION, data);
             pack(self.crumbs, edit, false);
             gtk_widget_show_all(self.crumbs);
