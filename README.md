@@ -16,6 +16,8 @@ A native Linux file manager with a built-in photo and video viewer. The applicat
 
 اسحب الملفات إلى مجلد أو إلى سطح المكتب أو إلى منطقة رفع الملفات في المتصفح. اضغط **Ctrl** أثناء السحب للنسخ. افتح **Network** للوصول إلى المجلدات المشتركة. تعرض **Trash** فقط ما حذفته من Rattle Files منذ الإصدار 1.2، ويمكن استعادته بزر **Restore**.
 
+افتح تبويبًا جديدًا عبر **Ctrl+T**، واقسم النافذة إلى لوحتين عبر **F3**. اضغط **Ctrl+Z** للتراجع عن النقل أو النسخ أو إعادة التسمية أو الحذف إلى السلة. حدّد عدة عناصر واضغط **F2** لإعادة تسميتها معًا بعد مراجعة الأسماء الجديدة. من قائمة الزر الأيمن يمكنك ضغط الملفات أو فتحها بتطبيق آخر أو فتح الطرفية في المجلد.
+
 استخدم **Ctrl+L** ثم ابدأ كتابة المسار لرؤية الاقتراحات، و**Tab** للإكمال. يبحث **Ctrl+F** في أسماء الملفات والمجلدات، بما فيها المخفية والمتجاهلة داخل المجلدات الفرعية. اضغط **Ctrl+Shift+F** لتبديل نطاق البحث. ثبّت الملفات والمجلدات عبر **Ctrl+D** واضغط بزر الفأرة الأيمن على الاختصار لترتيبه أو إزالته. افتح **Appearance** من الشريط العلوي لتخصيص الألوان وكثافة العرض. اضغط بزر الفأرة الأيمن على ملف AppImage أو RPM لإظهار الخيارات المتاحة.
 
 انقر بزر الفأرة الأيمن على الجهاز ضمن **Removable Devices** لتغيير اسم القسم أو تهيئته أو فصله أو عرض خصائصه. يفتح **Manage partitions** القرص في مدير الأقسام. **التهيئة تمسح بيانات القسم المحدد** وتتطلب كتابة معرّفه للتأكيد.
@@ -35,6 +37,8 @@ cd rattle-files-linux-x86_64
 
 Run `./install.sh` to install for the current user. This places the executable in `~/.local/bin` and the launcher, icon and notices in your XDG data directory. It leaves the default file manager unchanged. The launcher can be pinned from the desktop application menu.
 
+Archives need libarchive 3 (`libarchive.so.13`), which the application links directly. `/usr/bin/7z` is optional and creates or opens encrypted 7z files. PDF pages in the Details sidebar need `/usr/bin/pdftoppm` and `/usr/bin/pdfinfo` from Poppler.
+
 Network connections use the desktop GIO backends. GVfs FUSE makes a connected share available as a regular folder. AppImage extraction uses `/usr/bin/unsquashfs` from squashfs-tools. The RPM action needs `/usr/bin/pkcon` and a working PackageKit service. All three features are optional.
 
 ## Drag and drop
@@ -47,9 +51,9 @@ The desktop or destination application controls drops outside Rattle Files. Drag
 
 Select files or folders and press **Ctrl+D** or choose **Pin to Places**. With no selection this pins the current folder. Right-click a shortcut to reorder or remove it without touching the original. The main menu can restore default places while keeping custom items. The ordered list lives in `$XDG_CONFIG_HOME/rattle-files/places`.
 
-Press **Ctrl+L** and type a path. Matching folders appear as you type. **Tab** completes a name. **Enter** opens a folder or reveals and selects the file at the entered path. Both absolute paths and `~/` work. Press **Ctrl+F** to search names recursively, including dotfiles and ignored folders. The Rattle worker matches a case-insensitive literal substring without invoking fd or reading ignore rules. **Ctrl+Shift+F** toggles background search in subfolders. The worker skips symbolic links to directories and stops after 2,000 additional matches. Narrow the query to see more relevant results. The list shows the containing folder for nested results. **Ctrl+Enter** reveals the selected file in its folder.
+Press **Ctrl+L** and type a path. Matching folders appear as you type. **Tab** completes a name. **Enter** opens a folder or reveals and selects the file at the entered path. Both absolute paths and `~/` work. Press **Ctrl+F** to search names recursively, including dotfiles and ignored folders. The Rattle worker matches a case-insensitive literal substring without invoking fd or reading ignore rules. **Ctrl+Shift+F** toggles background search in subfolders. The worker skips symbolic links to directories and has no result limit. **Ctrl+Alt+F** opens the filters for names, wildcards, regular expressions, contents, type, size and date. Filters can be saved under a name. Folders that could not be read are listed after the search. The list shows the containing folder for nested results. **Ctrl+Enter** reveals the selected file in its folder.
 
-The insights bar summarizes visible files or the selection. Directory contents are excluded from the byte total. Use **Largest file** to select the largest regular file. Copies show progress and throughput, with an estimated time remaining when the total size is known. The history button shows up to 12 recent operations for the current window, kept in memory.
+The insights bar summarizes visible files or the selection. Directory contents are excluded from the byte total. Use **Largest file** to select the largest regular file. Copies show progress and throughput, with an estimated time remaining when the total size is known. Transfers wait in a queue. Each one can be paused or cancelled, and a name that already exists asks whether to skip, keep both, merge or replace. The history button shows up to 12 recent operations for the current window, kept in memory.
 
 Open **Appearance** from the toolbar to select a light, dark or system theme, five accents, three spacing levels, the startup view, thumbnails, the sidebar and the insights bar. Preferences stay in `$XDG_CONFIG_HOME/rattle-files/appearance.conf` (normally `~/.config/rattle-files/appearance.conf`).
 
@@ -68,6 +72,16 @@ Hold **Ctrl** and turn the mouse wheel up or down over your files. The footer bu
 
 Two background workers load previews for the visible files and a small margin. Videos show a frame with a play badge without playing any audio. The app keeps up to 96 decoded originals at a maximum of 320 pixels per side in memory. It writes no thumbnail files. A file that cannot be decoded keeps its normal icon.
 
+## Tabs, panes and undo
+
+**Ctrl+T** opens a tab, **Ctrl+W** closes it and **Ctrl+Shift+T** brings it back. **F3** shows two folders side by side, and **Shift+F6** or **Shift+F7** moves or copies the selection to the other pane. Drag tabs to reorder them. Tabs return the next time the application starts. The list columns can be resized, reordered and hidden.
+
+**Ctrl+Z** reverses copies, moves, renames, new items and moves to the private Trash, and **Ctrl+Shift+Z** repeats them. An undo stops with an explanation if a file changed in the meantime. Permanent deletion cannot be undone. Undo history is kept until the window closes.
+
+## Rename many items
+
+Select several items and press **F2**. The dialog replaces literal text or a regular expression, adds text before or after the name, numbers items, changes letter case and handles extensions. The added text can hold `{n}`, `{date}`, `{time}`, `{year}`, `{month}` and `{day}`, taken from the modification time. The list shows each old and new name with any problem, and nothing is renamed until all names are valid. Swapped names and cycles work. If one rename fails, all names return to what they were. An interrupted rename is put back at the next start.
+
 ## Browse and organize
 
 Pass a folder or a media file on the command line, or double-click to open it. Click column headers to sort. Ctrl and Shift select multiple items. To duplicate a file, copy and paste it into the same folder.
@@ -83,7 +97,12 @@ Pass a folder or a media file on the command line, or double-click to open it. C
 | Ctrl+H, Ctrl+1, Ctrl+2 | Show hidden files, list, grid |
 | Ctrl+Shift+N, Ctrl+N | Create a folder or file |
 | Ctrl+A, Ctrl+C, Ctrl+X, Ctrl+V | Select all, copy, cut, paste |
-| Ctrl+Shift+C, F2, Space | Copy path, rename, properties |
+| Ctrl+Shift+C, F2, Space | Copy path, rename one or many, properties |
+| Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
+| Ctrl+T, Ctrl+W, Ctrl+Tab | New tab, close tab, next tab |
+| F3, Shift+F3, Shift+F6, Shift+F7 | Split view, switch pane, move or copy to the other pane |
+| Ctrl+Alt+F | Search filters |
+| Shift+F4 | Open a terminal in the folder or the selected folders |
 | Delete | Confirm a move to the private Trash, or permanent deletion inside it |
 | F1, F5, Escape, Ctrl+Q | Help, refresh, clear, quit |
 
@@ -108,13 +127,19 @@ Use the timeline and volume sliders for finer control. The folder button at the 
 
 Modification and deletion times use the local time zone and the format `YYYY/MM/DD hh:mm AM/PM`, for example `2026/03/07 03:31 PM`. Sorting uses the original timestamps.
 
-The information button in the toolbar toggles the Details sidebar. For photos with EXIF metadata, Exiv2 supplies camera and capture information.
+The information button in the toolbar toggles the Details sidebar. It previews images, a frame of a video, PDF pages and the beginning of text files. Text is shown as is and never run. For photos with EXIF metadata, Exiv2 supplies camera and capture information.
 
 Select a file and press **Space** to see its size, modification time, permissions, numeric owner and group, and MIME type inferred from the name. Optional media metadata uses `/usr/bin/ffprobe` and PDF metadata uses `/usr/bin/pdfinfo`. The available fields depend on the format and the metadata stored in the file. **Copy details** copies the displayed fields.
 
-## ZIP archives, media conversion and removable devices
+For folders and selections of several items, Properties counts files, folders, bytes and disk use in the background. Hard links count once and symbolic links are not followed. **Permissions** changes only the boxes you touch, shows the result in symbolic and octal form, and enters folders only when you ask. **Disks and partitions** in the main menu lists internal and removable volumes with their state and free space. Internal volumes are shown for information only.
 
-- Right-click a ZIP and choose **Extract ZIP to folder** to put its contents into a new sibling folder named after the archive. **Extract ZIP and move archive to Trash** sends the archive to Rattle Files Trash only after extraction succeeds. If the private Trash is on a different filesystem, the archive stays in place. Extraction uses `/usr/bin/python3` and the standard ZIP library.
+## Other applications
+
+**Open with** in the context menu lists the applications registered for the file type. The default changes only when you tick **Always use this application**. **Open terminal here** starts the terminal chosen in the desktop settings, or Konsole. Both need a local folder.
+
+## Archives, media conversion and removable devices
+
+- Right-click a ZIP and choose **Extract ZIP to folder** to put its contents into a new sibling folder named after the archive. **Extract ZIP and move archive to Trash** sends the archive to Rattle Files Trash only after extraction succeeds. If the private Trash is on a different filesystem, the archive stays in place. ZIP, 7z, TAR, ISO, CPIO and compressed files open in the same way. RAR files open through libarchive, which does not support every variant. **Browse and extract** shows the contents and extracts a selection. **Compress** creates ZIP, 7z and TAR archives with three levels and optional passwords for ZIP and 7z. Entries that point outside the target folder, unsafe links and archives that expand suspiciously are refused. Passwords are never placed in program arguments. Creating RAR files is not supported, and encrypted RAR files cannot be opened.
 - Right-click a local image, video or audio file and choose **Convert format**. Video profiles include MP4 with H.264, HEVC or AV1, MKV with H.264, and WebM with VP9. Images support JPEG, PNG and WebP. Audio supports MP3, AAC in M4A, WAV, FLAC and Opus. Conversion uses `/usr/bin/ffmpeg` and its available encoders. It writes beside the original. Video uses the first video and audio tracks, and image conversion writes the first frame.
 - **Removable devices** lists connected storage volumes reported by the desktop. Click a mounted device to open it. Click an unmounted volume to ask the desktop to mount it and then open its folder.
 
@@ -124,8 +149,8 @@ Right-click a removable volume to **Rename volume**, **Format volume**, **Unmoun
 
 ## File operations
 
-- A copy is prepared in a private directory before publication. Linux `renameat2` with `RENAME_NOREPLACE` protects moves and renames against replacing existing destinations.
-- Cut and paste moves work on one filesystem within the same window. For another drive, copy, verify the result, then send the original to Trash. External clipboard file URLs are imported as copies. Progress and cancellation are available during transfers. Cancelling leaves completed items in place.
+- Copies are prepared under a private name before publication. Linux `renameat2` with `RENAME_NOREPLACE` protects moves and renames against replacing existing destinations.
+- Moving to another drive copies and checks each item before removing its original. Cut works within the same window. External clipboard file URLs are imported as copies. Progress and cancellation are available during transfers. Cancelling leaves completed items in place.
 - Regular files, directories and symbolic links can be copied. Links themselves are copied. The app does not preserve every ACL, extended attribute or hard-link relationship.
 - Local copies try filesystem cloning, then bounded kernel transfers and buffered I/O. Failed Trash operations leave originals in place.
 - This is experimental software. Native GTK callbacks require Rattle's unproved FFI mode. The executable has no formal safety proof. Keep backups of important files.
@@ -149,6 +174,8 @@ The default build uses whole-program `-O3`. Use `OPTIMIZE=0 ./build.sh` for a ba
 To exercise the GUI, run `./test-previews.sh` after building. It uses Xvfb, xdotool, FFmpeg and ImageMagick 7 to generate a WebM clip and a portrait, verify their thumbnails and check Ctrl+wheel in both views. The test only uses synthetic media and a temporary home.
 
 Run `./test-devices.sh` to check the removable device menu, UDisks calls and safety checks on a synthetic disk. This test uses Bubblewrap, a private D-Bus service, Python with PyGObject, GIO development headers, Xvfb and xdotool.
+
+Each further script covers one area: `test-loading.sh`, `test-tabs.sh`, `test-transfer.sh`, `test-undo.sh`, `test-preview-pane.sh`, `test-archives.sh`, `test-archive-ui.sh`, `test-search.sh`, `test-search-ui.sh`, `test-rename.sh`, `test-properties.sh` and `test-integration.sh`. `test-latency.sh` measures how fast large folders appear. They use temporary homes, private X servers and test programs only.
 
 Run `./test-places.sh` to check pinning, reordering, removal and hidden results. Run `./test-desktop.sh` to exercise drag and drop, private Trash, a simulated mounted share, path completion and search in a temporary Xvfb session. Run `./benchmark.sh` to time nested name search and the copy and rename of a 128 MiB synthetic file. The benchmark compares the copies and cleans up its temporary folder. Set `TMPDIR` to test a particular filesystem.
 

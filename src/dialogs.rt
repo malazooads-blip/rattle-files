@@ -237,7 +237,9 @@ impl App {
             let columns = gtk_box_new(0, 24);
             let left = gtk_box_new(1, 18);
             let right = gtk_box_new(1, 18);
-            pack(pane, columns, true);
+            let view = scroll(columns);
+            gtk_widget_set_size_request(view, -1, 600);
+            pack(pane, view, true);
             pack(columns, left, true);
             pack(columns, gtk_separator_new(1), false);
             pack(columns, right, true);
@@ -248,6 +250,7 @@ impl App {
                 ("Ctrl+L", "Enter a path"),
                 ("Ctrl+F", "Search all names"),
                 ("Ctrl+Shift+F", "Toggle subfolders"),
+                ("Ctrl+Alt+F", "Search filters"),
                 ("Ctrl+Enter", "Show in folder"),
                 ("Ctrl+, / F9", "Appearance / sidebar"),
                 ("Ctrl+H", "Show hidden files"),
@@ -267,11 +270,6 @@ impl App {
                 ("F3 / Shift+F3", "Split / switch pane"),
                 ("Shift+F6 / F7", "Move / copy to other pane"),
             ]);
-            shortcut_group(left, "WINDOW", &[
-                ("F1", "Keyboard shortcuts"),
-                ("Esc", "Clear or cancel"),
-                ("Ctrl+Q", "Quit"),
-            ]);
             shortcut_group(right, "FILES", &[
                 ("Ctrl+N", "New file"),
                 ("Ctrl+D", "Pin to Places"),
@@ -281,7 +279,8 @@ impl App {
                 ("Ctrl+drag", "Copy to a folder"),
                 ("F6 / F7", "Move / copy to folder"),
                 ("Ctrl+Shift+C", "Copy path"),
-                ("F2", "Rename"),
+                ("F2", "Rename one or many"),
+                ("Shift+F4", "Open terminal here"),
                 ("Space", "Properties"),
                 ("Delete", "Move to Trash"),
                 ("Shift+Delete", "Delete permanently"),
@@ -292,6 +291,11 @@ impl App {
                 ("Space / M", "Play or pause / mute"),
                 ("← / →", "Seek 5 seconds"),
                 ("F / Esc", "Full screen / back"),
+            ]);
+            shortcut_group(right, "WINDOW", &[
+                ("F1", "Keyboard shortcuts"),
+                ("Esc", "Clear or cancel"),
+                ("Ctrl+Q", "Quit"),
             ]);
             gtk_dialog_add_button(dialog, c"Close".as_ptr(), -7);
             gtk_dialog_set_default_response(dialog, -7);
