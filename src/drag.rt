@@ -13,6 +13,7 @@ const COPY: u32 = 2;
 const MOVE: u32 = 4;
 const BUTTON1: u32 = 256;
 const CONTROL: u32 = 4;
+const SHIFT: u32 = 1;
 
 #[derive(Drop)]
 pub struct Drag {
@@ -180,6 +181,10 @@ extern "C" fn ended(_w: P, _context: P, data: P) {
 }
 
 impl App {
+    fn held(&self, key: u32) -> bool {
+        unsafe { gdk_keymap_get_modifier_state(gdk_keymap_get_for_display(gtk_widget_get_display(self.ui.win))) & key != 0 }
+    }
+
     // Drop positions are relative to the stack. Translate to the active
     // view, including its header and scroll offset, before looking up rows.
     fn drop_location(&self, widget: P, x: i32, y: i32) -> Option<(PathBuf, Option<usize>)> {
@@ -189,6 +194,7 @@ impl App {
                 let id = g_object_get_data(widget, c"rattle-command".as_ptr()) as usize;
                 let path = if id == UP { self.v.cwd.parent()?.to_path_buf() }
                     else if id >= SELECT_ID { self.tab_folder(id - SELECT_ID)? }
+                    else if id >= 50000 && id < 51000 { self.device_folder(id - 50000)? }
                     else if id >= CRUMB { self.ui.trail.get(id - CRUMB)?.clone() }
                     else if id >= PLACE { self.ui.places.get(id - PLACE)?.0.clone() }
                     else { return None; };
@@ -221,11 +227,10 @@ impl App {
             if in_trash(location) { return if local { actions & MOVE } else { 0 }; }
             if !location.is_absolute() { return 0; }
             if !local { return actions & COPY; }
-            let keymap = gdk_keymap_get_for_display(gtk_widget_get_display(self.ui.win));
-            let ctrl = gdk_keymap_get_modifier_state(keymap) & CONTROL != 0;
             if self.drag.items.iter().any(|i| i.dir && location.starts_with(&i.path)) { return 0; }
-            if ctrl { return actions & COPY; }
+            if self.held(CONTROL) { return actions & COPY; }
             if self.drag.items.iter().any(|i| i.path.parent() == Some(location)) { return 0; }
+            if self.held(SHIFT) { return actions & MOVE; }
             let dev = if let Some(target) = row.and_then(|i| self.v.item(i)) {
                 if !target.link { Some(target.identity.0) } else { std::fs::metadata(location).ok().map(|m| m.dev()) }
             } else { std::fs::metadata(location).ok().map(|m| m.dev()) };
@@ -267,6 +272,7 @@ impl App {
             let name = clean(&basename(&folder));
             let hint = if in_trash(&folder) { "Move to Rattle Files Trash…".to_string() }
                 else if action == MOVE { format!("Move to {}   ·   Ctrl to copy", name) }
+                else if local { format!("Copy to {}   ·   Shift to move", name) }
                 else { format!("Copy to {}", name) };
             self.announce(&hint);
         } else if self.drag.over {
@@ -321,7 +327,7 @@ impl App {
             if self.drag.items.is_empty() || self.drag.items.iter().any(|i| {
                 (i.dir && !i.link && dest.starts_with(&i.path)) || (action == MOVE && i.path.parent() == Some(dest.as_path()))
             }) { return 0; }
-            let op = if action == MOVE && self.drag.items.iter().all(|i| i.identity.0 == meta.dev()) {
+            let op = if action == MOVE && (self.held(SHIFT) || self.drag.items.iter().all(|i| i.identity.0 == meta.dev())) {
                 Operation::Move
             } else { Operation::Copy };
             self.drag.accepted = Some((self.drag.items.clone(), dest, op));

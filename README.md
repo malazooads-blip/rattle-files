@@ -43,7 +43,7 @@ Network connections use the desktop GIO backends. GVfs FUSE makes a connected sh
 
 ## Drag and drop
 
-Drag a selection from the list or grid. A border highlights the destination and the footer shows the action. Drop onto a folder, the parent arrow, an address breadcrumb or a sidebar place. The edges of the view scroll during a drag. Inside one window, dropping onto another folder on the same filesystem moves files. Hold **Ctrl** to copy, or press **Esc** to cancel. Transfers from other windows and transfers across drives use copies. Rattle Files never requests that a different source application delete the originals.
+Drag a selection from the list or grid. A border highlights the destination and the footer shows the action. Drop onto a folder, the parent arrow, an address breadcrumb or a sidebar place. The edges of the view scroll during a drag. Inside one window, dropping onto another folder on the same filesystem moves files. Hold **Ctrl** to copy, or press **Esc** to cancel. Sidebar entries of mounted removable devices accept files too. Transfers across drives copy by default; hold **Shift** to move instead. The context menu of a selection also offers **Move to** and **Copy to** each connected drive. Transfers from other windows use copies. Rattle Files never requests that a different source application delete the originals.
 
 The desktop or destination application controls drops outside Rattle Files. Drag files onto a supporting browser upload area to attach them. The application uses [GTK drag and drop](https://docs.gtk.org/gtk3/signal.Widget.drag-data-received.html) and local file URLs.
 

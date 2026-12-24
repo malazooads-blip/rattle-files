@@ -11,6 +11,7 @@ chmod 700 "$tmp/run"
 ln -s testdisk/test1 "$tmp/block/test1"
 echo 472 >"$tmp/block/testdisk/diskseq"
 echo 1 >"$tmp/block/testdisk/test1/partition"
+echo a >"$tmp/Starting/a.txt"; echo b >"$tmp/Starting/b.txt"; touch -d "1 hour ago" "$tmp/Starting/a.txt"
 touch "$tmp/present" "$tmp/mounted" "$tmp/operations"
 echo -e '#!/bin/sh\necho "$@" > /fixture/editor-args' > "$tmp/editor"
 chmod +x "$tmp/editor"
@@ -158,6 +159,23 @@ xdotool key ctrl+w
 sleep .4
 test ! -s operations
 echo 'Open in new window and tab passed'
+# Send a file with the menu, then drop another one on the drive.
+xdotool mousemove --window "$win" 400 188 click 3
+sleep .3
+xdotool key --delay 35 Home Down Down Down Down Down Return
+sleep .6
+test -f USB-Test/b.txt
+test ! -e Starting/b.txt
+xdotool mousemove --window "$win" 400 188 mousedown 1
+for i in {1..12}; do xdotool mousemove --window "$win" "$((400-313*i/12))" "$((188+224*i/12))"; sleep .04; done
+sleep .2
+xdotool mouseup 1
+sleep .8
+test -f USB-Test/a.txt
+test ! -e Starting/a.txt
+xdotool mousemove 0 0
+test ! -s operations
+echo 'Send and drop onto a drive passed'
 menu Home Down Down Down Return
 test "$(wc -l < operations)" = 1
 grep -q 'test1 Unmount' operations

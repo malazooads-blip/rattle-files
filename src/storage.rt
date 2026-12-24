@@ -6,6 +6,43 @@ fn nil() -> P { std::ptr::null_mut::<u8>() }
 use std::path::Path;
 use std::fs;
 
+// The kernel's number for the kind of filesystem that holds this folder.
+pub fn kind(folder: &Path) -> u64 {
+    let mut raw = [0u8; 120];
+    if std::os::linux::statfs(disk::path_z(folder).as_bytes_with_nul(), &mut raw) != 0 { return 0; }
+    let mut value = 0u64;
+    for i in 0..4 { value |= (raw[i] as u64) << (i * 8); }
+    value
+}
+
+pub const FAT: u64 = 0x4d44;
+const MEMORY: u64 = 0x01021994;
+
+// Whether several files at once are faster here than one after another. That
+// holds for built-in solid state disks, not for spinning, USB or network ones.
+pub fn quick(folder: &Path) -> bool {
+    if kind(folder) == MEMORY { return true; }
+    let device = unsafe {
+        let mount = g_unix_mount_for(disk::path_z(folder).as_ptr(), std::ptr::null_mut::<u64>());
+        if mount.is_null() { return false; }
+        let device = text(g_unix_mount_get_device_path(mount));
+        g_unix_mount_free(mount);
+        device
+    };
+    let Ok(real) = fs::canonicalize(&device) else { return false; };
+    let Some(name) = real.strip_prefix("/dev").ok().and_then(|n| n.to_str()) else { return false; };
+    let node = Path::new("/sys/class/block").join(name);
+    let Ok(node) = fs::canonicalize(&node) else { return false; };
+    if node.to_string_lossy().contains("/usb") { return false; }
+    // A partition finds these one level up, at its disk.
+    for place in [node.clone(), node.parent().map(|p| p.to_path_buf()).unwrap_or(node)] {
+        if let Ok(value) = fs::read_to_string(place.join("queue/rotational")) {
+            return value.trim() == "0" && !fs::read_to_string(place.join("removable")).is_ok_and(|v| v.trim() == "1");
+        }
+    }
+    false
+}
+
 pub fn space(folder: &Path) -> Option<(u64, u64)> {
     unsafe {
         let file = g_file_new_for_path(disk::path_z(folder).as_ptr());

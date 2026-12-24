@@ -1,9 +1,11 @@
 //! Copy and move with conflict choices. Copies are staged in a private folder
 //! beside the destination and published with one atomic rename. A move to
 //! another filesystem removes its source only after the complete copy was
-//! published and the source proved unchanged.
+//! published, written to the disk and the source proved unchanged. Data reaches
+//! the disk while it is copied, and one request at the end makes all files safe,
+//! because asking after each small file takes longer than copying it.
 use crate::disk::{self, Item, Job};
-use crate::{network, trash, undo};
+use crate::{network, storage, trash, undo};
 use crate::undo::Step;
 use crate::ffi::*;
 use std::fs;
@@ -11,6 +13,7 @@ use std::io;
 use std::os::linux;
 use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const CANCELLED: &str = "Cancelled.";
@@ -127,12 +130,131 @@ fn copy_attributes(from: u32, to: u32) {
     }
 }
 
-fn copy_tree(source: &Path, dest: &Path, durable: bool, job: &Job) -> io::Result<Vec<Seen>> {
+const SMALL: u64 = 1048576;
+const CHUNK: u64 = 8388608;
+
+// Filesystems where one request at the end reliably covers every file. FUSE and
+// network ones may ignore it, so there each file is made safe on its own.
+fn syncs_whole(kind: u64) -> bool {
+    matches!(kind, 0x9123683e | 0xef53 | 0x58465342 | 0xf2f52010 | storage::FAT | 0x2011bab0 | 0x7366746e | 0x01021994)
+}
+
+// A regular file still to be copied, with what the walk saw.
+#[derive(Clone, Drop)]
+struct Piece { input: PathBuf, output: PathBuf, mode: u32, state: [i64; 7] }
+
+fn size_of(piece: &Piece) -> u64 { piece.state[2].max(0) as u64 }
+
+// Say what cannot work before copying for minutes.
+fn check_room(small: &[Piece], large: &[Piece], source: &Path, base: &Path) -> io::Result<()> {
+    let kind = storage::kind(base);
+    if kind == storage::FAT {
+        if let Some(piece) = large.iter().find(|p| size_of(p) > 4294967295) {
+            return Err(io::Error::other(format!("“{}” is larger than 4 GB, the limit of this FAT32 drive. Format the drive as exFAT to store it.", disk::clean(&disk::basename(&piece.input)))));
+        }
+    }
+    // Copies on one disk may share their data, and Btrfs may compress it.
+    let device = |p: &Path| fs::symlink_metadata(p).map(|m| m.dev()).ok();
+    if kind == 0x9123683e || device(source) == device(base) { return Ok(()); }
+    let total = small.iter().chain(large.iter()).fold(0u64, |sum, p| sum.saturating_add(size_of(p)));
+    if let Some((_, free)) = storage::space(base) {
+        if total > free { return Err(io::Error::other(format!("There is not enough free space. {} is needed and {} is free.", disk::bytes(total), disk::bytes(free)))); }
+    }
+    Ok(())
+}
+
+fn copy_file(piece: &Piece, durable: bool, whole: bool, buffer: &mut Vec<u8>, job: &Job) -> io::Result<()> {
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut queue = vec![(source.to_path_buf(), dest.to_path_buf())];
+    use std::os::unix::fs::OpenOptionsExt;
+    hold_io(job)?;
+    job.lock().name = disk::basename(&piece.input);
+    // O_NOFOLLOW and O_NONBLOCK protect against a last-minute link or FIFO.
+    let mut from = fs::OpenOptions::new().read(true).custom_flags(0x20800).open(&piece.input)?;
+    let opened = from.metadata()?;
+    if !opened.is_file() || state(&opened)[..2] != piece.state[..2] {
+        return Err(io::Error::other("The source file changed during the copy."));
+    }
+    let length = opened.len();
+    let mut to = fs::OpenOptions::new().write(true).create_new(true).mode(piece.mode & 0o777).open(&piece.output).map_err(|e| {
+        if e.raw_os_error() == Some(22) { io::Error::other(format!("This drive does not accept the name “{}”.", disk::clean(&disk::basename(&piece.input)))) } else { e }
+    })?;
+    let (input_fd, output_fd) = (from.as_raw_fd() as u32, to.as_raw_fd() as u32);
+    let large = length > SMALL;
+    if large { let _ = linux::fadvise64(input_fd, 0, 0, 2); }
+    let mut copied = 0u64;
+    // Linux FICLONE creates an independent copy-on-write file. Fall back to
+    // bounded kernel transfers, then ordinary reads/writes.
+    if length > 0 && linux::ioctl_ficlone(output_fd, 0x40049409, input_fd) == 0 {
+        copied = length;
+        job.lock().bytes += copied;
+    }
+    // Way 0 copies inside one filesystem, 1 between two, 2 through this program.
+    let mut way = 0;
+    let mut started = 0u64;
+    while copied < length {
+        hold_io(job)?;
+        let chunk = (length - copied).min(CHUNK) as usize;
+        let n = match way {
+            0 => linux::copy_file_range(input_fd, None, output_fd, None, chunk, 0),
+            1 => linux::sendfile(output_fd, input_fd, None, chunk),
+            _ => {
+                if buffer.is_empty() { *buffer = vec![0u8; 524288]; }
+                let n = from.read(buffer)?;
+                to.write_all(&buffer[..n])?;
+                if n == 0 { break; }
+                n as isize
+            }
+        };
+        if n <= 0 { way += 1; continue; }
+        copied += n as u64;
+        job.lock().bytes += n as u64;
+        // Keep the disk busy from the start, and never far behind. This also
+        // keeps the shown progress true for slow drives.
+        if durable && large && copied - started >= CHUNK {
+            let _ = linux::sync_file_range(output_fd, started as usize, (copied - started) as usize, 2);
+            if started >= CHUNK * 4 { let _ = linux::sync_file_range(output_fd, (started - CHUNK * 4) as usize, CHUNK as usize, 7); }
+            started = copied;
+        }
+    }
+    to.flush()?;
+    let end = from.metadata()?;
+    if to.metadata()?.len() != copied || state(&end)[..5] != state(&opened)[..5] || length != copied {
+        return Err(io::Error::other("The source changed during the copy. Try again."));
+    }
+    copy_attributes(input_fd, output_fd);
+    if let Ok(time) = opened.modified() { let _ = to.set_modified(time); }
+    if durable && !whole { to.sync_all()?; }
+    Ok(())
+}
+
+// Take small files one by one until none is left or one of them fails.
+fn copy_small(pieces: &Arc<Vec<Piece>>, next: &Arc<Mutex<(usize, Option<io::Error>)>>, durable: bool, whole: bool, job: &Job) {
     let mut buffer = Vec::new();
+    loop {
+        let index = {
+            let mut state = next.lock();
+            if state.1.is_some() || state.0 >= pieces.len() { return; }
+            state.0 += 1;
+            state.0 - 1
+        };
+        let Some(piece) = pieces.get(index) else { return; };
+        if let Err(e) = copy_file(piece, durable, whole, &mut buffer, job) {
+            let mut state = next.lock();
+            if state.1.is_none() { state.1 = Some(e); }
+            return;
+        }
+    }
+}
+
+fn copy_tree(source: &Path, dest: &Path, durable: bool, job: &Job) -> io::Result<Vec<Seen>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let base = dest.parent().unwrap_or(dest);
+    // Opened before the first write, so that it reports every failed one.
+    let anchor = fs::OpenOptions::new().read(true).custom_flags(0x30000).open(base).ok();
+    let mut queue = vec![(source.to_path_buf(), dest.to_path_buf())];
+    let (mut small, mut large) = (Vec::new(), Vec::new());
     let mut folders = Vec::new();
     let mut seen = Vec::new();
     while let Some((input, output)) = queue.pop() {
@@ -149,57 +271,42 @@ fn copy_tree(source: &Path, dest: &Path, durable: bool, job: &Job) -> io::Result
                 queue.push((child.path(), output.join(child.file_name())));
             }
         } else if m.is_file() {
-            job.lock().name = disk::basename(&input);
-            // O_NOFOLLOW and O_NONBLOCK protect against a last-minute link or FIFO.
-            let mut from = fs::OpenOptions::new().read(true).custom_flags(0x20800).open(&input)?;
-            let opened = from.metadata()?;
-            if !opened.is_file() || opened.dev() != m.dev() || opened.ino() != m.ino() {
-                return Err(io::Error::other("The source file changed during the copy."));
-            }
-            let mut to = fs::OpenOptions::new().write(true).create_new(true).mode(m.mode() & 0o777).open(&output)?;
-            let (input_fd, output_fd) = (from.as_raw_fd() as u32, to.as_raw_fd() as u32);
-            let mut copied = 0u64;
-            // Linux FICLONE creates an independent copy-on-write file. Fall
-            // back to bounded kernel transfers, then ordinary reads/writes.
-            if opened.len() > 0 && linux::ioctl_ficlone(output_fd, 0x40049409, input_fd) == 0 {
-                copied = opened.len();
-                job.lock().bytes += copied;
-            }
-            while copied < opened.len() {
-                hold_io(job)?;
-                let chunk = (opened.len() - copied).min(8388608) as usize;
-                let n = linux::copy_file_range(input_fd, None, output_fd, None, chunk, 0);
-                if n <= 0 { break; }
-                copied += n as u64;
-                job.lock().bytes += n as u64;
-            }
-            if copied < opened.len() && buffer.is_empty() { buffer = vec![0u8; 524288]; }
-            while copied < opened.len() {
-                hold_io(job)?;
-                let n = from.read(&mut buffer)?;
-                if n == 0 { break; }
-                to.write_all(&buffer[..n])?;
-                copied += n as u64;
-                job.lock().bytes += n as u64;
-            }
-            to.flush()?;
-            let end = from.metadata()?;
-            if to.metadata()?.len() != copied || state(&end)[..5] != state(&opened)[..5] || opened.len() != copied {
-                return Err(io::Error::other("The source changed during the copy. Try again."));
-            }
-            copy_attributes(input_fd, output_fd);
-            if let Ok(time) = opened.modified() { let _ = to.set_modified(time); }
-            if durable { to.sync_all()?; }
+            let piece = Piece { input, output, mode: m.mode(), state: state(&m) };
+            if m.len() > SMALL { large.push(piece); } else { small.push(piece); }
         } else {
             return Err(io::Error::other("Special files cannot be copied."));
         }
     }
+    check_room(&small, &large, source, base)?;
+    // For a few files their own requests are quicker, as the shared one also
+    // waits for data other programs are writing.
+    let whole = anchor.is_some() && small.len() > 32 && syncs_whole(storage::kind(base));
+    // Reading and writing several small files at once pays off on fast disks.
+    let crew = if small.len() > 16 && storage::quick(base) && storage::quick(source.parent().unwrap_or(source)) { 4 } else { 1 };
+    let small = Arc::new(small);
+    let next = Arc::new(Mutex::new((0usize, None)));
+    let mut helpers = Vec::new();
+    for _ in 1..crew {
+        let (small, next, job) = (small.clone(), next.clone(), job.clone());
+        helpers.push(std::thread::spawn(move || copy_small(&small, &next, durable, whole, &job)));
+    }
+    copy_small(&small, &next, durable, whole, job);
+    for helper in helpers { let _ = helper.join(); }
+    if let Some(e) = next.lock().1.take() { return Err(e); }
+    let mut buffer = Vec::new();
+    for piece in &large { copy_file(piece, durable, whole, &mut buffer, job)?; }
     // Apply final folder attributes after populating each directory.
     while let Some((path, mode, modified)) = folders.pop() {
         let dir = fs::OpenOptions::new().read(true).custom_flags(0x30000).open(&path)?;
         if let Some(time) = modified { let _ = dir.set_modified(time); }
         let _ = dir.set_permissions(fs::Permissions::from_mode(mode & 0o755));
-        if durable { dir.sync_all()?; }
+        if durable && !whole { dir.sync_all()?; }
+    }
+    if durable && whole {
+        hold_io(job)?;
+        job.lock().name = "Finishing writing to the drive".to_string();
+        let code = match &anchor { Some(dir) => linux::syncfs(dir.as_raw_fd() as u32), None => 0 };
+        if code != 0 { return Err(io::Error::from_raw_os_error((-code) as i32)); }
     }
     Ok(seen)
 }

@@ -276,20 +276,10 @@ fn stated_entries(item: &Item) -> u64 {
     match (tail.get(at + 10), tail.get(at + 11)) { (Some(a), Some(b)) => (*a as u64 | (*b as u64) << 8).max(1), _ => 1 }
 }
 
-// How many threads to use. A spinning disk is slower when several of them move
-// its heads.
+// How many threads to use.
 fn crew_size(item: &Item, root: &Path) -> usize {
     if item.size < 1048576 { return 1; }
-    if let Ok(meta) = fs::metadata(root) {
-        let dev = meta.dev();
-        let (major, minor) = (((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000), (dev & 0xff) | ((dev >> 12) & 0xffffff00));
-        for place in ["queue", "../queue"] {
-            if let Ok(text) = fs::read_to_string(format!("/sys/dev/block/{}:{}/{}/rotational", major, minor, place)) {
-                if text.trim() == "1" { return 1; }
-                break;
-            }
-        }
-    }
+    if !crate::storage::quick(root) { return 1; }
     // With many small files the threads mostly wait for the folder they share.
     let most = if item.size / stated_entries(item) < 65536 { 3 } else { 8 };
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(most)

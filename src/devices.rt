@@ -44,13 +44,15 @@ pub struct Devices {
     pending: Option<(P, MountReply)>,
     // Where the volume being mounted will open.
     place: usize,
+    // The volumes the open context menu offers.
+    offers: Vec<Device>,
     target: Option<Device>,
     work: Option<Work>,
 }
 
 impl Devices {
     pub fn new() -> Self {
-        Self { monitor: unsafe { g_volume_monitor_get() }, entries: Vec::new(), buttons: Vec::new(), pending: None, place: OPEN_VOLUME, target: None, work: None }
+        Self { monitor: unsafe { g_volume_monitor_get() }, entries: Vec::new(), buttons: Vec::new(), pending: None, place: OPEN_VOLUME, offers: Vec::new(), target: None, work: None }
     }
 
     pub fn busy(&self) -> bool { self.work.is_some() }
@@ -168,6 +170,7 @@ impl App {
                     let tip = format!("{} · {}\nRight-click to manage this device", verb, device.id);
                     let w = button("drive-removable-media-symbolic", &title, &tip, "place", 50000 + i, self.data);
                     hook_event(w, c"button-press-event".as_ptr(), device_menu, self.data, nil(), 0);
+                    if device.path.is_some() { crate::drag::destination(w, self.data); }
                     pack(group, w, false);
                     self.devices.buttons.push(w);
                 }
@@ -201,6 +204,25 @@ impl App {
             VOLUME_WINDOW => self.open_window(path),
             _ => self.browse(path, OPEN),
         }
+    }
+
+    // The folder of a mounted volume, by its place in the sidebar.
+    pub fn device_folder(&self, index: usize) -> Option<PathBuf> { self.devices.entries.get(index)?.path.clone() }
+
+    // Mounted volumes other than the one on screen, as places to send files to.
+    pub fn send_targets(&mut self) -> Vec<(usize, String)> {
+        let here = self.v.cwd.clone();
+        self.devices.offers = self.devices.entries.iter().filter(|d| d.path.as_ref().is_some_and(|p| !here.starts_with(p))).take(4).cloned().collect();
+        self.devices.offers.iter().enumerate().map(|(i, d)| (i, disk::clean(&d.name))).collect()
+    }
+
+    pub fn send_to_device(&mut self, index: usize, moving: bool) {
+        let Some(device) = self.devices.offers.get(index).cloned() else { return; };
+        // The drive may have been unplugged while the menu was open.
+        let there = self.devices.entries.iter().any(|d| *d == device);
+        let (Some(folder), true) = (device.path.clone(), there) else { self.notify("This drive is no longer connected."); return; };
+        let items = self.chosen();
+        if !items.is_empty() { self.transfer_into(items, folder, moving); }
     }
 
     pub fn open_device(&mut self, index: usize) { self.open_volume(index, OPEN_VOLUME); }

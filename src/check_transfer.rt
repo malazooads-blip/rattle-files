@@ -109,6 +109,52 @@ fn main() {
         return;
     }
 
+    // Many small files among larger ones, enough to be copied side by side and
+    // made safe together.
+    for op in [Operation::Copy, Operation::Move] {
+        let tree = home.join("crowd");
+        for i in 0..400usize {
+            let folder = tree.join(format!("{}/deep", i % 7));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(format!("{}.txt", i)), format!("{}", i).repeat(i)).unwrap();
+        }
+        fs::write(tree.join("large"), vec![7u8; 30000000]).unwrap();
+        fs::set_permissions(tree.join("3/deep/3.txt"), fs::Permissions::from_mode(0o640)).unwrap();
+        let old = fs::metadata(tree.join("3/deep/3.txt")).unwrap().modified().unwrap();
+        let job = begin(&[&tree], &disk, op, false);
+        finish(&job);
+        { let p = job.lock(); assert!(p.errors.is_empty() && p.bytes == p.expected, "{:?}", p.errors); }
+        let there = disk.join("crowd");
+        for i in 0..400usize {
+            assert!(fs::read_to_string(there.join(format!("{}/deep/{}.txt", i % 7, i))).unwrap() == format!("{}", i).repeat(i));
+        }
+        assert!(fs::read(there.join("large")).unwrap() == vec![7u8; 30000000]);
+        let kept = fs::metadata(there.join("3/deep/3.txt")).unwrap();
+        assert!(kept.mode() & 0o777 == 0o640 && kept.modified().unwrap() == old);
+        assert!(tree.exists() == (op == Operation::Copy));
+        fs::remove_dir_all(&there).unwrap();
+        if tree.exists() { fs::remove_dir_all(&tree).unwrap(); }
+    }
+    // One unreadable file among many keeps the whole original.
+    let tree = home.join("locked");
+    fs::create_dir(&tree).unwrap();
+    for i in 0..100 { fs::write(tree.join(i.to_string()), "x").unwrap(); }
+    fs::set_permissions(tree.join("50"), fs::Permissions::from_mode(0)).unwrap();
+    let job = begin(&[&tree], &disk, Operation::Move, false);
+    finish(&job);
+    let problems = job.lock().errors.len();
+    assert!(problems == 1 && fs::read_dir(&tree).unwrap().count() == 100 && !disk.join("locked").exists());
+    fs::remove_dir_all(&tree).unwrap();
+    // A file that cannot fit is refused before anything is written.
+    let vast = home.join("vast");
+    fs::File::create(&vast).unwrap().set_len(50000000000).unwrap();
+    let job = begin(&[&vast], &full, Operation::Move, false);
+    finish(&job);
+    { let p = job.lock(); assert!(p.bytes == 0 && p.errors.len() == 1 && p.errors[0].contains("not enough free space"), "{:?}", p.errors); }
+    assert!(vast.exists() && fs::read_dir(&full).unwrap().count() == 0);
+    fs::remove_file(&vast).unwrap();
+    println!("Many files and room checks passed");
+
     for (place, name) in [(&home, "one filesystem"), (&disk, "two filesystems")] {
         for op in [Operation::Copy, Operation::Move] {
             let moving = op == Operation::Move;
