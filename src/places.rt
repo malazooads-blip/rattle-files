@@ -86,6 +86,7 @@ pub unsafe fn populate(links: P, data: P, home: &Path) -> Vec<(PathBuf, P)> {
         ] {
             let w = button(icon, name, hint, "place", PLACE + places.len(), data);
             if uri != crate::network::URI && uri != SOFTWARE { crate::drag::destination(w, data); }
+            hook_event(w, c"button-press-event".as_ptr(), context, data, nil(), 0);
             hook_event(w, c"button-press-event".as_ptr(), middle, data, nil(), 0);
             pack(links, w, false);
             places.push((PathBuf::from(uri), w));
@@ -103,7 +104,10 @@ extern "C" fn context(w: P, event: P, data: P) -> i32 {
             let index = g_object_get_data(w, c"rattle-command".as_ptr()) as usize - PLACE;
             let menu = gtk_menu_new();
             gtk_menu_attach_to_widget(menu, app.ui.win, nil());
-            for (id, name) in [(20000, "Move up"), (30000, "Move down"), (40000, "Remove from Places")] {
+            // The fixed entries under Computer can be opened but not edited.
+            let pinned = index + 4 < app.ui.places.len();
+            for (id, name) in [(crate::ui::PLACE_TAB, "Open in new tab"), (crate::ui::PLACE_WINDOW, "Open in new window"), (20000, "Move up"), (30000, "Move down"), (40000, "Remove from Places")] {
+                if id < crate::ui::PLACE_TAB && !pinned { continue; }
                 if (id == 20000 && index == 0) || (id == 30000 && index + 5 >= app.ui.places.len()) { continue; }
                 let line = gtk_menu_item_new_with_label(z(name).as_ptr());
                 connect(line, "activate", id + index, data);

@@ -34,6 +34,17 @@ impl App {
             PIN | RESET_PLACES => self.edit_places(id),
             20000..=49999 => self.edit_places(id),
             50000..=50999 => self.open_device(id - 50000),
+            OPEN_WINDOW => {
+                let folders: Vec<PathBuf> = self.chosen().iter().filter(|i| i.dir).map(|i| i.path.clone()).collect();
+                if folders.len() > 5 { self.notify("Choose up to 5 folders to open in new windows."); }
+                else { for folder in folders { self.open_window(&folder); } }
+            }
+            54000..=54999 => {
+                if let Some((path, _)) = self.ui.places.get(id - PLACE_TAB).cloned() { self.open_in_tab(&path); }
+            }
+            55000..=55999 => {
+                if let Some((path, _)) = self.ui.places.get(id - PLACE_WINDOW).cloned() { self.open_window(&path); }
+            }
             51000..=51006 => self.manage_device(id),
             52000..=52003 => self.change_column(id - COLUMN),
             NEW_TAB => { let home = self.home.clone(); self.new_tab(&home, 0, None, true); }
@@ -383,7 +394,7 @@ impl App {
                         }
                     }
                     actions.push((OPEN_WITH, "Open with…"));
-                    if self.chosen().iter().any(|i| i.dir) { actions.push((OPEN_TAB, "Open in new tab")); actions.push((TERMINAL, "Open terminal here")); }
+                    if self.chosen().iter().any(|i| i.dir) { actions.push((OPEN_TAB, "Open in new tab")); actions.push((OPEN_WINDOW, "Open in new window")); actions.push((TERMINAL, "Open terminal here")); }
                     actions.push((PIN, "Pin to Places"));
                     if self.v.search.deep && n == 1 { actions.push((REVEAL, "Show in folder")); }
                     actions.push((MOVE_TO, "Move to folder…"));

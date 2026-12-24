@@ -36,7 +36,8 @@ xdotool key alt+Left
 sleep .4
 xdotool mousemove --window "$win" 75 422 click 3
 sleep .35
-xdotool key Home Return
+# Open in new tab and Open in new window come first, then Move up.
+xdotool key Home Down Down Return
 sleep .35
 test "$(tr '\0' '\n' <"$f" |tail -3 |head -1)" = "$HOME/Sample/Archive"
 xdotool mousemove --window "$win" 75 463 click 3

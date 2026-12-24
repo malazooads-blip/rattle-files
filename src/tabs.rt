@@ -378,6 +378,23 @@ impl App {
     pub fn open_in_tab(&mut self, path: &Path) {
         if special(path) || path.is_dir() { self.new_tab(path, 0, None, false); }
     }
+
+    // A second, independent window. It is given its folder, so it leaves the
+    // saved session to this one.
+    pub fn open_window(&mut self, path: &Path) {
+        // Still this program when an upgrade has replaced the file on disk.
+        let Ok(folder) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else { return; };
+        unsafe {
+            let mut err = std::ptr::null_mut::<GError>();
+            let child = g_subprocess_newv([c"/proc/self/exe".as_ptr(), folder.as_ptr(), std::ptr::null::<i8>()].as_ptr(), 0, &mut err);
+            if child.is_null() {
+                let message = disk::gio_error(err);
+                self.error("Unable to open a new window", &message);
+                return;
+            }
+            g_object_unref(child);
+        }
+    }
 }
 
 fn restore(v: &mut View, state: &Saved) {
