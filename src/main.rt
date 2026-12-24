@@ -152,7 +152,7 @@ extern "C" fn delete_release(_w: P, e: P, data: P) -> i32 {
     0
 }
 extern "C" fn previews(data: P) -> i32 {
-    dispatch(data, |app| { app.close_requested(); app.drag_scroll(); app.drag_open(); app.poll_loads(false); app.poll_sizes(); app.poll_software(); app.warm_icons(); app.poll_preview(); app.each_view(|app| { app.poll_search(); app.restore_anchor(); app.thumbnails(); }); 1 });
+    dispatch(data, |app| { app.close_requested(); app.drag_scroll(); app.drag_open(); app.show_question(); app.poll_loads(false); app.poll_sizes(); app.poll_software(); app.warm_icons(); app.poll_preview(); app.each_view(|app| { app.poll_search(); app.restore_anchor(); app.thumbnails(); }); 1 });
     1
 }
 extern "C" fn tick(data: P) -> i32 {

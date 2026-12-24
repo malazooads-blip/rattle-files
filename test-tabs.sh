@@ -47,7 +47,7 @@ go "$HOME/Two"; in_folder Two
 click 400 420; in_folder One
 key shift+F3; in_folder Two
 # The left pane holds One. Drag a.txt to the right pane.
-drag 320 304 800 420; key Return
+drag 320 304 800 420; sleep .3; key Return
 until_true test -f Two/a.txt
 missing One/a.txt
 drag 320 304 800 420 ctrl

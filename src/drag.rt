@@ -38,6 +38,8 @@ pub struct Drag {
     // A drop waiting for the choice between moving and copying.
     choice: Option<(Vec<Item>, PathBuf)>,
     question: P,
+    // Where to ask, once the drag itself is over.
+    ask_at: Option<(i32, i32)>,
 }
 
 impl Drag {
@@ -45,7 +47,7 @@ impl Drag {
         Self {
             pressed: None, source: nil(), context: nil(), items: Vec::new(),
             urls: String::new(), pending: None, trash_drop: Vec::new(), accepted: None, over: false, highlight: None, edge: None,
-            dwell: None, entered: 0, choice: None, question: nil(),
+            dwell: None, entered: 0, choice: None, question: nil(), ask_at: None,
         }
     }
 
@@ -337,9 +339,21 @@ impl App {
 
     pub fn asking_drop(&self) -> bool { !self.drag.question.is_null() && unsafe { gtk_widget_get_visible(self.drag.question) } != 0 }
 
+    // Remember a drop to ask about. A popover takes the input, which would cut
+    // off the end of the drag, so it opens from the timer after that.
+    fn ask_drop(&mut self, w: P, x: i32, y: i32, items: Vec<Item>, folder: PathBuf) {
+        let (mut left, mut top) = (0, 0);
+        unsafe { gtk_widget_translate_coordinates(w, gtk_bin_get_child(self.ui.win), x, y, &mut left, &mut top); }
+        self.drag.ask_at = Some((left, top));
+        self.drag.choice = Some((items, folder));
+    }
+
     // Ask beside the pointer what to do with dropped files. The popover belongs
     // to the window, so it needs no pointer grab from the desktop.
-    fn ask_drop(&mut self, w: P, x: i32, y: i32, items: Vec<Item>, folder: PathBuf) {
+    pub fn show_question(&mut self) {
+        if self.drag.ask_at.is_none() || self.drag.active() { return; }
+        let Some((left, top)) = self.drag.ask_at.take() else { return; };
+        let Some((items, folder)) = self.drag.choice.take() else { return; };
         unsafe {
             let root = gtk_bin_get_child(self.ui.win);
             if self.drag.question.is_null() { self.drag.question = gtk_popover_new(root); }
@@ -365,8 +379,6 @@ impl App {
             }
             gtk_container_add(popover, list);
             gtk_widget_show_all(list);
-            let (mut left, mut top) = (0, 0);
-            gtk_widget_translate_coordinates(w, root, x, y, &mut left, &mut top);
             gtk_popover_set_pointing_to(popover, &Rect { x: left, y: top, width: 1, height: 1 });
             gtk_popover_set_position(popover, 3);
             gtk_popover_popup(popover);
