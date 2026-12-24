@@ -25,6 +25,8 @@ const RENAME_VOLUME: usize = 51003;
 const FORMAT_VOLUME: usize = 51004;
 const PARTITIONS: usize = 51005;
 const PROPERTIES: usize = 51006;
+const VOLUME_TAB: usize = 51007;
+const VOLUME_WINDOW: usize = 51008;
 
 #[derive(Drop)]
 struct Work {
@@ -40,13 +42,15 @@ pub struct Devices {
     entries: Vec<Device>,
     buttons: Vec<P>,
     pending: Option<(P, MountReply)>,
+    // Where the volume being mounted will open.
+    place: usize,
     target: Option<Device>,
     work: Option<Work>,
 }
 
 impl Devices {
     pub fn new() -> Self {
-        Self { monitor: unsafe { g_volume_monitor_get() }, entries: Vec::new(), buttons: Vec::new(), pending: None, target: None, work: None }
+        Self { monitor: unsafe { g_volume_monitor_get() }, entries: Vec::new(), buttons: Vec::new(), pending: None, place: OPEN_VOLUME, target: None, work: None }
     }
 
     pub fn busy(&self) -> bool { self.work.is_some() }
@@ -186,12 +190,22 @@ impl App {
         if let Some((cancel, _)) = self.devices.pending.take() { unsafe { g_object_unref(cancel); } }
         self.update_devices();
         match response {
-            Ok(path) => self.browse(&path, OPEN),
+            Ok(path) => self.show_volume(&path, self.devices.place),
             Err(message) => self.error("Could not mount device", &message),
         }
     }
 
-    pub fn open_device(&mut self, index: usize) {
+    fn show_volume(&mut self, path: &std::path::Path, place: usize) {
+        match place {
+            VOLUME_TAB => self.open_in_tab(path),
+            VOLUME_WINDOW => self.open_window(path),
+            _ => self.browse(path, OPEN),
+        }
+    }
+
+    pub fn open_device(&mut self, index: usize) { self.open_volume(index, OPEN_VOLUME); }
+
+    fn open_volume(&mut self, index: usize, place: usize) {
         if self.devices.pending.is_some() || self.devices.busy() {
             self.notify("Wait for the device operation to finish.");
             return;
@@ -216,6 +230,7 @@ impl App {
                         let reply: MountReply = Arc::new(Mutex::new(None));
                         let data = Box::into_raw(Box::new(reply.clone())) as P;
                         self.devices.pending = Some((cancel, reply));
+                        self.devices.place = place;
                         g_volume_mount(volume, 0, operation, cancel, mounted, data);
                         g_object_unref(operation);
                         self.notify("Mounting device…");
@@ -225,7 +240,7 @@ impl App {
                 node = (*node).next;
             }
             g_list_free(list);
-            if let Some(path) = path { self.browse(&path, OPEN); }
+            if let Some(path) = path { self.show_volume(&path, place); }
         }
     }
 }
@@ -260,6 +275,8 @@ extern "C" fn device_menu(w: P, event: P, data: P) -> i32 {
             gtk_menu_attach_to_widget(menu, app.ui.win, nil());
             for (id, name) in [
                 (OPEN_VOLUME, if mounted { "Open" } else { "Mount and open" }),
+                (VOLUME_TAB, "Open in new tab"),
+                (VOLUME_WINDOW, "Open in new window"),
                 (UNMOUNT, "Unmount"),
                 (REMOVE, "Safely remove drive"),
                 (0, ""),
@@ -269,7 +286,7 @@ extern "C" fn device_menu(w: P, event: P, data: P) -> i32 {
                 (0, ""),
                 (PROPERTIES, "Device properties"),
             ] {
-                if (id == UNMOUNT && !mounted) || (raw && matches!(id, OPEN_VOLUME | RENAME_VOLUME)) { continue; }
+                if (id == UNMOUNT && !mounted) || (raw && matches!(id, OPEN_VOLUME | VOLUME_TAB | VOLUME_WINDOW | RENAME_VOLUME)) { continue; }
                 if id == 0 { gtk_menu_shell_append(menu, gtk_separator_menu_item_new()); continue; }
                 let line = gtk_menu_item_new_with_label(disk::z(name).as_ptr());
                 connect(line, "activate", id, data);
@@ -286,12 +303,14 @@ extern "C" fn device_menu(w: P, event: P, data: P) -> i32 {
 impl App {
     pub fn manage_device(&mut self, action: usize) {
         let Some(device) = self.devices.target.take() else { return; };
-        if self.devices.busy() || self.devices.pending.is_some() || self.busy() || self.connection.is_some() {
-            self.notify("Wait for the current operation to finish.");
+        // Opening a volume does not have to wait for a copy, only for other
+        // work on the devices.
+        if matches!(action, OPEN_VOLUME | VOLUME_TAB | VOLUME_WINDOW) {
+            if let Some(i) = self.devices.entries.iter().position(|v| v == &device) { self.open_volume(i, action); }
             return;
         }
-        if action == OPEN_VOLUME {
-            if let Some(i) = self.devices.entries.iter().position(|v| v == &device) { self.open_device(i); }
+        if self.devices.busy() || self.devices.pending.is_some() || self.busy() || self.connection.is_some() {
+            self.notify("Wait for the current operation to finish.");
             return;
         }
         let request = match action {

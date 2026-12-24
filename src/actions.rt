@@ -45,7 +45,7 @@ impl App {
             55000..=55999 => {
                 if let Some((path, _)) = self.ui.places.get(id - PLACE_WINDOW).cloned() { self.open_window(&path); }
             }
-            51000..=51006 => self.manage_device(id),
+            51000..=51008 => self.manage_device(id),
             52000..=52003 => self.change_column(id - COLUMN),
             NEW_TAB => { let home = self.home.clone(); self.new_tab(&home, 0, None, true); }
             CLOSE_TAB => self.close_tab(self.tab),

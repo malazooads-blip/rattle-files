@@ -59,6 +59,28 @@ head -c 2000000 all.zip >cut.zip; fails 'damaged' discard cut.zip; [[ -e cut.zip
 run create whole.tar.xz TAR.XZ 6 src >/dev/null; head -c 1500000 whole.tar.xz >cut.tar.xz; fails '' extract cut.tar.xz; [[ ! -e cut ]]
 echo garbage >bad.7z; fails 'damaged' extract bad.7z; echo garbage >bad.rar; fails 'damaged' extract bad.rar
 clean; echo 'Damaged archives passed'
+# Large enough for several threads: the same result, and one bad entry stops all.
+mkdir -p many/{a,b/c}; for i in {1..60}; do head -c 90000 /dev/urandom >"many/a/$i"; seq "$i" 9000 >"many/b/c/$i"; done; chmod 750 many/a/7
+run create many.zip ZIP 6 many >/dev/null; run extract many.zip crew >/dev/null; same many crew/many; rm -r crew
+run create many.7z 7z 6 many >/dev/null; run extract many.7z crew >/dev/null; same many crew/many; rm -r crew
+python3 - <<'PY'
+import zipfile
+z = zipfile.ZipFile('many.zip'); i = z.getinfo('many/a/40')
+data = bytearray(open('many.zip', 'rb').read()); at = i.header_offset + 45000; data[at:at + 200] = bytes(200)
+open('hurt.zip', 'wb').write(data)
+PY
+fails 'damaged' extract hurt.zip; [[ ! -e hurt ]]; clean
+ln -s /etc many/out; 7z a -snl links.7z many >/dev/null; fails 'link that leaves' extract links.7z; [[ ! -e links ]]; clean
+# Both ways of extracting can wait and can be cancelled.
+mkdir slow; for i in 1 2 3 4; do seq "$i" 9000000 >"slow/$i"; done
+for name in slow.zip slow.7z; do
+    7z a -mx=1 "$name" slow >/dev/null
+    [[ $(ARCHIVE_PAUSE=1 run extract "$name" waited) == held* ]]; diff -r slow waited/slow; rm -r waited
+    ARCHIVE_CANCEL=120 run extract "$name" x >/dev/null && exit 1 || [[ $? == 2 ]]
+    [[ ! -e x ]]; clean
+done
+rm -r slow slow.*
+echo 'Shared extraction passed'
 python3 - <<'PY'
 import io, tarfile, zipfile, warnings
 warnings.simplefilter('ignore')

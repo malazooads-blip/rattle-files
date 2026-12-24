@@ -709,6 +709,7 @@ unsafe extern "C" {
     pub fn g_checksum_free(sum: P);
     pub fn g_subprocess_get_stdout_pipe(child: P) -> P;
     pub fn g_input_stream_read(stream: P, buffer: *mut u8, count: usize, cancel: P, error: *mut *mut GError) -> isize;
+    pub fn g_subprocess_get_identifier(child: P) -> S;
     pub fn g_subprocess_send_signal(child: P, signal: i32);
     pub fn g_network_monitor_get_default() -> P;
     pub fn g_network_monitor_get_network_available(monitor: P) -> i32;

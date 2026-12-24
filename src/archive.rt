@@ -1,6 +1,8 @@
 //! Archives through libarchive. Extraction happens in a private folder beside
-//! the archive and appears under its final name only when complete. Encrypted
-//! 7z files need the 7z tool, which reads the password from a pipe.
+//! the archive and appears under its final name only when complete. The entries
+//! of a ZIP are independent, so several threads share them. 7z files go through
+//! the 7z tool when it is installed, as it uses every core. Encrypted ones need
+//! it, and it reads the password from a pipe.
 use crate::{disk, trash};
 use crate::disk::{Item, Job, path_z, z};
 use crate::ffi::*;
@@ -8,10 +10,11 @@ use crate::transfer::{hold, CANCELLED};
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 pub const LOCKED: &str = "This archive is protected by a password.";
@@ -170,7 +173,7 @@ unsafe fn next(reader: &Reader, password: &str) -> Result<Option<P>, String> {
 fn seven(item: &Item) -> bool { item.folded.ends_with(".7z") && Path::new("/usr/bin/7z").exists() }
 
 pub fn list(item: &Item, password: &str, job: &Job) -> Result<Vec<Entry>, String> {
-    if seven(item) && !password.is_empty() { return seven_list(item, password, job); }
+    if seven(item) && !password.is_empty() { return seven_list(item, password, job).map(|found| found.0); }
     let reader = open(&item.path, password)?;
     let result = (|| -> Result<Vec<Entry>, String> {
         unsafe {
@@ -247,70 +250,68 @@ fn check_link(root: &Path, link: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn unpack(item: &Item, plan: &Plan, root: &Path, job: &Job) -> Result<usize, String> {
-    let strict = item.folded.ends_with(".zip");
-    let password = plan.password.as_str();
-    let reader = open(&item.path, password)?;
-    let mut budget = Budget::new(root, item.size.max(1));
-    let mut links: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut stamps: Vec<(PathBuf, u32, i64)> = Vec::new();
-    let mut buffer = vec![0u8; 262144];
-    let (mut count, mut seen) = (0usize, 0usize);
-    { let mut p = job.lock(); p.expected = item.size; p.known = item.size > 0; }
-    let result = (|| -> Result<(), String> {
-        unsafe {
-            while let Some(entry) = next(&reader, password)? {
-                hold(job)?;
-                seen += 1;
-                if seen > ENTRY_LIMIT { return Err("The archive has too many entries.".to_string()); }
-                let path = safe(&entry_name(entry), strict)?;
-                if path.as_os_str().is_empty() || !wanted(&path, &plan.selection) { continue; }
-                job.lock().name = disk::clean(&path.to_string_lossy());
-                let full = root.join(&path);
-                folders(root, path.parent().unwrap_or(Path::new("")))?;
-                let modified = if archive_entry_mtime_is_set(entry) != 0 { archive_entry_mtime(entry) } else { 0 };
-                let mode = archive_entry_perm(entry);
-                let hard = raw_text(archive_entry_hardlink_utf8(entry), archive_entry_hardlink(entry));
-                let twice = |e: std::io::Error| if e.kind() == std::io::ErrorKind::AlreadyExists { format!("The archive contains “{}” twice.", disk::clean(&path.to_string_lossy())) } else { e.to_string() };
-                if !hard.is_empty() {
-                    let source = safe(&hard, strict)?;
-                    if !wanted(&source, &plan.selection) { return Err("A selected item is a link to an item that was not selected.".to_string()); }
-                    let source = root.join(source);
-                    if !fs::symlink_metadata(&source).is_ok_and(|m| m.is_file()) { return Err("The archive contains a broken link.".to_string()); }
-                    fs::hard_link(&source, &full).map_err(twice)?;
-                    count += 1;
-                    continue;
-                }
-                match archive_entry_filetype(entry) {
-                    0o040000 => { folders(root, &path)?; stamps.push((full, mode, modified)); }
-                    0o120000 => {
-                        let target = raw_text(archive_entry_symlink_utf8(entry), archive_entry_symlink(entry));
-                        if strict { return Err("ZIP contains a symbolic link or special file".to_string()); }
-                        links.push((path, PathBuf::from(OsStr::from_bytes(&target))));
-                    }
-                    0o100000 | 0 => {
-                        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(0x20000).open(&full).map_err(twice)?;
-                        loop {
-                            hold(job)?;
-                            let n = archive_read_data(reader.handle, buffer.as_mut_ptr(), buffer.len());
-                            if n == 0 { break; }
-                            if n < 0 { if n == -10 { continue; } return Err(fault(reader.handle, password)); }
-                            budget.spend(n as u64)?;
-                            file.write_all(&buffer[..n as usize]).map_err(|e| e.to_string())?;
-                            job.lock().bytes = (archive_filter_bytes(reader.handle, -1).max(0) as u64).min(item.size);
-                        }
-                        if modified != 0 { let _ = file.set_modified(when(modified)); }
-                        let _ = file.set_permissions(fs::Permissions::from_mode((mode & 0o755) | 0o600));
-                    }
-                    _ => return Err(if strict { "ZIP contains a symbolic link or special file" } else { "The archive contains a special file." }.to_string()),
-                }
-                count += 1;
+// What the threads that unpack one archive share.
+#[derive(Drop)]
+struct Crew {
+    // The first entry nobody has taken.
+    next: usize,
+    budget: Budget,
+    links: Vec<(PathBuf, PathBuf)>,
+    stamps: Vec<(PathBuf, u32, i64)>,
+    count: usize,
+    error: Option<String>,
+}
+
+// The number of entries the end of a ZIP states. It only guides crew_size.
+fn stated_entries(item: &Item) -> u64 {
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = fs::File::open(&item.path)?;
+        file.seek(SeekFrom::Start(item.size.saturating_sub(65557)))?;
+        let mut tail = Vec::new();
+        file.take(65557).read_to_end(&mut tail)?;
+        Ok(tail)
+    };
+    let Ok(tail) = read() else { return 1; };
+    let Some(at) = tail.windows(4).rposition(|w| w == b"PK\x05\x06") else { return 1; };
+    match (tail.get(at + 10), tail.get(at + 11)) { (Some(a), Some(b)) => (*a as u64 | (*b as u64) << 8).max(1), _ => 1 }
+}
+
+// How many threads to use. A spinning disk is slower when several of them move
+// its heads.
+fn crew_size(item: &Item, root: &Path) -> usize {
+    if item.size < 1048576 { return 1; }
+    if let Ok(meta) = fs::metadata(root) {
+        let dev = meta.dev();
+        let (major, minor) = (((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000), (dev & 0xff) | ((dev >> 12) & 0xffffff00));
+        for place in ["queue", "../queue"] {
+            if let Ok(text) = fs::read_to_string(format!("/sys/dev/block/{}:{}/{}/rotational", major, minor, place)) {
+                if text.trim() == "1" { return 1; }
+                break;
             }
-            Ok(())
         }
-    })();
-    reader.close();
-    result?;
+    }
+    // With many small files the threads mostly wait for the folder they share.
+    let most = if item.size / stated_entries(item) < 65536 { 3 } else { 8 };
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(most)
+}
+
+fn unpack(item: &Item, plan: &Plan, root: &Path, job: &Job) -> Result<usize, String> {
+    // Everything but a ZIP has to be read from start to end.
+    let size = if item.folded.ends_with(".zip") { crew_size(item, root) } else { 1 };
+    let crew = Arc::new(Mutex::new(Crew { next: 0, budget: Budget::new(root, item.size.max(1)), links: Vec::new(), stamps: Vec::new(), count: 0, error: None }));
+    { let mut p = job.lock(); p.expected = item.size; p.known = item.size > 0; }
+    let mut helpers = Vec::new();
+    for _ in 1..size {
+        let (item, plan, root, job, crew) = (item.clone(), plan.clone(), root.to_path_buf(), job.clone(), crew.clone());
+        helpers.push(std::thread::spawn(move || share(&item, &plan, &root, &job, &crew, false)));
+    }
+    share(item, plan, root, job, &crew, size == 1);
+    for helper in helpers { let _ = helper.join(); }
+    let (links, mut stamps, count) = {
+        let mut state = crew.lock();
+        if let Some(error) = state.error.take() { return Err(error); }
+        (std::mem::take(&mut state.links), std::mem::take(&mut state.stamps), state.count)
+    };
     for (path, target) in &links { std::os::unix::fs::symlink(target, root.join(path)).map_err(|e| e.to_string())?; }
     for (path, target) in &links { check_link(root, path, target)?; }
     while let Some((path, mode, modified)) = stamps.pop() {
@@ -318,6 +319,94 @@ fn unpack(item: &Item, plan: &Plan, root: &Path, job: &Job) -> Result<usize, Str
         if modified != 0 { if let Ok(dir) = fs::File::open(&path) { let _ = dir.set_modified(when(modified)); } }
     }
     Ok(count)
+}
+
+// The first failure is the one to report. It also stops the other threads.
+fn share(item: &Item, plan: &Plan, root: &Path, job: &Job, crew: &Arc<Mutex<Crew>>, alone: bool) {
+    let result = open(&item.path, &plan.password).and_then(|reader| {
+        let result = take_entries(&reader, item, plan, root, job, crew, alone);
+        reader.close();
+        result
+    });
+    if let Err(error) = result {
+        let mut state = crew.lock();
+        if state.error.is_none() { state.error = Some(error); }
+    }
+}
+
+// Every thread walks all headers in the same order and unpacks the entries it
+// is the first to reach.
+fn take_entries(reader: &Reader, item: &Item, plan: &Plan, root: &Path, job: &Job, crew: &Arc<Mutex<Crew>>, alone: bool) -> Result<(), String> {
+    let strict = item.folded.ends_with(".zip");
+    let password = plan.password.as_str();
+    let mut buffer = vec![0u8; 262144];
+    let mut seen = 0usize;
+    unsafe {
+        while let Some(entry) = next(reader, password)? {
+            hold(job)?;
+            seen += 1;
+            if seen > ENTRY_LIMIT { return Err("The archive has too many entries.".to_string()); }
+            {
+                let mut state = crew.lock();
+                if state.error.is_some() { return Ok(()); }
+                if seen <= state.next { continue; }
+                state.next = seen;
+            }
+            let path = safe(&entry_name(entry), strict)?;
+            if path.as_os_str().is_empty() || !wanted(&path, &plan.selection) { continue; }
+            job.lock().name = disk::clean(&path.to_string_lossy());
+            let full = root.join(&path);
+            folders(root, path.parent().unwrap_or(Path::new("")))?;
+            let modified = if archive_entry_mtime_is_set(entry) != 0 { archive_entry_mtime(entry) } else { 0 };
+            let mode = archive_entry_perm(entry);
+            let hard = raw_text(archive_entry_hardlink_utf8(entry), archive_entry_hardlink(entry));
+            let twice = |e: std::io::Error| if e.kind() == std::io::ErrorKind::AlreadyExists { format!("The archive contains “{}” twice.", disk::clean(&path.to_string_lossy())) } else { e.to_string() };
+            if !hard.is_empty() {
+                let source = safe(&hard, strict)?;
+                if !wanted(&source, &plan.selection) { return Err("A selected item is a link to an item that was not selected.".to_string()); }
+                let source = root.join(source);
+                if !fs::symlink_metadata(&source).is_ok_and(|m| m.is_file()) { return Err("The archive contains a broken link.".to_string()); }
+                fs::hard_link(&source, &full).map_err(twice)?;
+                crew.lock().count += 1;
+                continue;
+            }
+            match archive_entry_filetype(entry) {
+                0o040000 => { folders(root, &path)?; crew.lock().stamps.push((full, mode, modified)); }
+                0o120000 => {
+                    let target = raw_text(archive_entry_symlink_utf8(entry), archive_entry_symlink(entry));
+                    if strict { return Err("ZIP contains a symbolic link or special file".to_string()); }
+                    crew.lock().links.push((path, PathBuf::from(OsStr::from_bytes(&target))));
+                }
+                0o100000 | 0 => {
+                    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(0x20000).open(&full).map_err(twice)?;
+                    let mut reached = archive_filter_bytes(reader.handle, -1);
+                    loop {
+                        hold(job)?;
+                        let n = archive_read_data(reader.handle, buffer.as_mut_ptr(), buffer.len());
+                        if n == 0 { break; }
+                        if n < 0 { if n == -10 { continue; } return Err(fault(reader.handle, password)); }
+                        {
+                            let mut state = crew.lock();
+                            if state.error.is_some() { return Ok(()); }
+                            state.budget.spend(n as u64)?;
+                        }
+                        file.write_all(&buffer[..n as usize]).map_err(|e| e.to_string())?;
+                        let position = archive_filter_bytes(reader.handle, -1);
+                        let mut p = job.lock();
+                        // Together the threads have read what each of them took.
+                        let bytes = if alone { position.max(0) as u64 } else { p.bytes + (position - reached).max(0) as u64 };
+                        p.bytes = bytes.min(item.size);
+                        reached = position;
+                    }
+                    if modified != 0 { let _ = file.set_modified(when(modified)); }
+                    let _ = file.set_permissions(fs::Permissions::from_mode((mode & 0o755) | 0o600));
+                }
+                _ => return Err(if strict { "ZIP contains a symbolic link or special file" } else { "The archive contains a special file." }.to_string()),
+            }
+            crew.lock().count += 1;
+        }
+    }
+    Ok(())
 }
 
 fn when(seconds: i64) -> SystemTime {
@@ -353,11 +442,12 @@ fn tool(args: &[S], input: &str, job: &Job) -> Result<String, String> {
     }
 }
 
-fn seven_list(item: &Item, password: &str, job: &Job) -> Result<Vec<Entry>, String> {
+// The entries, and whether any of them is a link.
+fn seven_list(item: &Item, password: &str, job: &Job) -> Result<(Vec<Entry>, bool), String> {
     let path = path_z(&item.path);
     let out = tool(&[c"/usr/bin/7z".as_ptr(), c"l".as_ptr(), c"-slt".as_ptr(), c"-ba".as_ptr(), c"-sccUTF-8".as_ptr(), c"--".as_ptr(), path.as_ptr(), std::ptr::null::<i8>()],
         &format!("{}\n", password), job)?;
-    let mut entries = Vec::new();
+    let (mut entries, mut linked) = (Vec::new(), false);
     for block in out.split("\n\n") {
         let mut entry = Entry { path: PathBuf::new(), size: 0, dir: false, modified: 0 };
         for line in block.lines() {
@@ -365,17 +455,60 @@ fn seven_list(item: &Item, password: &str, job: &Job) -> Result<Vec<Entry>, Stri
             match key {
                 "Path" => entry.path = safe(value.as_bytes(), false)?,
                 "Size" => entry.size = value.parse().unwrap_or(0),
-                "Attributes" => entry.dir = value.starts_with('D'),
+                "Attributes" => {
+                    entry.dir = value.starts_with('D');
+                    if value.split(' ').any(|part| part.len() == 10 && part.starts_with('l')) { linked = true; }
+                }
+                "Symbolic Link" | "Hard Link" => if !value.is_empty() { linked = true; },
                 _ => {}
             }
         }
         if !entry.path.as_os_str().is_empty() { entries.push(entry); }
     }
-    Ok(entries)
+    Ok((entries, linked))
+}
+
+// Show how far the tool is, and let it wait while the task is paused.
+fn follow(job: &Job, over: &Arc<Mutex<bool>>) {
+    let mut paused = false;
+    while !*over.lock() {
+        {
+            let mut p = job.lock();
+            if p.child != 0 {
+                let child = p.child as P;
+                unsafe {
+                    if p.pause != paused {
+                        paused = p.pause;
+                        g_subprocess_send_signal(child, if paused { 19 } else { 18 });
+                    }
+                    let id = g_subprocess_get_identifier(child);
+                    if !id.is_null() {
+                        if let Ok(text) = fs::read_to_string(format!("/proc/{}/io", disk::text(id))) {
+                            let written = text.lines().find_map(|l| l.strip_prefix("wchar: ")).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+                            p.bytes = written.min(p.expected);
+                        }
+                    }
+                }
+            }
+            if paused { p.idle += 100000; }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+// Without a password the library can read the archive too. It gives the clearer
+// messages, and it checks links before anything is written through them.
+fn seven_plain(item: &Item, plan: &Plan, root: &Path, job: &Job) -> Result<usize, String> {
+    match seven_list(item, "", job) {
+        Ok((_, false)) => {}
+        Err(e) if e == CANCELLED => return Err(e),
+        _ => return unpack(item, plan, root, job),
+    }
+    seven_unpack(item, plan, root, job).map_err(|e| if e == WRONG { LOCKED.to_string() } else { e })
 }
 
 fn seven_unpack(item: &Item, plan: &Plan, root: &Path, job: &Job) -> Result<usize, String> {
-    let entries = seven_list(item, &plan.password, job)?;
+    let (entries, _) = seven_list(item, &plan.password, job)?;
     let mut budget = Budget::new(root, item.size.max(1));
     let mut names: HashSet<PathBuf> = HashSet::new();
     let mut count = 0;
@@ -390,7 +523,13 @@ fn seven_unpack(item: &Item, plan: &Plan, root: &Path, job: &Job) -> Result<usiz
     let mut args = vec![c"/usr/bin/7z".as_ptr(), c"x".as_ptr(), c"-y".as_ptr(), c"-bso0".as_ptr(), c"-bsp0".as_ptr(), c"-spd".as_ptr(), output.as_ptr(), c"--".as_ptr(), path.as_ptr()];
     for name in &chosen { args.push(name.as_ptr()); }
     args.push(std::ptr::null::<i8>());
-    tool(&args, &format!("{}\n", plan.password), job)?;
+    { let mut p = job.lock(); p.expected = budget.written; p.known = budget.written > 0; }
+    let over = Arc::new(Mutex::new(false));
+    let watcher = { let (job, over) = (job.clone(), over.clone()); std::thread::spawn(move || follow(&job, &over)) };
+    let done = tool(&args, &format!("{}\n", plan.password), job);
+    *over.lock() = true;
+    let _ = watcher.join();
+    done?;
     // Judge what was written, not only what was listed.
     let mut stack = vec![PathBuf::new()];
     while let Some(dir) = stack.pop() {
@@ -401,6 +540,11 @@ fn seven_unpack(item: &Item, plan: &Plan, root: &Path, job: &Job) -> Result<usiz
             if kind.is_symlink() { check_link(root, &path, &fs::read_link(found.path()).map_err(|e| e.to_string())?)?; }
             else if kind.is_dir() { stack.push(path); }
             else if !kind.is_file() { return Err("The archive contains a special file.".to_string()); }
+            else {
+                let mode = found.metadata().map_err(|e| e.to_string())?.mode() & 0o7777;
+                let plain = (mode & 0o755) | 0o600;
+                if mode != plain { let _ = fs::set_permissions(found.path(), fs::Permissions::from_mode(plain)); }
+            }
         }
     }
     Ok(count)
@@ -416,7 +560,7 @@ pub fn extract(item: &Item, discard: bool, job: &Job) -> Result<PathBuf, String>
     };
     if fs::symlink_metadata(&dest).is_ok() { return Err("A file or folder already has the archive's name.".to_string()); }
     let staged = stage(parent)?;
-    let work = if seven(item) && !plan.password.is_empty() { seven_unpack(item, &plan, &staged, job) } else { unpack(item, &plan, &staged, job) };
+    let work = if seven(item) { if plan.password.is_empty() { seven_plain(item, &plan, &staged, job) } else { seven_unpack(item, &plan, &staged, job) } } else { unpack(item, &plan, &staged, job) };
     let result = work.and_then(|count| {
         if count == 0 { return Err(if plan.selection.is_empty() { "The archive is empty." } else { "The selected items are not in the archive." }.to_string()); }
         disk::unchanged(item)?;

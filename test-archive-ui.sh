@@ -9,7 +9,7 @@ menu() { click 400 "$1" 3; sleep .2; shot "menu-$1"; for ((i = 0; i < $2; i++));
 focus() { d=$(dialog "$1"); xdotool windowfocus --sync "$d"; sleep .2; }
 back() { sleep .5; xdotool windowfocus "$win"; sleep .2; }
 start "$HOME/Work"
-menu 188 8; focus Compress; shot compress
+menu 188 9; focus Compress; shot compress
 xdotool key ctrl+a; xdotool type --delay 10 locked
 xdotool key Tab Tab Tab; xdotool type --delay 10 secret; xdotool key Tab; xdotool type --delay 10 different; xdotool key Return; sleep .4; shot different
 [[ ! -e Work/locked.zip ]]

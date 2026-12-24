@@ -137,16 +137,32 @@ rm replace_after_unmount changed
 echo 'Replacement during unmount prevented format'
 touch mounted other
 sleep 1.4
-menu Home Down Down Return
+menu Home Down Down Down Down Return
 dialog 'Device operation failed'
 close_dialog
 test ! -s operations
 rm other
+# A mounted volume opens in a second window and in a tab of this one.
+other_window(){ for i in {1..40}; do xdotool search --onlyvisible --name '^USB-Test — Rattle Files$' | grep -vqx "$win" && return 0; sleep .1; done; return 1; }
+menu Home Down Down Return
+other_window
+pkill -P "$app"
+sleep .4
+xdotool windowfocus "$win"
+test "$(xdotool getwindowname "$win")" = 'Starting — Rattle Files'
 menu Home Down Return
+xdotool key ctrl+Tab
+sleep .4
+test "$(xdotool getwindowname "$win")" = 'USB-Test — Rattle Files'
+xdotool key ctrl+w
+sleep .4
+test ! -s operations
+echo 'Open in new window and tab passed'
+menu Home Down Down Down Return
 test "$(wc -l < operations)" = 1
 grep -q 'test1 Unmount' operations
 test ! -e mounted
-menu Home Down Return
+menu Home Down Down Down Return
 grep -q 'drives/fixture PowerOff' operations
 echo 'Unmount, sibling protection and safe removal passed'
 xdotool windowfocus "$win" key ctrl+q
