@@ -244,6 +244,7 @@ impl App {
         if task.cut || task.op == Operation::Trash {
             self.clip.retain(|i| crate::network::remote(&i.path) || disk::unchanged(i).is_ok());
             if self.owns_clipboard() { self.publish(); }
+            self.show_cut();
         }
         if history {
             let left = std::mem::take(&mut *task.left.lock());

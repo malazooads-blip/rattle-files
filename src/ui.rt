@@ -84,6 +84,9 @@ pub const PLACE_WINDOW: usize = 55000;
 // Connected drives in the context menu, by index.
 pub const SEND_MOVE: usize = 56000;
 pub const SEND_COPY: usize = 57000;
+pub const DROP_MOVE: usize = 58000;
+pub const DROP_COPY: usize = 58001;
+pub const DROP_CANCEL: usize = 58002;
 pub const PAGE_BACK: usize = 96;
 pub const PAGE_NEXT: usize = 97;
 pub const PAGE_MINUS: usize = 98;

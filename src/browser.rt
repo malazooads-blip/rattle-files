@@ -439,7 +439,7 @@ impl App {
         // Icon views lay out every tile again after a change. Let large grids
         // grow in doubling steps so that work stays proportional.
         let Some(load) = &self.v.load else { return; };
-        if load.refresh || !load.committed || load.staged.is_empty() || self.v.sorting.is_some() || self.drag.active() { return; }
+        if load.refresh || !load.committed || load.staged.is_empty() || self.v.sorting.is_some() || self.drag.holds(self.v.id) { return; }
         if self.v.grid && self.v.files.len() > crate::view::HUGE && load.staged.len() < self.v.files.len() { return; }
         self.take_staged();
     }
@@ -454,7 +454,7 @@ impl App {
     }
 
     fn finish_load(&mut self) {
-        if self.v.sorting.is_some() || self.drag.active() { return; }
+        if self.v.sorting.is_some() || self.drag.holds(self.v.id) { return; }
         let order = self.v.order();
         let Some(load) = self.v.load.take() else { return; };
         let Loading { goal, refresh, staged, change, order: sorted, .. } = load;

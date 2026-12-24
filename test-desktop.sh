@@ -37,6 +37,7 @@ drag() {
     for i in {1..12}; do
         xdotool mousemove --window "$win" "$((sx+(ex-sx)*i/12))" "$((sy+(ey-sy)*i/12))"
         if [[ $mode == copy && $i == 6 ]]; then xdotool keydown ctrl; fi
+        if [[ $mode == move && $i == 6 ]]; then xdotool keydown shift; fi
         sleep .04
     done
     sleep .12
@@ -44,6 +45,7 @@ drag() {
     xdotool mouseup 1
     sleep .16
     if [[ $mode == copy ]]; then xdotool keyup ctrl; fi
+    if [[ $mode == move ]]; then xdotool keyup shift; fi
     sleep .44
 }
 click_file() { xdotool mousemove --window "$win" "$1" "$2" click 1; sleep .35; }

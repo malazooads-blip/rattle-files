@@ -709,6 +709,14 @@ unsafe extern "C" {
     pub fn g_checksum_free(sum: P);
     pub fn g_subprocess_get_stdout_pipe(child: P) -> P;
     pub fn g_input_stream_read(stream: P, buffer: *mut u8, count: usize, cancel: P, error: *mut *mut GError) -> isize;
+    pub fn gtk_popover_new(relative: P) -> P;
+    pub fn gtk_popover_set_pointing_to(popover: P, area: *const Rect);
+    pub fn gtk_popover_set_position(popover: P, side: i32);
+    pub fn gtk_popover_popup(popover: P);
+    pub fn gtk_popover_popdown(popover: P);
+    pub fn gdk_pixbuf_new(space: i32, alpha: i32, bits: i32, width: i32, height: i32) -> P;
+    pub fn gdk_pixbuf_fill(pix: P, color: u32);
+    pub fn gdk_pixbuf_composite(from: P, to: P, x: i32, y: i32, width: i32, height: i32, dx: f64, dy: f64, sx: f64, sy: f64, way: i32, alpha: i32);
     pub fn g_unix_mount_for(path: S, stamp: *mut u64) -> P;
     pub fn g_unix_mount_get_device_path(mount: P) -> S;
     pub fn g_unix_mount_free(mount: P);

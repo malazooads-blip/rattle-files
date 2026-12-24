@@ -45,6 +45,7 @@ impl App {
             55000..=55999 => {
                 if let Some((path, _)) = self.ui.places.get(id - PLACE_WINDOW).cloned() { self.open_window(&path); }
             }
+            DROP_MOVE | DROP_COPY | DROP_CANCEL => self.finish_drop(id),
             56000..=56099 => self.send_to_device(id - SEND_MOVE, true),
             57000..=57099 => self.send_to_device(id - SEND_COPY, false),
             51000..=51008 => self.manage_device(id),
@@ -151,6 +152,7 @@ impl App {
                 self.clip = items;
                 self.cut = id == CUT;
                 self.publish();
+                self.show_cut();
                 self.status();
                 self.notify(&format!("{} ready to {}  ·  Ctrl+V to paste", self.clip.len(), if self.cut { "move" } else { "copy" }));
             }
@@ -242,7 +244,7 @@ impl App {
                 if self.connection.is_some() || self.v.scan.is_some() { self.stop_connecting(); }
                 else if self.v.load.is_some() { self.stop_loading(); self.show_place(); self.render(&[]); self.notify("Loading stopped"); }
                 else if self.busy() { self.cancel_task(None); }
-                else { self.release_clipboard(); self.clip.clear(); self.status(); self.notify(""); }
+                else { self.release_clipboard(); self.clip.clear(); self.show_cut(); self.status(); self.notify(""); }
             }
             PAGE_BACK | PAGE_NEXT | PAGE_MINUS | PAGE_PLUS => self.preview_action(id),
             UNDO | REDO => self.travel(id == UNDO),
@@ -303,6 +305,7 @@ impl App {
         if let Some(viewer) = &mut self.viewer { viewer.update(); }
         if !self.clip.is_empty() && !self.owns_clipboard() {
             self.clip.clear();
+            self.show_cut();
             self.status();
         }
         self.poll_tasks();
@@ -521,6 +524,8 @@ impl App {
     }
 
     pub fn key(&mut self, e: P) -> i32 {
+        // The question about a drop answers its own keys.
+        if self.asking_drop() { return 0; }
         unsafe {
             let (mut raw, mut state) = (0u32, 0u32);
             gdk_event_get_keyval(e, &mut raw);

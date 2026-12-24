@@ -48,6 +48,17 @@ impl App {
         unsafe { gtk_clipboard_get_owner(board()) == self.ui.win }
     }
 
+    // Draw what was cut lighter, in every tab, until it is moved or let go.
+    pub fn show_cut(&mut self) {
+        let mut paths = std::collections::HashSet::new();
+        if self.cut { for item in &self.clip { paths.insert(item.path.clone()); } }
+        if paths.is_empty() && self.v.faded.is_empty() && self.rest.iter().all(|v| v.faded.is_empty()) { return; }
+        self.each_view(|app| {
+            app.v.faded = paths.clone();
+            unsafe { gtk_widget_queue_draw(app.v.widget()); }
+        });
+    }
+
     pub fn release_clipboard(&self) {
         if self.owns_clipboard() { unsafe { gtk_clipboard_clear(board()); } }
     }

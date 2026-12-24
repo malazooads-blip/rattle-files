@@ -11,6 +11,7 @@ use crate::disk::{z, clean, display};
 use crate::ffi::*;
 use crate::settings::{Settings, Column};
 use crate::ui::*;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -102,6 +103,8 @@ pub struct View {
     pub bar: usize,
     pub fresh: bool,
     pub heading: Option<(i32, bool, bool)>,
+    // Items waiting to be moved after a cut. They are drawn lighter.
+    pub faded: HashSet<PathBuf>,
     store: P,
     count: usize,
     added: bool,
@@ -129,7 +132,7 @@ pub fn create(id: usize, data: P, home: &Path, settings: &Settings, icons: *mut 
             grid: settings.grid, hidden: false, sort: settings.sort, descending: settings.descending, sizes: sizes.clone(), page: crate::software_page::Page::new(), last_change: (0, 0),
             search: search::Search::new(), scan: None, load: None, sorting: None,
             thumbs: thumbnails::Thumbnails::new(icons), zoom: zoom::Zoom::new(),
-            bar: 0, fresh: true, heading: None, store: nil(), count: 0, added: false,
+            bar: 0, fresh: true, heading: None, faded: HashSet::new(), store: nil(), count: 0, added: false,
         });
         // The box keeps this address for the lifetime of its widgets.
         let cells = std::ptr::from_mut(&mut *view) as P;
@@ -293,24 +296,49 @@ unsafe fn entry(model: P, iter: P, data: P) -> Option<(&'static View, usize)> {
     }
 }
 
-unsafe fn write(cell: P, value: &str) {
-    unsafe { set_string(cell, c"text".as_ptr(), z(value).as_ptr(), nil()); }
+// Text of a file that was cut is lighter, like its picture.
+unsafe fn write(cell: P, value: &str, light: bool) {
+    unsafe {
+        if light {
+            let safe = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+            set_string(cell, c"markup".as_ptr(), z(&format!("<span alpha=\"45%\">{}</span>", safe)).as_ptr(), nil());
+        } else { set_string(cell, c"text".as_ptr(), z(value).as_ptr(), nil()); }
+    }
+}
+
+unsafe fn faded(model: P, iter: P, data: P) -> bool {
+    unsafe {
+        entry(model, iter, data).is_some_and(|(view, row)| !view.faded.is_empty() && view.item(row).is_some_and(|i| view.faded.contains(&i.path)))
+    }
 }
 
 extern "C" fn picture_cell(_layout: P, cell: P, model: P, iter: P, data: P) {
     unsafe {
         let pix = match entry(model, iter, data) { Some((view, row)) => view.picture(row), None => nil() };
+        if !pix.is_null() && faded(model, iter, data) {
+            let (width, height) = (gdk_pixbuf_get_width(pix), gdk_pixbuf_get_height(pix));
+            let light = gdk_pixbuf_new(0, 1, 8, width, height);
+            if !light.is_null() {
+                gdk_pixbuf_fill(light, 0);
+                gdk_pixbuf_composite(pix, light, 0, 0, width, height, 0.0, 0.0, 1.0, 1.0, 0, 115);
+                set_object(cell, c"pixbuf".as_ptr(), light, nil());
+                g_object_unref(light);
+                return;
+            }
+        }
         set_object(cell, c"pixbuf".as_ptr(), pix, nil());
     }
 }
 extern "C" fn name_cell(_layout: P, cell: P, model: P, iter: P, data: P) {
     unsafe {
+        let light = faded(model, iter, data);
         let value = match entry(model, iter, data) { Some((view, row)) => view.name(row), None => String::new() };
-        write(cell, &value);
+        write(cell, &value, light);
     }
 }
 extern "C" fn tile_cell(_layout: P, cell: P, model: P, iter: P, data: P) {
     unsafe {
+        let light = faded(model, iter, data);
         let full = match entry(model, iter, data) {
             Some((view, row)) => view.item(row).map(|i| clean(&i.name)).unwrap_or_default(),
             None => String::new(),
@@ -318,12 +346,13 @@ extern "C" fn tile_cell(_layout: P, cell: P, model: P, iter: P, data: P) {
         if full.chars().count() > 26 {
             let start: String = full.chars().take(18).collect();
             let suffix: String = full.chars().rev().take(6).collect::<Vec<char>>().into_iter().rev().collect();
-            write(cell, &format!("{}…{}", start, suffix));
-        } else { write(cell, &full); }
+            write(cell, &format!("{}…{}", start, suffix), light);
+        } else { write(cell, &full, light); }
     }
 }
 extern "C" fn size_cell(_layout: P, cell: P, model: P, iter: P, data: P) {
     unsafe {
+        let light = faded(model, iter, data);
         let value = match entry(model, iter, data) {
             Some((view, row)) => match view.item(row) {
                 Some(item) if !item.dir && item.valid => disk::bytes(item.size),
@@ -333,23 +362,25 @@ extern "C" fn size_cell(_layout: P, cell: P, model: P, iter: P, data: P) {
             },
             None => "—".to_string(),
         };
-        write(cell, &value);
+        write(cell, &value, light);
     }
 }
 extern "C" fn kind_cell(_layout: P, cell: P, model: P, iter: P, data: P) {
     unsafe {
+        let light = faded(model, iter, data);
         let item = entry(model, iter, data).and_then(|(view, row)| view.item(row));
-        write(cell, item.map(|i| i.kind).unwrap_or(""));
+        write(cell, item.map(|i| i.kind).unwrap_or(""), light);
     }
 }
 extern "C" fn date_cell(_layout: P, cell: P, model: P, iter: P, data: P) {
     unsafe {
+        let light = faded(model, iter, data);
         let item = entry(model, iter, data).and_then(|(view, row)| view.item(row));
         write(cell, &match item {
             Some(item) if item.original.is_some() => disk::date(item.deleted),
             Some(item) if item.valid => disk::date(item.modified),
             _ => "—".to_string(),
-        });
+        }, light);
     }
 }
 

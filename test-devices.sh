@@ -170,6 +170,8 @@ xdotool mousemove --window "$win" 400 188 mousedown 1
 for i in {1..12}; do xdotool mousemove --window "$win" "$((400-313*i/12))" "$((188+224*i/12))"; sleep .04; done
 sleep .2
 xdotool mouseup 1
+sleep .4
+xdotool key Return
 sleep .8
 test -f USB-Test/a.txt
 test ! -e Starting/a.txt
