@@ -709,6 +709,15 @@ unsafe extern "C" {
     pub fn g_checksum_free(sum: P);
     pub fn g_subprocess_get_stdout_pipe(child: P) -> P;
     pub fn g_input_stream_read(stream: P, buffer: *mut u8, count: usize, cancel: P, error: *mut *mut GError) -> isize;
+    pub fn gtk_revealer_new() -> P;
+    pub fn gtk_revealer_set_reveal_child(revealer: P, on: i32);
+    pub fn gtk_revealer_get_reveal_child(revealer: P) -> i32;
+    pub fn gtk_box_reorder_child(holder: P, child: P, position: i32);
+    pub fn gtk_gesture_multi_press_new(widget: P) -> P;
+    pub fn gtk_gesture_single_set_button(gesture: P, button: u32);
+    pub fn gtk_event_controller_set_propagation_phase(controller: P, phase: i32);
+    #[link_name = "g_signal_connect_data"]
+    pub fn hook_press(obj: P, signal: S, call: extern "C" fn(P, i32, f64, f64, P), data: P, free: P, flags: i32) -> usize;
     pub fn gtk_popover_new(relative: P) -> P;
     pub fn gtk_popover_set_pointing_to(popover: P, area: *const Rect);
     pub fn gtk_popover_set_position(popover: P, side: i32);

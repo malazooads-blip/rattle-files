@@ -103,6 +103,17 @@ impl App {
         }
     }
 
+    pub fn leave_location(&mut self, x: i32, y: i32) {
+        if self.v.bar != LOCATION { return; }
+        let (mut left, mut top) = (0, 0);
+        unsafe {
+            let field = self.ui.location;
+            if gtk_widget_translate_coordinates(self.ui.win, field, x, y, &mut left, &mut top) != 0
+                && left >= 0 && top >= 0 && left < gtk_widget_get_allocated_width(field) && top < gtk_widget_get_allocated_height(field) { return; }
+        }
+        self.editing(0);
+    }
+
     pub fn show_bar(&self) {
         if self.background { return; }
         let id = self.v.bar;

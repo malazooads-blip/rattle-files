@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 pub const TASK: usize = 3000000;
 const PAUSE: usize = 0;
 const STOP: usize = 1;
+const NEXT: usize = 2;
 const HISTORY_LIMIT: usize = 50;
 // Short operations finish before their row would be readable.
 const ROW_DELAY: i64 = 700000;
@@ -22,6 +23,10 @@ const LONG: i64 = 3000000;
 
 #[derive(Drop)]
 struct Row { line: P, title: P, detail: P, bar: P, pause: P, paused: bool }
+
+// A line in the list of waiting transfers.
+#[derive(Drop)]
+struct Wait { line: P, detail: P, pause: P, paused: bool, about: String }
 
 #[derive(Drop)]
 pub struct Task {
@@ -36,6 +41,7 @@ pub struct Task {
     left: Arc<Mutex<Vec<Step>>>,
     cut: bool,
     row: Option<Row>,
+    wait: Option<Wait>,
 }
 
 fn quick(op: Operation) -> bool {
@@ -108,7 +114,7 @@ impl App {
         self.next_id += 1;
         self.tasks.push(Task {
             id: self.next_id, op, work, base, job: Arc::new(Mutex::new(progress)), running: false, started: 0, label,
-            left: Arc::new(Mutex::new(steps)), cut: false, row: None,
+            left: Arc::new(Mutex::new(steps)), cut: false, row: None, wait: None,
         });
         self.start_tasks();
         self.status();
@@ -128,7 +134,7 @@ impl App {
     fn start_tasks(&mut self) {
         for lane in [false, true] {
             if self.tasks.iter().any(|t| t.running && quick(t.op) == lane) { continue; }
-            let Some(task) = self.tasks.iter_mut().find(|t| !t.running && quick(t.op) == lane) else { continue; };
+            let Some(task) = self.tasks.iter_mut().find(|t| !t.running && quick(t.op) == lane && !t.job.lock().pause) else { continue; };
             task.running = true;
             task.started = unsafe { g_get_monotonic_time() };
             let work = std::mem::take(&mut task.work);
@@ -137,6 +143,26 @@ impl App {
                 disk::reverse(steps, task.left.clone(), task.job.clone());
             } else { disk::run(work, task.base.clone(), task.op, task.job.clone()); }
         }
+    }
+
+    pub fn toggle_queue(&mut self) {
+        unsafe { gtk_revealer_set_reveal_child(self.ui.shelf, (gtk_revealer_get_reveal_child(self.ui.shelf) == 0) as i32); }
+        self.show_tasks();
+    }
+
+    pub fn clear_queue(&mut self) {
+        let waiting: Vec<usize> = self.tasks.iter().filter(|t| t.wait.is_some()).map(|t| t.id).collect();
+        for id in waiting { self.cancel_task(Some(id)); }
+    }
+
+    // Put a waiting transfer before the others that wait.
+    fn run_next(&mut self, id: usize) {
+        let Some(from) = self.tasks.iter().position(|t| t.id == id && !t.running) else { return; };
+        let Some(to) = self.tasks.iter().position(|t| t.wait.is_some()) else { return; };
+        if to >= from { return; }
+        let task = self.tasks.remove(from);
+        if let Some(wait) = &task.wait { unsafe { gtk_box_reorder_child(self.ui.waiting, wait.line, 0); } }
+        self.tasks.insert(to, task);
     }
 
     pub fn cancel_task(&mut self, id: Option<usize>) {
@@ -158,7 +184,10 @@ impl App {
                 let mut state = task.job.lock();
                 state.pause = !state.pause;
             }
+            // A waiting transfer that is paused lets the others go first.
+            self.start_tasks();
         }
+        if part == NEXT { self.run_next(id); }
         self.show_tasks();
     }
 
@@ -184,35 +213,59 @@ impl App {
         let now = unsafe { g_get_monotonic_time() };
         let many = self.tasks.len() > 1;
         let mut front = None;
+        let mut count = 0;
         for task in &mut self.tasks {
             let p = task.job.lock();
-            let seconds = (now - task.started - p.idle) as f64 / 1000000.0;
-            let (line, fraction) = if task.running { describe(&p, seconds) } else { ("Waiting".to_string(), Some(0.0)) };
-            let title = if task.running {
-                format!("{} {} of {}   ·   {}", words(task.op).0, (p.completed + p.failures.len() + 1).min(p.total), p.total, clean(&p.name))
-            } else { format!("{} {}", words(task.op).0, p.total) };
-            if task.running && front.is_none() { front = Some((title.clone(), line.clone(), fraction)); }
             let transfer = !quick(task.op) && task.op != Operation::Rpm;
+            let files = matches!(task.op, Operation::Copy | Operation::Move);
+            if !task.running {
+                if !transfer || p.finished { continue; }
+                count += 1;
+                if task.wait.is_none() { task.wait = Some(unsafe { wait(self.ui.waiting, task.id, task.op, &task.work, &task.base, self.data) }); }
+                if let Some(wait) = &mut task.wait {
+                    if wait.paused != p.pause {
+                        wait.paused = p.pause;
+                        unsafe {
+                            show_pause(wait.pause, p.pause);
+                            set_label(wait.detail, &if p.pause { format!("Paused   ·   {}", wait.about) } else { wait.about.clone() });
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(wait) = task.wait.take() { unsafe { gtk_widget_destroy(wait.line); } }
+            let seconds = (now - task.started - p.idle) as f64 / 1000000.0;
+            let (line, fraction) = describe(&p, seconds);
+            let part = if p.total > 1 { format!(" {} of {}   ·  ", (p.completed + p.failures.len() + 1).min(p.total), p.total) } else { String::new() };
+            let title = format!("{}{} {}", words(task.op).0, part, clean(&p.name));
+            if front.is_none() { front = Some((title.clone(), line.clone(), fraction)); }
             if task.row.is_none() && transfer && (many || p.pause || now - task.started > ROW_DELAY) {
-                task.row = Some(unsafe { row(self.ui.transfers, task.id, matches!(task.op, Operation::Copy | Operation::Move), self.data) });
+                task.row = Some(unsafe { row(self.ui.running, task.id, files, self.data) });
             }
             if let Some(row) = &mut task.row {
                 unsafe {
                     let folder = format!("{}   →   {}", title, disk::clean(&disk::basename(&task.base)));
-                    set_label(row.title, if matches!(task.op, Operation::Copy | Operation::Move) { &folder } else { &title });
+                    set_label(row.title, if files { &folder } else { &title });
                     tip(row.title, &display(&task.base));
                     set_label(row.detail, &line);
                     match fraction { Some(x) => gtk_progress_bar_set_fraction(row.bar, x), None => gtk_progress_bar_pulse(row.bar) }
                     if row.paused != p.pause {
                         row.paused = p.pause;
-                        gtk_button_set_image(row.pause, glyph(if p.pause { "media-playback-start-symbolic" } else { "media-playback-pause-symbolic" }, 15));
-                        tip(row.pause, if p.pause { "Resume" } else { "Pause" });
+                        show_pause(row.pause, p.pause);
                     }
                 }
             }
         }
-        let rows = self.tasks.iter().any(|t| t.row.is_some());
-        unsafe { gtk_widget_set_visible(self.ui.transfers, rows as i32); }
+        let rows = count > 0 || self.tasks.iter().any(|t| t.row.is_some());
+        unsafe {
+            gtk_widget_set_visible(self.ui.transfers, rows as i32);
+            gtk_widget_set_visible(self.ui.queue, (count > 0) as i32);
+            // The next batch starts with a closed list again.
+            if count == 0 { gtk_revealer_set_reveal_child(self.ui.shelf, 0); }
+            else { set_label(self.ui.queue_text, &format!("{} waiting", count)); }
+            let open = gtk_revealer_get_reveal_child(self.ui.shelf) != 0;
+            gtk_image_set_from_icon_name(self.ui.queue_arrow, if open { c"pan-down-symbolic".as_ptr() } else { c"pan-up-symbolic".as_ptr() }, 1);
+        }
         if let Some((title, line, fraction)) = front {
             if !self.drag.over { self.announce(&title); }
             unsafe {
@@ -226,6 +279,7 @@ impl App {
     fn finish_task(&mut self, task: Task) {
         crate::sizes::again(&self.sizes);
         if let Some(row) = &task.row { unsafe { gtk_widget_destroy(row.line); } }
+        if let Some(wait) = &task.wait { unsafe { gtk_widget_destroy(wait.line); } }
         let elapsed = if task.running { (unsafe { g_get_monotonic_time() }) - task.started } else { 0 };
         let plan = task.job.lock().archive.take();
         let (completed, skipped, cancelled, amount, errors, failures, written, steps) = {
@@ -427,6 +481,40 @@ unsafe fn facts(pane: P, title: &str, item: &Item) {
         pack(side, label(&text, "muted"), false);
         pack(line, side, true);
         pack(pane, line, false);
+    }
+}
+
+unsafe fn show_pause(w: P, paused: bool) {
+    unsafe {
+        gtk_button_set_image(w, glyph(if paused { "media-playback-start-symbolic" } else { "media-playback-pause-symbolic" }, 15));
+        tip(w, if paused { "Resume" } else { "Pause" });
+    }
+}
+
+// One slim line: what waits, how large it is and where it goes.
+unsafe fn wait(parent: P, id: usize, op: Operation, work: &[(Item, Option<PathBuf>)], base: &Path, data: P) -> Wait {
+    unsafe {
+        let names: Vec<String> = work.iter().map(|(i, _)| clean(&i.name)).collect();
+        let name = if names.len() == 1 { names[0].clone() } else { format!("{} items", names.len()) };
+        let mut about = words(op).0.to_string();
+        if !work.is_empty() && work.iter().all(|(i, _)| !i.dir) { about = format!("{}   ·   {}", about, disk::bytes(work.iter().map(|(i, _)| i.size).sum())); }
+        if matches!(op, Operation::Copy | Operation::Move) { about.push_str(&format!("   →   {}", clean(&disk::basename(base)))); }
+        let line = gtk_box_new(0, 10);
+        class(line, "waiting", true);
+        if let Some((item, _)) = work.first() { pack(line, symbol(item.icon, 22), false); }
+        let title = short_label(&name, "", 46);
+        tip(title, &names[..names.len().min(12)].join("\n"));
+        pack(line, title, true);
+        let detail = short_label(&about, "sub", 44);
+        tip(detail, &display(base));
+        pack(line, detail, false);
+        tool(line, "go-top-symbolic", "Run this next", TASK + id * 4 + NEXT, data);
+        let pause = tool(line, "media-playback-pause-symbolic", "Pause", TASK + id * 4 + PAUSE, data);
+        tool(line, "process-stop-symbolic", "Cancel this transfer", TASK + id * 4 + STOP, data);
+        pack(parent, line, false);
+        gtk_widget_show_all(line);
+        if !matches!(op, Operation::Copy | Operation::Move) { gtk_widget_hide(pause); }
+        Wait { line, detail, pause, paused: false, about }
     }
 }
 

@@ -32,6 +32,12 @@ fn defaults(home: &Path) -> Vec<(PathBuf, String, String)> {
     list
 }
 
+// The icon of the standard place that holds a folder. Home counts only for
+// itself, since nearly everything is inside it.
+pub fn sign(folder: &Path, home: &Path) -> Option<String> {
+    defaults(home).into_iter().find(|(path, _, _)| if *path == *home { folder == home } else { folder.starts_with(path) }).map(|v| v.2)
+}
+
 fn load(home: &Path) -> Vec<PathBuf> {
     match fs::read(settings::config_dir().join("places")) {
         Ok(bytes) => bytes.split(|b| *b == 0).map(|b| PathBuf::from(OsStr::from_bytes(b)))

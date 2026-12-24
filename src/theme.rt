@@ -169,6 +169,13 @@ const STYLE: &str = r#"
 .rf notebook > header tab button.tool { min-height: 22px; min-width: 14px; padding: 0 4px; border-radius: 6px; }
 .rf paned > separator { background: @line; min-width: 5px; }
 .rf .transfers { background: @side; border-top: 1px solid @line; padding: 4px 0; }
+.rf button.queue { color: @teal; background: @highlight; border: none; box-shadow: none; text-shadow: none; border-radius: 14px; min-height: 28px; padding: 0 8px 0 12px; font-weight: 600; }
+.rf button.queue:hover { background: @hover; }
+.rf .shelf { border-top: 1px solid @line; margin-top: 4px; }
+.rf .shelf scrolledwindow, .rf .shelf viewport { background: transparent; border: none; }
+.rf .waiting { padding: 0 12px 0 18px; }
+.rf .waiting:hover { background: @hover; }
+.rf .waiting button.tool { min-height: 28px; }
 .rf .pane-head { background: @side; border-top: 2px solid @line; }
 .rf .pane-head button.tool { min-height: 24px; }
 .rf .pane-head.current { border-top-color: @teal; }

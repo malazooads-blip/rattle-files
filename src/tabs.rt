@@ -19,6 +19,7 @@ pub struct Tab {
     pub id: usize,
     pub page: P,
     pub title: P,
+    pub icon: P,
     pub panes: Vec<usize>,
     pub active: usize,
 }
@@ -121,15 +122,18 @@ impl App {
         let Some(tab) = self.tabs.iter().find(|t| t.panes.contains(&id)) else { return; };
         let mut lines = Vec::new();
         let mut name = String::new();
+        let mut icon = String::new();
         for (place, pane) in tab.panes.iter().enumerate() {
             let cwd = if *pane == id { &self.v.cwd } else {
                 match self.rest.iter().find(|v| v.id == *pane) { Some(v) => &v.cwd, None => continue }
             };
-            if place == tab.active { name = short_title(cwd, &self.home); }
+            if place == tab.active { name = short_title(cwd, &self.home); icon = self.emblem(cwd); }
             lines.push(display(cwd));
         }
         unsafe {
             set_label(tab.title, &name);
+            gtk_image_set_from_icon_name(tab.icon, z(&icon).as_ptr(), 1);
+            gtk_image_set_pixel_size(tab.icon, 15);
             tip(tab.title, &lines.join("\n"));
         }
     }
@@ -153,6 +157,8 @@ impl App {
             gtk_event_box_set_visible_window(handle, 0);
             let line = gtk_box_new(0, 6);
             gtk_container_add(handle, line);
+            let icon = glyph("folder-symbolic", 15);
+            pack(line, icon, false);
             let title = short_label("", "", 20);
             gtk_widget_set_size_request(title, 92, -1);
             pack(line, title, true);
@@ -165,7 +171,7 @@ impl App {
             let place = gtk_notebook_insert_page(self.ui.book, page, handle, position);
             gtk_notebook_set_tab_reorderable(self.ui.book, page, 1);
             let at = (place.max(0) as usize).min(self.tabs.len());
-            self.tabs.insert(at, Tab { id, page, title, panes: vec![pane], active: 0 });
+            self.tabs.insert(at, Tab { id, page, title, icon, panes: vec![pane], active: 0 });
             if self.tab >= at && self.tabs.len() > 1 { self.tab += 1; }
         }
     }

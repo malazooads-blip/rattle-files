@@ -136,6 +136,10 @@ extern "C" fn path_pressed(_w: P, e: P, data: P) -> i32 {
     if button != 1 { return 0; }
     dispatch(data, |app| { app.action(ui::LOCATION); 1 })
 }
+// A press outside the address field closes it. What was pressed still acts.
+extern "C" fn pressed_anywhere(_gesture: P, _times: i32, x: f64, y: f64, data: P) {
+    dispatch(data, |app| { app.leave_location(x as i32, y as i32); 0 });
+}
 extern "C" fn close(_w: P, _e: P, data: P) -> i32 {
     dispatch(data, |app| { app.quit(); 1 });
     1

@@ -87,6 +87,8 @@ pub const SEND_COPY: usize = 57000;
 pub const DROP_MOVE: usize = 58000;
 pub const DROP_COPY: usize = 58001;
 pub const DROP_CANCEL: usize = 58002;
+pub const QUEUE: usize = 58010;
+pub const CLEAR_QUEUE: usize = 58011;
 pub const PAGE_BACK: usize = 96;
 pub const PAGE_NEXT: usize = 97;
 pub const PAGE_MINUS: usize = 98;
@@ -268,6 +270,14 @@ pub struct Ui {
     pub paste: P,
     pub book: P,
     pub transfers: P,
+    // Inside it: the running transfer, and the list of those waiting, which
+    // stays closed until its button is pressed.
+    pub running: P,
+    pub queue: P,
+    pub queue_text: P,
+    pub queue_arrow: P,
+    pub shelf: P,
+    pub waiting: P,
     pub smaller: P,
     pub larger: P,
     pub scale: P,
@@ -419,6 +429,37 @@ pub unsafe fn build(data: P, home: &Path, settings: &crate::settings::Settings) 
         class(transfers, "transfers", true);
         gtk_widget_set_no_show_all(transfers, 1);
         pack(main, transfers, false);
+        let top = gtk_box_new(0, 0);
+        pack(transfers, top, false);
+        let running = gtk_box_new(1, 0);
+        pack(top, running, true);
+        let queue = button("", "", "Show the waiting transfers", "queue", QUEUE, data);
+        margin(queue, 10, 0);
+        let queue_text = short_label("", "", 24);
+        pack(gtk_bin_get_child(queue), queue_text, true);
+        let queue_arrow = glyph("pan-up-symbolic", 14);
+        pack(gtk_bin_get_child(queue), queue_arrow, false);
+        pack(top, queue, false);
+        gtk_widget_show_all(top);
+        let shelf = gtk_revealer_new();
+        pack(transfers, shelf, false);
+        let inner = gtk_box_new(1, 0);
+        class(inner, "shelf", true);
+        gtk_container_add(shelf, inner);
+        let heading = gtk_box_new(0, 8);
+        margin(heading, 18, 4);
+        pack(heading, label("UP NEXT", "section"), true);
+        pack(heading, button("", "Cancel waiting", "Cancel every transfer that has not started", "tool", CLEAR_QUEUE, data), false);
+        pack(inner, heading, false);
+        // A few rows at most, so that the files above always stay in view.
+        let listing = gtk_scrolled_window_new(nil(), nil());
+        gtk_scrolled_window_set_policy(listing, 2, 1);
+        gtk_scrolled_window_set_propagate_natural_height(listing, 1);
+        gtk_scrolled_window_set_max_content_height(listing, 148);
+        let waiting = gtk_box_new(1, 0);
+        gtk_container_add(listing, waiting);
+        pack(inner, listing, false);
+        gtk_widget_show_all(shelf);
         let insights = gtk_box_new(0, 0);
         class(insights, "insights", true);
         pack(main, insights, false);
@@ -463,6 +504,11 @@ pub unsafe fn build(data: P, home: &Path, settings: &crate::settings::Settings) 
         pack(zoom, scale, false);
         let larger = tool(zoom, "zoom-in-symbolic", "Larger icons  ·  Ctrl+scroll up", LARGER, data);
         hook_event(win, c"key-press-event".as_ptr(), crate::key, data, nil(), 0);
+        // Sees every press first, wherever it lands, and lets it go on.
+        let presses = gtk_gesture_multi_press_new(win);
+        gtk_gesture_single_set_button(presses, 0);
+        gtk_event_controller_set_propagation_phase(presses, 1);
+        hook_press(presses, c"pressed".as_ptr(), crate::pressed_anywhere, data, nil(), 0);
         hook_event(win, c"key-release-event".as_ptr(), crate::delete_release, data, nil(), 0);
         hook_event(win, c"delete-event".as_ptr(), crate::close, data, nil(), 0);
         let panel_content = gtk_box_new(1, 12);
@@ -478,7 +524,7 @@ pub unsafe fn build(data: P, home: &Path, settings: &crate::settings::Settings) 
         gtk_widget_set_no_show_all(panel_scroll, 1);
         pack(root, panel_scroll, false);
         Ui { preview, panel_scroll, panel_content, panel_summary, css, dark, side, insights, details, progress, largest, win, back, forward, up, crumbs, location, lookup, recursive, filters, missed, find, more, title, count,
-            new_folder, server, restore, purge, empty_trash, list, grid, tools, cut, rename, trash, info, paste, book, transfers, smaller, larger, scale, links, device_box, places,
+            new_folder, server, restore, purge, empty_trash, list, grid, tools, cut, rename, trash, info, paste, book, transfers, running, queue, queue_text, queue_arrow, shelf, waiting, smaller, larger, scale, links, device_box, places,
             trail: Vec::new(), status, notice, spinner, stop, usage, capacity }
     }
 }

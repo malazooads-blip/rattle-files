@@ -60,13 +60,15 @@ passed 'Text fields keep their own undo'
 # A long copy and a queued one. Trash does not wait for them.
 go "$HOME/Src"; in_folder Src
 key ctrl+a ctrl+c
-go "$HOME/Slow"; key ctrl+v; sleep 1
-count() { find "$HOME/Slow" -type f | wc -l; }
+go "$HOME/Slow"; key ctrl+v
+count() { find "$HOME/Slow" -type f 2>/dev/null | wc -l || true; }
+begun() { (( $(count) > 0 )); }
+until_true begun; sleep .8
 [[ -n ${SHOT:-} ]] && import -window "$win" "$SHOT"
 # The row sits above the information bar: pause is beside its bar.
 click 1045 598; sleep .3; a=$(count); sleep .5; b=$(count)
 [[ -n ${SHOT:-} ]] && import -window "$win" "$SHOT"
-[[ $a == "$b" && $a -gt 0 && $a -lt 270000 && ! -e Slow/Many ]]
+[[ $a == "$b" && $a -gt 0 && $a -lt 270000 && ! -e Slow/Many ]] || { echo "Counted $a then $b" >&2; false; }
 key ctrl+v; sleep .3
 go "$HOME/Work"; click 400 236; key Delete; answer 'Move to Trash'; until_true missing Work/two.txt
 [[ $(count) == "$b" ]]

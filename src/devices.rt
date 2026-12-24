@@ -4,7 +4,7 @@ use crate::storage::{Request, Volume};
 use crate::ffi::*;
 use crate::ui::*;
 use std::ffi::{CStr, OsStr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 type MountReply = Arc<Mutex<Option<Result<PathBuf, String>>>>;
@@ -208,6 +208,18 @@ impl App {
 
     // The folder of a mounted volume, by its place in the sidebar.
     pub fn device_folder(&self, index: usize) -> Option<PathBuf> { self.devices.entries.get(index)?.path.clone() }
+
+    // The sign of a folder on its tab: the drive it is on when that can be
+    // removed, or else the place it belongs to.
+    pub fn emblem(&self, folder: &Path) -> String {
+        let outside = self.devices.entries.iter().any(|d| d.path.as_ref().is_some_and(|p| folder.starts_with(p)))
+            || folder.starts_with("/run/media") || folder.starts_with("/media");
+        if outside { return "drive-removable-media-symbolic".to_string(); }
+        if in_trash(folder) { return "user-trash-symbolic".to_string(); }
+        if in_network(folder) || crate::network::remote(folder) { return "network-workgroup-symbolic".to_string(); }
+        if in_software(folder) { return "system-software-install-symbolic".to_string(); }
+        crate::places::sign(folder, &self.home).unwrap_or("folder-symbolic".to_string())
+    }
 
     // Mounted volumes other than the one on screen, as places to send files to.
     pub fn send_targets(&mut self) -> Vec<(usize, String)> {

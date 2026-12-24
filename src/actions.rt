@@ -46,6 +46,8 @@ impl App {
                 if let Some((path, _)) = self.ui.places.get(id - PLACE_WINDOW).cloned() { self.open_window(&path); }
             }
             DROP_MOVE | DROP_COPY | DROP_CANCEL => self.finish_drop(id),
+            QUEUE => self.toggle_queue(),
+            CLEAR_QUEUE => self.clear_queue(),
             56000..=56099 => self.send_to_device(id - SEND_MOVE, true),
             57000..=57099 => self.send_to_device(id - SEND_COPY, false),
             51000..=51008 => self.manage_device(id),
