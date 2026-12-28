@@ -45,6 +45,9 @@ impl App {
                     self.v.item(selected[0]).and_then(|i| i.original.as_ref())
                         .map(|p| format!("Restore to  {}", disk::clean(&disk::display(p)))).unwrap_or_default()
                 } else { "Only files removed in Rattle Files appear here".to_string() }
+            } else if crate::ui::in_recent(&self.v.cwd) && selected.len() == 1 {
+                self.v.item(selected[0]).and_then(|i| i.path.parent())
+                    .map(|p| format!("In  {}", disk::clean(&disk::display(p)))).unwrap_or_default()
             } else if in_network(&self.v.cwd) {
                 "Mounted shares    ·    SMB, SFTP, WebDAV and NFS    ·    F5 to rescan".to_string()
             } else if count == 0 { "Ctrl+L    Go to a folder       ·       Ctrl+F    Find files".to_string() }

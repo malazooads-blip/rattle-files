@@ -103,7 +103,7 @@ impl App {
     pub fn press_file(&mut self, w: P, event: P, path: P, x: i32, y: i32) {
         self.drag.pressed = None;
         unsafe {
-            if special(&self.v.cwd) || path.is_null() || gdk_event_get_event_type(event) != 4 { return; }
+            if (special(&self.v.cwd) && !crate::ui::in_recent(&self.v.cwd)) || path.is_null() || gdk_event_get_event_type(event) != 4 { return; }
             let index = gtk_tree_path_get_indices(path);
             if index.is_null() || *index < 0 { return; }
             let row = *index as usize;

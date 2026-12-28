@@ -70,17 +70,17 @@ test -f Archive/Two.txt
 test ! -f Two.txt
 xdotool key ctrl+1
 sleep .35
-drag 277 186 83 168
+drag 277 186 83 209
 test -f "$HOME/Desktop/Archive/Two.txt"
 echo 'List, grid, multiple files, Ctrl, Escape and Desktop passed'
-drag 310 186 84 543
+drag 310 186 84 584
 dialog=$(xdotool search --onlyvisible --sync --name '^Move to Trash$' |head -1)
 xdotool windowfocus "$dialog" key Return
 sleep .68
 test ! -d Basket
 test -f "$XDG_DATA_HOME"/rattle-files/Trash/item-*/files/Basket/One.txt
 xdotool windowfocus "$win"
-click_file 86 542
+click_file 86 583
 xdotool key ctrl+a
 sleep .3
 click_file 800 94
@@ -88,7 +88,7 @@ sleep .48
 test -f "Basket/صورة ١.txt"
 test ! -d "$XDG_DATA_HOME/Trash"
 echo 'Private Trash and restore passed'
-click_file 86 501
+click_file 86 542
 sleep .65
 # Other mounted shares may precede the fixture.
 xdotool key ctrl+f

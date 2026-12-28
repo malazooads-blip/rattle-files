@@ -41,6 +41,7 @@ pub fn is_trash(path: &Path) -> bool { path.to_str() == Some(trash::URI) }
 
 pub fn stamp(path: &Path) -> (i64, i64) {
     if is_trash(path) { return stamp(&trash::root()); }
+    if crate::recent::is_recent(path) { return stamp(&crate::recent::file()); }
     if !path.is_absolute() { return (0, 0); }
     match fs::metadata(path) {
         Ok(m) => (m.mtime(), m.mtime_nsec()),
@@ -79,12 +80,19 @@ fn publish(state: &Shared, batch: &mut Entries, order: Order, notify: Option<Wak
 }
 
 fn list(requested: &Path, hidden: bool, order: Order, whole: bool, state: &Shared, notify: Option<Wake>) -> Result<(), String> {
-    let folder = if is_trash(requested) { requested.to_path_buf() } else {
+    let recent = crate::recent::is_recent(requested);
+    let folder = if is_trash(requested) || recent { requested.to_path_buf() } else {
         let path = fs::canonicalize(requested).map_err(|e| e.to_string())?;
         if trash::contains(&path) { PathBuf::from(trash::URI) } else { path }
     };
     let change = stamp(&folder);
     let mut batch: Entries = Vec::new();
+    if recent {
+        batch = crate::recent::list().into_iter().map(|item| Arc::new(item)).collect();
+        state.lock().opened = Some((folder, change));
+        publish(state, &mut batch, order, notify);
+        return Ok(());
+    }
     if is_trash(&folder) {
         batch = trash::list()?.into_iter().map(|item| Arc::new(item)).collect();
         state.lock().opened = Some((folder, change));

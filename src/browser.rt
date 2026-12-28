@@ -249,13 +249,15 @@ impl App {
         let total = self.v.visible.len();
         let bin = in_trash(&self.v.cwd);
         let net = in_network(&self.v.cwd);
-        let heading = Some((self.v.sort, self.v.descending, bin));
+        let recent = in_recent(&self.v.cwd);
+        let heading = Some((self.v.sort, self.v.descending, if bin { 1u8 } else if recent { 2 } else { 0 }));
         if self.v.heading != heading {
             // Every change makes GTK measure all columns again.
             self.v.heading = heading;
             unsafe {
                 let columns = &self.v.w.columns;
-                gtk_tree_view_column_set_title(columns[3], if bin { c"Deleted".as_ptr() } else { c"Modified".as_ptr() });
+                gtk_tree_view_column_set_title(columns[3], if bin { c"Deleted".as_ptr() } else if recent { c"Moved".as_ptr() } else { c"Modified".as_ptr() });
+                gtk_tree_view_column_set_title(columns[2], if recent { c"Location".as_ptr() } else { c"Type".as_ptr() });
                 for (idx, &col) in columns.iter().enumerate() {
                     gtk_tree_view_column_set_sort_indicator(col, if self.v.sort == idx as i32 { 1 } else { 0 });
                     gtk_tree_view_column_set_sort_order(col, if self.v.descending { 1 } else { 0 });
@@ -265,13 +267,14 @@ impl App {
         unsafe {
             let w = &self.v.w;
             let page = if total == 0 {
-                let icon = if bin { "user-trash-symbolic" } else if net { "network-workgroup-symbolic" } else { "folder" };
+                let icon = if bin { "user-trash-symbolic" } else if net { "network-workgroup-symbolic" } else if recent { "document-open-recent-symbolic" } else { "folder" };
                 gtk_image_set_from_icon_name(w.empty_icon, z(icon).as_ptr(), 6);
                 gtk_image_set_pixel_size(w.empty_icon, 64);
                 set_label(w.empty_text, if self.v.filtering() { "No matching items" }
                     else if self.v.load.is_some() { "Loading…" }
                     else if bin { "Rattle Files Trash is empty" }
                     else if net { "No connected shares. Choose Connect to server." }
+                    else if recent { "Files that you move or copy appear here" }
                     else { "This folder is empty" });
                 w.empty
             } else { self.v.page() };
@@ -618,6 +621,7 @@ impl App {
         self.v.search.deep = false;
         self.v.search.rule = None;
         self.v.search.problem = None;
+        self.v.change_order(&folder);
         self.v.cwd = folder;
         if !self.busy() { self.notify(""); }
         self.v.sorting = None;
@@ -769,7 +773,7 @@ impl App {
 
     pub fn reveal(&mut self) {
         let items = self.chosen();
-        if items.len() != 1 || special(&self.v.cwd) { return; }
+        if items.len() != 1 || (special(&self.v.cwd) && !in_recent(&self.v.cwd)) { return; }
         let path = &items[0].path;
         if let Some(parent) = path.parent() {
             if disk::basename(path).starts_with('.') { self.v.hidden = true; }

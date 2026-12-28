@@ -61,7 +61,7 @@ xdotool windowfocus "$win"; openwith; xdotool key Down Down; sleep .1; xdotool k
 until_true grep -q '^text/plain=viewer.desktop' config/mimeapps.list
 passed 'Another application and an opt-in default'
 xdotool windowfocus "$win"; go "$HOME/empty"; click 600 600 3; sleep .2; shot empty; xdotool key Escape; sleep .2
-click 78 541; in_folder Trash; key shift+F4; answer 'Open terminal here' Return; [[ -z $(ls log) ]]
+click 78 582; in_folder Trash; key shift+F4; answer 'Open terminal here' Return; [[ -z $(ls log) ]]
 passed 'Unsupported locations explained'
 stop
 TEST

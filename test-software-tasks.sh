@@ -8,7 +8,7 @@ LIMIT=170 session <<'TEST'
 calls="$STATE/calls"
 called() { grep -qF -- "$1" "$calls"; }
 shot() { [[ -z $OUT ]] || import -window "$win" "$OUT/$1.png"; }
-open_software() { start; click 90 583; sleep 2; }
+open_software() { start; click 90 624; sleep 2; }
 journal="$XDG_DATA_HOME/rattle-files/software-tasks.tsv"
 tasks() { grep -c . "$journal" 2>/dev/null || true; }
 image="$XDG_DATA_HOME/rattle-files/AppImages/Sketch.AppImage"

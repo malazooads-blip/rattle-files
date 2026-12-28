@@ -167,6 +167,7 @@ impl App {
                     app.v.fresh = true;
                     app.render(&paths);
                     if result == 1 {
+                        if app.v.usual.is_some() { app.v.usual = Some((app.settings.sort, app.settings.descending)); return; }
                         app.v.sort = app.settings.sort;
                         app.v.descending = app.settings.descending;
                         app.reorder();

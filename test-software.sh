@@ -16,7 +16,7 @@ search() { click 500 142; key ctrl+a; typed "$1"; sleep 1.6; }
 cleared() { click 500 142; key ctrl+a BackSpace; sleep .5; }
 
 start
-click 90 583; sleep 2; shot discover
+click 90 624; sleep 2; shot discover
 called 'flatpak list --app'
 called 'rpm -qa'
 
@@ -95,7 +95,7 @@ rm "$STATE/fail"
 # A slow installation blocks closing and can be cancelled.
 cleared; stop
 export SLOW=30
-start; click 90 583; sleep 2
+start; click 90 624; sleep 2
 click 1060 323; sleep 1
 key ctrl+q; sleep .5; kill -0 "$app"; shot busy
 click 1067 255; sleep 1.5

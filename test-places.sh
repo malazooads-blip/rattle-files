@@ -29,18 +29,18 @@ echo 'Pinned file and folder'
 xdotool key ctrl+q
 wait "$app"
 start "$1"
-xdotool mousemove --window "$win" 75 422 click 1
+xdotool mousemove --window "$win" 75 463 click 1
 sleep .5
 xdotool getwindowname "$win"|grep Archive
 xdotool key alt+Left
 sleep .4
-xdotool mousemove --window "$win" 75 422 click 3
+xdotool mousemove --window "$win" 75 463 click 3
 sleep .35
 # Open in new tab and Open in new window come first, then Move up.
 xdotool key Home Down Down Return
 sleep .35
 test "$(tr '\0' '\n' <"$f" |tail -3 |head -1)" = "$HOME/Sample/Archive"
-xdotool mousemove --window "$win" 75 463 click 3
+xdotool mousemove --window "$win" 75 504 click 3
 sleep .35
 xdotool key End Return
 sleep .4

@@ -10,7 +10,7 @@ shot() { [[ -z $OUT ]] || import -window "$win" "$OUT/$1.png"; }
 journal="$XDG_DATA_HOME/rattle-files/software-tasks.tsv"
 times() { grep -c -- "$1" "$calls" || true; }
 soon() { for i in {1..300}; do "$@" && return 0; sleep .1; done; echo "Timed out: $*"; return 1; }
-open_software() { start; click 90 583; sleep 2; }
+open_software() { start; click 90 624; sleep 2; }
 
 # A download that stops moving is started again by itself.
 export RATTLE_STALL_SECONDS=4

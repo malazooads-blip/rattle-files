@@ -217,6 +217,7 @@ impl App {
         if outside { return "drive-removable-media-symbolic".to_string(); }
         if in_trash(folder) { return "user-trash-symbolic".to_string(); }
         if in_network(folder) || crate::network::remote(folder) { return "network-workgroup-symbolic".to_string(); }
+        if in_recent(folder) { return "document-open-recent-symbolic".to_string(); }
         if in_software(folder) { return "system-software-install-symbolic".to_string(); }
         crate::places::sign(folder, &self.home).unwrap_or("folder-symbolic".to_string())
     }

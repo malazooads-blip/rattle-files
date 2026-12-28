@@ -89,6 +89,7 @@ pub const DROP_COPY: usize = 58001;
 pub const DROP_CANCEL: usize = 58002;
 pub const QUEUE: usize = 58010;
 pub const CLEAR_QUEUE: usize = 58011;
+pub const CLEAR_RECENT: usize = 58012;
 pub const PAGE_BACK: usize = 96;
 pub const PAGE_NEXT: usize = 97;
 pub const PAGE_MINUS: usize = 98;
@@ -101,11 +102,13 @@ pub fn in_trash(folder: &Path) -> bool { folder.to_str() == Some(crate::trash::U
 pub const SOFTWARE: &str = "software:///";
 pub fn in_software(folder: &Path) -> bool { folder.to_str() == Some(SOFTWARE) }
 pub fn in_network(folder: &Path) -> bool { folder.to_str() == Some(crate::network::URI) }
-pub fn special(folder: &Path) -> bool { in_trash(folder) || in_network(folder) || in_software(folder) || crate::network::remote(folder) }
+pub fn in_recent(folder: &Path) -> bool { crate::recent::is_recent(folder) }
+pub fn special(folder: &Path) -> bool { in_trash(folder) || in_network(folder) || in_software(folder) || in_recent(folder) || crate::network::remote(folder) }
 pub fn short_title(folder: &Path, home: &Path) -> String {
     if in_trash(folder) { "Trash".to_string() }
     else if in_network(folder) { "Network".to_string() }
     else if in_software(folder) { "Software".to_string() }
+    else if in_recent(folder) { "Recent".to_string() }
     else if folder == home { "Home".to_string() } else { clean(&basename(folder)) }
 }
 
@@ -554,6 +557,7 @@ impl Ui {
                 let title = short_title(dir, home);
                 let icon = if in_trash(folder) { "user-trash-symbolic" }
                     else if in_software(folder) { "system-software-install-symbolic" }
+                    else if in_recent(folder) { "document-open-recent-symbolic" }
                     else if in_network(folder) || crate::network::remote(folder) { "network-workgroup-symbolic" }
                     else if i == 0 {
                     if dir == home { "user-home-symbolic" } else { "drive-harddisk-symbolic" }

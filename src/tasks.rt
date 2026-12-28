@@ -300,6 +300,7 @@ impl App {
             if self.owns_clipboard() { self.publish(); }
             self.show_cut();
         }
+        if matches!(task.op, Operation::Copy | Operation::Move) { crate::recent::add(&written); }
         if history {
             let left = std::mem::take(&mut *task.left.lock());
             let undoing = task.op == Operation::Undo;
@@ -367,6 +368,9 @@ impl App {
 
     pub fn record_steps(&mut self, label: String, steps: Vec<Step>) {
         if steps.is_empty() { return; }
+        // A new name, for one item or many, as well as an ordinary move.
+        let changes: Vec<(PathBuf, PathBuf)> = steps.iter().filter_map(|s| match s { Step::Moved { from, to, .. } => Some((from.clone(), to.clone())), _ => None }).collect();
+        if !changes.is_empty() { crate::recent::renamed(&changes); }
         while let Some(entry) = self.redo.pop() { release(&entry); }
         if self.undo.len() >= HISTORY_LIMIT { let old = self.undo.remove(0); release(&old); }
         self.undo.push(Entry { label, steps });

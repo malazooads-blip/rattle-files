@@ -14,20 +14,20 @@ in_folder Sample
 close_others
 passed 'Folder in a new window'
 
-click 90 251 3; key Home Down Return
+click 90 292 3; key Home Down Return
 until_true opened Documents
 in_folder Sample
 close_others
 passed 'Place in a new window'
 
-click 90 251 3; key Home Return
+click 90 292 3; key Home Return
 in_folder Sample
 key ctrl+Tab
 in_folder Documents
 passed 'Place in a new tab'
 
 # A fixed entry offers only the two ways of opening it.
-click 90 541 3; key End Return
+click 90 582 3; key End Return
 until_true opened Trash
 close_others
 passed 'Trash in a new window'

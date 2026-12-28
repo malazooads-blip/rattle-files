@@ -139,7 +139,7 @@ impl App {
     pub fn open_with(&mut self) {
         let items: Vec<Item> = self.chosen();
         if items.is_empty() { return; }
-        if special(&self.v.cwd) { self.error("Open with", LOCAL); return; }
+        if special(&self.v.cwd) && !in_recent(&self.v.cwd) { self.error("Open with", LOCAL); return; }
         for item in &items { if let Err(err) = disk::unchanged(item) { self.error("Open with", &err); return; } }
         let mut kinds: Vec<String> = Vec::new();
         for item in &items { let kind = kind(&item.path); if !kind.is_empty() && !kinds.contains(&kind) { kinds.push(kind); } }

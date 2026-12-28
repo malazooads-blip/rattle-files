@@ -174,11 +174,22 @@ pub fn read(folder: &Path, hidden: bool) -> Result<Vec<Item>, String> {
 
 // One ordering for every list: folders first, then the chosen field, then
 // the name and raw path so equal values always keep the same position.
+// An entry of the Recent list: `deleted` holds the time of its transfer. Files
+// in the Trash use the same field, but they also know their original place.
+pub fn moved(item: &Item) -> bool { item.deleted != 0 && item.original.is_none() }
+
 pub fn compare(a: &Item, b: &Item, field: i32, reverse: bool) -> Ordering {
+    let recent = moved(a) && moved(b);
+    if recent && field == 3 {
+        // By time alone, folders among the files. One transfer stays in order.
+        let order = if reverse { b.deleted.cmp(&a.deleted) } else { a.deleted.cmp(&b.deleted) };
+        return order.then_with(|| a.sort_key.cmp(&b.sort_key)).then_with(|| a.path.cmp(&b.path));
+    }
     if a.dir != b.dir { return b.dir.cmp(&a.dir); }
     let order = match field {
         1 if a.dir => a.folder.cmp(&b.folder),
         1 => a.size.cmp(&b.size),
+        2 if recent => a.path.parent().cmp(&b.path.parent()),
         2 => a.kind.cmp(b.kind),
         3 if a.original.is_some() => a.deleted.cmp(&b.deleted),
         3 => a.modified.cmp(&b.modified).then_with(|| a.modified_ns.cmp(&b.modified_ns)),

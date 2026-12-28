@@ -41,8 +41,9 @@ pub struct Saved {
 pub struct Closed { panes: Vec<Saved>, active: usize, position: i32 }
 
 fn saved(v: &View) -> Saved {
+    let (sort, descending) = v.usual.unwrap_or((v.sort, v.descending));
     Saved { cwd: v.cwd.clone(), past: v.past.clone(), future: v.future.clone(), grid: v.grid, hidden: v.hidden,
-        sort: v.sort, descending: v.descending, zoom: v.zoom.levels() }
+        sort, descending, zoom: v.zoom.levels() }
 }
 
 impl App {
@@ -463,7 +464,7 @@ extern "C" fn tab_pressed(w: P, event: P, data: P) -> i32 {
 // The saved session lists local folders only. Server addresses, searches and
 // anything that could hold credentials are left out.
 fn storable(path: &Path) -> bool {
-    if in_trash(path) || in_network(path) || in_software(path) { return true; }
+    if in_trash(path) || in_network(path) || in_software(path) || in_recent(path) { return true; }
     if !path.is_absolute() { return false; }
     let runtime = unsafe { PathBuf::from(disk::text(g_get_user_runtime_dir())) };
     !(path.starts_with(&runtime) && !runtime.as_os_str().is_empty())

@@ -102,7 +102,9 @@ pub struct View {
     // The open entry in the path bar: 0, LOCATION or FIND.
     pub bar: usize,
     pub fresh: bool,
-    pub heading: Option<(i32, bool, bool)>,
+    pub heading: Option<(i32, bool, u8)>,
+    // The order of ordinary folders while Recent shows its own.
+    pub usual: Option<(i32, bool)>,
     // Items waiting to be moved after a cut. They are drawn lighter.
     pub faded: HashSet<PathBuf>,
     store: P,
@@ -132,7 +134,7 @@ pub fn create(id: usize, data: P, home: &Path, settings: &Settings, icons: *mut 
             grid: settings.grid, hidden: false, sort: settings.sort, descending: settings.descending, sizes: sizes.clone(), page: crate::software_page::Page::new(), last_change: (0, 0),
             search: search::Search::new(), scan: None, load: None, sorting: None,
             thumbs: thumbnails::Thumbnails::new(icons), zoom: zoom::Zoom::new(),
-            bar: 0, fresh: true, heading: None, faded: HashSet::new(), store: nil(), count: 0, added: false,
+            bar: 0, fresh: true, heading: None, usual: None, faded: HashSet::new(), store: nil(), count: 0, added: false,
         });
         // The box keeps this address for the lifetime of its widgets.
         let cells = std::ptr::from_mut(&mut *view) as P;
@@ -369,7 +371,12 @@ extern "C" fn kind_cell(_layout: P, cell: P, model: P, iter: P, data: P) {
     unsafe {
         let light = faded(model, iter, data);
         let item = entry(model, iter, data).and_then(|(view, row)| view.item(row));
-        write(cell, item.map(|i| i.kind).unwrap_or(""), light);
+        // In Recent, where a file went says more than what it is.
+        match item {
+            Some(item) if disk::moved(item) => write(cell, &item.path.parent().map(|p| clean(&disk::basename(p))).unwrap_or_default(), light),
+            Some(item) => write(cell, item.kind, light),
+            None => write(cell, "", light),
+        }
     }
 }
 extern "C" fn date_cell(_layout: P, cell: P, model: P, iter: P, data: P) {
@@ -377,7 +384,7 @@ extern "C" fn date_cell(_layout: P, cell: P, model: P, iter: P, data: P) {
         let light = faded(model, iter, data);
         let item = entry(model, iter, data).and_then(|(view, row)| view.item(row));
         write(cell, &match item {
-            Some(item) if item.original.is_some() => disk::date(item.deleted),
+            Some(item) if item.deleted != 0 => disk::date(item.deleted),
             Some(item) if item.valid => disk::date(item.modified),
             _ => "—".to_string(),
         }, light);
@@ -390,7 +397,7 @@ unsafe fn tooltip(view: &View, path: P, tip: P) -> bool {
         if index.is_null() || *index < 0 { return false; }
         let Some(item) = view.item(*index as usize) else { return false; };
         let value = if let Some(original) = &item.original { clean(&display(original)) }
-            else if view.search.deep || in_network(&view.cwd) { clean(&display(&item.path)) }
+            else if view.search.deep || in_network(&view.cwd) || in_recent(&view.cwd) { clean(&display(&item.path)) }
             else { clean(&item.name) };
         gtk_tooltip_set_text(tip, z(&value).as_ptr());
         true
@@ -418,6 +425,20 @@ extern "C" fn tile_tip(w: P, x: i32, y: i32, keyboard: i32, tip: P, data: P) -> 
 }
 
 impl View {
+    // Recent starts with the newest entry, whatever the order of folders is.
+    pub fn change_order(&mut self, folder: &Path) {
+        let entering = in_recent(folder);
+        if entering == in_recent(&self.cwd) { return; }
+        if entering {
+            self.usual = Some((self.sort, self.descending));
+            self.sort = 3;
+            self.descending = true;
+        } else if let Some((sort, descending)) = self.usual.take() {
+            self.sort = sort;
+            self.descending = descending;
+        }
+    }
+
     pub fn order(&self) -> loader::Order { loader::Order { field: self.sort, reverse: self.descending } }
 
     pub fn item(&self, row: usize) -> Option<&Arc<Item>> {

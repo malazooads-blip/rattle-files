@@ -32,7 +32,7 @@ xdotool windowfocus "$win"
 xdotool mousemove 0 0
 sleep .8
 menu(){
- xdotool windowfocus "$win" mousemove --window "$win" 87 412 click 3
+ xdotool windowfocus "$win" mousemove --window "$win" 87 453 click 3
  sleep .14
  xdotool key --delay 35 "$@"
  sleep .42
@@ -167,7 +167,7 @@ sleep .6
 test -f USB-Test/b.txt
 test ! -e Starting/b.txt
 xdotool mousemove --window "$win" 400 188 mousedown 1
-for i in {1..12}; do xdotool mousemove --window "$win" "$((400-313*i/12))" "$((188+224*i/12))"; sleep .04; done
+for i in {1..12}; do xdotool mousemove --window "$win" "$((400-313*i/12))" "$((188+265*i/12))"; sleep .04; done
 sleep .2
 xdotool mouseup 1
 sleep .4

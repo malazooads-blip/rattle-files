@@ -1,0 +1,94 @@
+//! The files moved or copied last, newest first. Only their paths and the time
+//! are kept, in one private file that every window shares.
+use crate::disk::{self, Item};
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Write;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const URI: &str = "recent:///";
+const LIMIT: usize = 200;
+
+pub fn is_recent(path: &Path) -> bool { path.to_str() == Some(URI) }
+
+pub fn file() -> PathBuf {
+    let trash = crate::trash::root();
+    trash.parent().unwrap_or(&trash).join("recent")
+}
+
+// Records are "seconds path", each ended by NUL, so any file name works.
+fn load() -> Vec<(i64, PathBuf)> {
+    let Ok(bytes) = fs::read(file()) else { return Vec::new(); };
+    let mut list = Vec::new();
+    for record in bytes.split(|b| *b == 0) {
+        let Some(gap) = record.iter().position(|b| *b == b' ') else { continue; };
+        let Some(time) = std::str::from_utf8(&record[..gap]).ok().and_then(|t| t.parse::<i64>().ok()) else { continue; };
+        let path = PathBuf::from(OsStr::from_bytes(&record[gap + 1..]));
+        if time > 0 && path.is_absolute() && list.len() < LIMIT { list.push((time, path)); }
+    }
+    list
+}
+
+fn save(list: &[(i64, PathBuf)]) -> std::io::Result<()> {
+    let target = file();
+    if let Some(folder) = target.parent() { fs::create_dir_all(folder)?; }
+    let mut bytes = Vec::new();
+    for (time, path) in list.iter().take(LIMIT) {
+        bytes.extend_from_slice(format!("{} ", time).as_bytes());
+        bytes.extend_from_slice(path.as_os_str().as_bytes());
+        bytes.push(0);
+    }
+    let fresh = target.with_file_name(format!("recent.{}", std::process::id()));
+    let mut out = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&fresh)?;
+    out.write_all(&bytes)?;
+    fs::rename(&fresh, &target)
+}
+
+// A list that cannot be saved must never get in the way of a transfer.
+pub fn add(paths: &[PathBuf]) {
+    let now = match SystemTime::now().duration_since(UNIX_EPOCH) { Ok(t) => t.as_secs() as i64, Err(_) => return };
+    let mut list: Vec<(i64, PathBuf)> = Vec::new();
+    for path in paths {
+        if path.is_absolute() && list.len() < LIMIT && !list.iter().any(|(_, p)| p == path) { list.push((now, path.clone())); }
+    }
+    if list.is_empty() { return; }
+    for (time, path) in load() {
+        if !paths.contains(&path) { list.push((time, path)); }
+    }
+    let _ = save(&list);
+}
+
+// Keep following an entry, or what is inside it, when it gets a new name.
+pub fn renamed(changes: &[(PathBuf, PathBuf)]) {
+    let mut list = load();
+    let mut found = false;
+    for (_, path) in &mut list {
+        for (from, to) in changes {
+            let Ok(rest) = path.strip_prefix(from) else { continue; };
+            let next = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) };
+            *path = next;
+            found = true;
+            break;
+        }
+    }
+    if !found { return; }
+    // A file that came back to an earlier place is one entry, the newest.
+    let mut kept: Vec<(i64, PathBuf)> = Vec::new();
+    for entry in list { if !kept.iter().any(|(_, p)| *p == entry.1) { kept.push(entry); } }
+    let _ = save(&kept);
+}
+
+pub fn clear() -> Result<(), String> { save(&[]).map_err(|e| e.to_string()) }
+
+// Entries that are gone, or on a drive that is not connected, are left out but
+// not forgotten, so they return together with the drive.
+pub fn list() -> Vec<Item> {
+    load().into_iter().filter(|(_, path)| fs::symlink_metadata(path).is_ok() && !crate::trash::contains(path)).map(|(time, path)| {
+        let mut item = disk::inspect(path);
+        item.deleted = time;
+        item
+    }).collect()
+}
