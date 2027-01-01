@@ -325,6 +325,10 @@ impl Progress {
 pub type Job = Arc<Mutex<Progress>>;
 
 pub fn perform(item: &Item, base: &Path, op: Operation, progress: &Job) -> Result<Option<PathBuf>, String> {
+    perform_in(item, base, op, &mut crate::transfer::Batch::new(1), progress)
+}
+
+fn perform_in(item: &Item, base: &Path, op: Operation, batch: &mut crate::transfer::Batch, progress: &Job) -> Result<Option<PathBuf>, String> {
     if crate::network::remote(&item.path) {
         if op != Operation::Copy || !item.valid { return Err("This server item cannot be modified.".to_string()); }
     } else { unchanged(item)?; }
@@ -396,7 +400,7 @@ pub fn perform(item: &Item, base: &Path, op: Operation, progress: &Job) -> Resul
         Operation::Copy | Operation::Move => {
             let dest = if crate::network::remote(&item.path) { check_name(&item.name)?; base.join(&item.name) }
                 else { base.join(item.path.file_name().ok_or("This location cannot be copied or moved.".to_string())?) };
-            crate::transfer::place(item, &dest, op == Operation::Move, progress)
+            crate::transfer::place(item, &dest, op == Operation::Move, batch, progress)
         }
         Operation::Undo | Operation::Redo => Ok(None),
     }
@@ -422,13 +426,16 @@ pub fn run(work: Vec<(Item, Option<PathBuf>)>, base: PathBuf, op: Operation, sta
             let items: Vec<Item> = work.iter().map(|w| w.0.clone()).collect();
             crate::transfer::measure(&items, &base, op == Operation::Move, &state);
         }
+        let mut batch = crate::transfer::Batch::new(work.len());
         for (item, target) in work {
             if state.lock().cancel { break; }
+            // An item inside or around one that waits must see its final state.
+            if batch.overlaps(&item.path) { batch.settle(&state); }
             state.lock().name = item.name.clone();
             let result = match &target {
                 Some(dest) if matches!(op, Operation::Copy | Operation::Move) =>
-                    unchanged(&item).and_then(|_| crate::transfer::place(&item, dest, op == Operation::Move, &state)),
-                _ => perform(&item, &base, op, &state),
+                    unchanged(&item).and_then(|_| crate::transfer::place(&item, dest, op == Operation::Move, &mut batch, &state)),
+                _ => perform_in(&item, &base, op, &mut batch, &state),
             };
             let mut status = state.lock();
             match result {
@@ -443,6 +450,7 @@ pub fn run(work: Vec<(Item, Option<PathBuf>)>, base: PathBuf, op: Operation, sta
                 }
             }
         }
+        batch.settle(&state);
         let mut status = state.lock();
         status.errors = status.failures.iter().map(|f| format!("{} — {}", clean(&basename(&f.source)), f.message)).collect();
         status.conflict = None;

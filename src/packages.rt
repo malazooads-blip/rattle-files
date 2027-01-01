@@ -110,7 +110,7 @@ pub fn install(item: &Item, job: &Job) -> Result<PathBuf, String> {
     if fs::symlink_metadata(&shortcut).is_ok() || fs::symlink_metadata(&executable).is_ok() {
         return Err("This AppImage is already installed. No files were replaced.".to_string());
     }
-    let published = crate::transfer::place(item, &images.join(&item.name), false, job)?
+    let published = crate::transfer::place(item, &images.join(&item.name), false, &mut crate::transfer::Batch::new(1), job)?
         .ok_or("Installation skipped.".to_string())?;
     // The menu entry and the image belong together, so this is not undoable.
     job.lock().steps.clear();

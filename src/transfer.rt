@@ -3,7 +3,8 @@
 //! another filesystem removes its source only after the complete copy was
 //! published, written to the disk and the source proved unchanged. Data reaches
 //! the disk while it is copied, and one request at the end makes all files safe,
-//! because asking after each small file takes longer than copying it.
+//! because asking after each small file takes longer than copying it. Many items
+//! that are moved together share that request too, see `Batch`.
 use crate::disk::{self, Item, Job};
 use crate::{network, storage, trash, undo};
 use crate::undo::Step;
@@ -132,6 +133,7 @@ fn copy_attributes(from: u32, to: u32) {
 
 const SMALL: u64 = 1048576;
 const CHUNK: u64 = 8388608;
+const FEW: usize = 32;
 
 // Filesystems where one request at the end reliably covers every file. FUSE and
 // network ones may ignore it, so there each file is made safe on its own.
@@ -247,10 +249,16 @@ fn copy_small(pieces: &Arc<Vec<Piece>>, next: &Arc<Mutex<(usize, Option<io::Erro
     }
 }
 
-fn copy_tree(source: &Path, dest: &Path, durable: bool, job: &Job) -> io::Result<Vec<Seen>> {
+// How a copy reaches the disk: in its own time, before it is published, or
+// with the other items of a batch, whose originals stay until then.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Safety { None, Now, Later }
+
+fn copy_tree(source: &Path, dest: &Path, safety: Safety, job: &Job) -> io::Result<Vec<Seen>> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let base = dest.parent().unwrap_or(dest);
+    let (durable, later) = (safety != Safety::None, safety == Safety::Later);
     // Opened before the first write, so that it reports every failed one.
     let anchor = fs::OpenOptions::new().read(true).custom_flags(0x30000).open(base).ok();
     let mut queue = vec![(source.to_path_buf(), dest.to_path_buf())];
@@ -280,7 +288,7 @@ fn copy_tree(source: &Path, dest: &Path, durable: bool, job: &Job) -> io::Result
     check_room(&small, &large, source, base)?;
     // For a few files their own requests are quicker, as the shared one also
     // waits for data other programs are writing.
-    let whole = anchor.is_some() && small.len() > 32 && syncs_whole(storage::kind(base));
+    let whole = later || anchor.is_some() && small.len() > FEW && syncs_whole(storage::kind(base));
     // Reading and writing several small files at once pays off on fast disks.
     let crew = if small.len() > 16 && storage::quick(base) && storage::quick(source.parent().unwrap_or(source)) { 4 } else { 1 };
     let small = Arc::new(small);
@@ -302,7 +310,7 @@ fn copy_tree(source: &Path, dest: &Path, durable: bool, job: &Job) -> io::Result
         let _ = dir.set_permissions(fs::Permissions::from_mode(mode & 0o755));
         if durable && !whole { dir.sync_all()?; }
     }
-    if durable && whole {
+    if durable && whole && !later {
         hold_io(job)?;
         job.lock().name = "Finishing writing to the drive".to_string();
         let code = match &anchor { Some(dir) => linux::syncfs(dir.as_raw_fd() as u32), None => 0 };
@@ -331,21 +339,113 @@ impl Stage {
     }
 }
 
+const KEPT: &str = "Copied, but the original changed during the move and was kept.";
+
+fn untouched(seen: &[Seen]) -> bool {
+    seen.iter().all(|entry| fs::symlink_metadata(&entry.path).is_ok_and(|m| state(&m) == entry.state))
+}
+
 // Delete exactly what was copied. Anything added or edited meanwhile stops
 // this before the first deletion, or leaves its folder in place.
 fn remove_source(seen: &[Seen]) -> Result<(), String> {
-    let kept = "Copied, but the original changed during the move and was kept.";
-    for entry in seen {
-        match fs::symlink_metadata(&entry.path) {
-            Ok(m) if state(&m) == entry.state => {}
-            _ => return Err(kept.to_string()),
-        }
-    }
+    if !untouched(seen) { return Err(KEPT.to_string()); }
+    delete(seen)
+}
+
+fn delete(seen: &[Seen]) -> Result<(), String> {
     for entry in seen.iter().rev() {
-        let result = if entry.dir { fs::remove_dir(&entry.path) } else { fs::remove_file(&entry.path) };
+        let result = if entry.dir { fs::remove_dir(&entry.path) } else {
+            // Deleting another name of the same file changes only its ctime.
+            if !fs::symlink_metadata(&entry.path).is_ok_and(|m| state(&m)[..5] == entry.state[..5]) { return Err(KEPT.to_string()); }
+            fs::remove_file(&entry.path)
+        };
         result.map_err(|e| format!("Copied, but part of the original could not be removed. {}", e))?;
     }
     Ok(())
+}
+
+// An item that was copied and published, but whose original is still there.
+#[derive(Drop)]
+struct Waiting { source: PathBuf, dest: PathBuf, mark: undo::Mark, size: Option<u64>, seen: Vec<Seen>, child: bool }
+
+// Many items moved to another disk. Their copies are made safe by one request,
+// and only then are the originals removed. Until that moment both exist, so an
+// interruption can leave a second copy but never lose a file.
+#[derive(Drop)]
+pub struct Batch { on: bool, depth: usize, disk: u64, anchor: Option<fs::File>, waiting: Vec<Waiting>, bytes: u64, files: usize }
+
+const BATCH_BYTES: u64 = 33554432;
+const BATCH_FILES: usize = 1000;
+
+impl Batch {
+    pub fn new(items: usize) -> Batch {
+        Batch { on: items > FEW, depth: 0, disk: 0, anchor: None, waiting: Vec::new(), bytes: 0, files: 0 }
+    }
+
+    // Large files gain nothing from waiting for others.
+    fn takes(&mut self, item: &Item, base: &Path, job: &Job) -> bool {
+        use std::os::unix::fs::OpenOptionsExt;
+        if !self.on || !item.dir && item.size > SMALL || !syncs_whole(storage::kind(base)) { return false; }
+        let Ok(disk) = fs::metadata(base).map(|m| m.dev()) else { return false; };
+        if disk != self.disk || self.anchor.is_none() {
+            self.settle(job);
+            // Opened before the first write, so that it reports every failed one.
+            self.anchor = fs::OpenOptions::new().read(true).custom_flags(0x30000).open(base).ok();
+            self.disk = disk;
+        }
+        self.anchor.is_some()
+    }
+
+    pub fn overlaps(&self, path: &Path) -> bool {
+        self.waiting.iter().any(|w| w.source.starts_with(path) || path.starts_with(&w.source))
+    }
+
+    fn add(&mut self, source: &Path, dest: &Path, seen: Vec<Seen>, job: &Job) {
+        let bytes = seen.iter().filter(|s| !s.dir).fold(0u64, |sum, s| sum.saturating_add(s.state[2].max(0) as u64));
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.files += seen.len();
+        let size = seen.first().filter(|s| !s.dir).map(|s| s.state[2].max(0) as u64);
+        let mark = undo::mark(dest).unwrap_or((0, 0));
+        self.waiting.push(Waiting { source: source.to_path_buf(), dest: dest.to_path_buf(), mark, size, seen, child: self.depth > 0 });
+        if self.bytes >= BATCH_BYTES || self.files >= BATCH_FILES { self.settle(job); }
+    }
+
+    fn secure(&self, job: &Job) -> Result<(), String> {
+        use std::os::fd::AsRawFd;
+        job.lock().name = "Finishing writing to the drive".to_string();
+        let code = match &self.anchor { Some(dir) => linux::syncfs(dir.as_raw_fd() as u32), None => -5 };
+        if code == 0 { Ok(()) } else { Err(io::Error::from_raw_os_error((-code) as i32).to_string()) }
+    }
+
+    // Also runs after a cancellation, as these items are complete.
+    pub fn settle(&mut self, job: &Job) {
+        if self.waiting.is_empty() { return; }
+        let waiting = std::mem::take(&mut self.waiting);
+        self.bytes = 0;
+        self.files = 0;
+        let safe = self.secure(job);
+        // All are compared before the first is removed, because one of them may
+        // be another name of the same file.
+        let intact: Vec<bool> = waiting.iter().map(|w| untouched(&w.seen)).collect();
+        for (w, intact) in waiting.iter().zip(intact) {
+            let there = fs::symlink_metadata(&w.dest).is_ok_and(|m| match w.size { Some(size) => m.len() == size, None => m.is_dir() });
+            let result = if let Err(e) = &safe { Err(format!("The drive did not confirm the copy, so the original was kept. {}", e)) }
+                else if !there { Err("The copy was changed or removed during the move, so the original was kept.".to_string()) }
+                else if !intact { Err(KEPT.to_string()) }
+                else { delete(&w.seen) };
+            let step = match &result {
+                Ok(()) => Some(Step::Moved { from: w.source.clone(), to: w.dest.clone(), mark: w.mark }),
+                Err(_) if there => Some(undo::appeared(&w.dest)),
+                Err(_) => None,
+            };
+            let mut p = job.lock();
+            if let Some(step) = step { p.steps.push(step); }
+            if let Err(message) = result {
+                if !w.child { p.completed = p.completed.saturating_sub(1); }
+                p.failures.push(Failure { source: w.source.clone(), dest: w.dest.clone(), message });
+            }
+        }
+    }
 }
 
 // Move without choices, for undo. Works across filesystems.
@@ -354,7 +454,7 @@ pub fn relocate(from: &Path, to: &Path, job: &Job) -> Result<(), String> {
     if code == 0 { return Ok(()); }
     if code != OTHER_DISK { return Err(reason(code)); }
     let stage = Stage::new(to.parent().ok_or("Invalid destination.".to_string())?)?;
-    let result = copy_tree(from, &stage.payload, true, job).map_err(|e| e.to_string()).and_then(|seen| {
+    let result = copy_tree(from, &stage.payload, Safety::Now, job).map_err(|e| e.to_string()).and_then(|seen| {
         let code = rename(&stage.payload, to);
         if code == 0 { Ok(seen) } else { Err(reason(code)) }
     });
@@ -398,7 +498,7 @@ fn decide(source: &Path, dest: &Path, late: bool, job: &Job) -> Result<Choice, S
 }
 
 // Returns the destination that now holds the item, or None when skipped.
-pub fn place(item: &Item, wanted: &Path, moving: bool, job: &Job) -> Result<Option<PathBuf>, String> {
+pub fn place(item: &Item, wanted: &Path, moving: bool, batch: &mut Batch, job: &Job) -> Result<Option<PathBuf>, String> {
     hold(job)?;
     let source = &item.path;
     let remote = network::remote(source);
@@ -421,21 +521,31 @@ pub fn place(item: &Item, wanted: &Path, moving: bool, job: &Job) -> Result<Opti
         match settle(item, &mut dest, &mut replace, false, job)? {
             Settled::Go => {}
             Settled::Skip => { skipped(item, job); return Ok(None); }
-            Settled::Merge => { merge(item, &dest, moving, job)?; return Ok(Some(dest)); }
+            Settled::Merge => { merge(item, &dest, moving, batch, job)?; return Ok(Some(dest)); }
         }
     }
     let mut stage = None;
     let mut seen = Vec::new();
+    // An item is replaced only by a copy that is already safe.
+    let mut later = moving && !remote && !replace && batch.takes(item, &base, job);
     loop {
         // Publish the staged copy, or the source itself for a simple move.
         if stage.is_none() && !moving || remote && stage.is_none() {
-            let (made, list) = prepare(item, &base, remote, moving, job)?;
+            let (made, list) = prepare(item, &base, remote, if !moving { Safety::None } else if later { Safety::Later } else { Safety::Now }, job)?;
             stage = Some(made);
             seen = list;
         }
         let ready = match &stage { Some(s) => s.payload.clone(), None => source.clone() };
         if let Err(e) = hold(job) { if let Some(s) = &stage { s.clear(); } return Err(e); }
         let mut stashed = None;
+        if replace {
+            // What is replaced may itself wait in the batch.
+            batch.settle(job);
+            if later && stage.is_some() {
+                if let Err(e) = batch.secure(job) { if let Some(s) = &stage { s.clear(); } return Err(e); }
+            }
+            later = false;
+        }
         if replace && fs::symlink_metadata(&dest).is_ok() {
             match trash::stash(&dest) {
                 Ok(payload) => stashed = Some(payload),
@@ -458,7 +568,7 @@ pub fn place(item: &Item, wanted: &Path, moving: bool, job: &Job) -> Result<Opti
             }
         }
         if code == OTHER_DISK && stage.is_none() {
-            let (made, list) = prepare(item, &base, remote, moving, job)?;
+            let (made, list) = prepare(item, &base, remote, if !moving { Safety::None } else if later { Safety::Later } else { Safety::Now }, job)?;
             stage = Some(made);
             seen = list;
             continue;
@@ -481,6 +591,10 @@ pub fn place(item: &Item, wanted: &Path, moving: bool, job: &Job) -> Result<Opti
         job.lock().steps.push(step);
         return Ok(Some(dest));
     }
+    if stage.is_some() && later {
+        batch.add(source, &dest, seen, job);
+        return Ok(Some(dest));
+    }
     if stage.is_some() {
         if let Err(e) = remove_source(&seen) {
             let step = undo::appeared(&dest);
@@ -495,11 +609,11 @@ pub fn place(item: &Item, wanted: &Path, moving: bool, job: &Job) -> Result<Opti
     Ok(Some(dest))
 }
 
-fn prepare(item: &Item, base: &Path, remote: bool, durable: bool, job: &Job) -> Result<(Stage, Vec<Seen>), String> {
+fn prepare(item: &Item, base: &Path, remote: bool, safety: Safety, job: &Job) -> Result<(Stage, Vec<Seen>), String> {
     let stage = Stage::new(base)?;
     let before = job.lock().bytes;
     let result = if remote { network::download(item, &stage.payload, job).map(|_| Vec::new()) }
-        else { copy_tree(&item.path, &stage.payload, durable, job).map_err(|e| e.to_string()) };
+        else { copy_tree(&item.path, &stage.payload, safety, job).map_err(|e| e.to_string()) };
     match result {
         Ok(seen) => Ok((stage, seen)),
         Err(e) => {
@@ -548,26 +662,40 @@ fn skipped(item: &Item, job: &Job) {
     if !item.dir { p.expected = p.expected.saturating_sub(item.size).max(p.bytes); }
 }
 
-fn merge(item: &Item, dest: &Path, moving: bool, job: &Job) -> Result<(), String> {
-    let mut children = Vec::new();
-    for entry in fs::read_dir(&item.path).map_err(|e| e.to_string())? {
-        children.push(disk::inspect(entry.map_err(|e| e.to_string())?.path()));
-    }
-    disk::sort(&mut children, 0, false);
-    for child in &children {
-        let Some(name) = child.path.file_name() else { continue; };
-        let target = dest.join(name);
-        if let Err(message) = place(child, &target, moving, job) {
-            let mut p = job.lock();
-            if p.cancel { return Err(CANCELLED.to_string()); }
-            p.failures.push(Failure { source: child.path.clone(), dest: target, message });
-        }
-    }
+fn merge(item: &Item, dest: &Path, moving: bool, batch: &mut Batch, job: &Job) -> Result<(), String> {
+    batch.settle(job);
+    let before = batch.on;
+    batch.depth += 1;
+    let result = merge_children(item, dest, moving, batch, job);
+    // Before the folder that held the originals is removed.
+    batch.settle(job);
+    batch.depth -= 1;
+    batch.on = before;
+    result?;
     if moving {
         let mode = fs::symlink_metadata(&item.path).map(|m| m.mode() & 0o777).unwrap_or(0o755);
         // Skipped and failed children keep their folder.
         if fs::remove_dir(&item.path).is_ok() {
             job.lock().steps.push(Step::RemovedFolder { path: item.path.clone(), mode });
+        }
+    }
+    Ok(())
+}
+
+fn merge_children(item: &Item, dest: &Path, moving: bool, batch: &mut Batch, job: &Job) -> Result<(), String> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(&item.path).map_err(|e| e.to_string())? {
+        children.push(disk::inspect(entry.map_err(|e| e.to_string())?.path()));
+    }
+    disk::sort(&mut children, 0, false);
+    if children.len() > FEW { batch.on = true; }
+    for child in &children {
+        let Some(name) = child.path.file_name() else { continue; };
+        let target = dest.join(name);
+        if let Err(message) = place(child, &target, moving, batch, job) {
+            let mut p = job.lock();
+            if p.cancel { return Err(CANCELLED.to_string()); }
+            p.failures.push(Failure { source: child.path.clone(), dest: target, message });
         }
     }
     Ok(())

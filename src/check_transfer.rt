@@ -135,6 +135,86 @@ fn main() {
         fs::remove_dir_all(&there).unwrap();
         if tree.exists() { fs::remove_dir_all(&tree).unwrap(); }
     }
+    // Many items moved together. A question holds the job while the first ones
+    // wait, so their originals must all still be there.
+    let crowd = home.join("many");
+    let there = disk.join("many");
+    let fill = || {
+        for i in 0..300usize { put(&crowd.join(format!("{:03}.txt", i)), &format!("{}", i).repeat(i)); }
+        put(&crowd.join("sub/inside"), "inside");
+        fs::hard_link(crowd.join("000.txt"), crowd.join("001 twin")).unwrap();
+        fs::create_dir(&there).unwrap();
+        put(&there.join("050.txt"), "older");
+    };
+    let all = || -> Vec<PathBuf> {
+        let mut list: Vec<PathBuf> = read(&crowd, true).unwrap().iter().map(|i| i.path.clone()).collect();
+        list.sort();
+        list
+    };
+    let held = |job: &Job| { for _ in 0..5000 { if job.lock().conflict.is_some() { return; } nap(); } panic!("No question"); };
+    let clear = || { fs::remove_dir_all(&there).unwrap(); let _ = fs::remove_dir_all(&crowd); };
+    fill();
+    let list = all();
+    let refs: Vec<&Path> = list.iter().map(|p| p.as_path()).collect();
+    let job = begin(&refs, &there, Operation::Move, false);
+    held(&job);
+    assert!(all() == list && there.join("049.txt").exists() && steps(&job).is_empty());
+    answer(&job, Choice::Replace, false);
+    good(&job);
+    assert!(read(&crowd, true).unwrap().is_empty() && job.lock().completed == list.len());
+    for i in 0..300usize { assert!(text_of(&there.join(format!("{:03}.txt", i))) == format!("{}", i).repeat(i)); }
+    assert!(text_of(&there.join("sub/inside")) == "inside");
+    clean_folder(&there);
+    let redo = back(steps(&job));
+    assert!(text_of(&there.join("050.txt")) == "older" && read(&there, true).unwrap().len() == 1 && all() == list);
+    back(redo);
+    assert!(read(&crowd, true).unwrap().is_empty() && text_of(&there.join("050.txt")) == "50".repeat(50));
+    clear();
+    // An original that changes and a copy that disappears meanwhile.
+    fill();
+    let job = begin(&refs, &there, Operation::Move, false);
+    held(&job);
+    put(&crowd.join("010.txt"), "edited");
+    fs::remove_file(there.join("011.txt")).unwrap();
+    answer(&job, Choice::Skip, false);
+    finish(&job);
+    { let p = job.lock(); assert!(p.failures.len() == 2 && p.completed == list.len() - 2 && p.skipped == 1, "{:?}", p.errors); }
+    assert!(text_of(&crowd.join("010.txt")) == "edited" && text_of(&crowd.join("011.txt")) == "11".repeat(11));
+    assert!(read(&crowd, true).unwrap().len() == 3 && text_of(&there.join("050.txt")) == "older");
+    clear();
+    // Cancelling completes what was copied and leaves the rest alone.
+    fill();
+    let job = begin(&refs, &there, Operation::Move, false);
+    held(&job);
+    job.lock().cancel = true;
+    finish(&job);
+    for i in 0..300usize {
+        let name = format!("{:03}.txt", i);
+        assert!(crowd.join(&name).exists() == (i >= 50) && there.join(&name).exists() == (i <= 50));
+    }
+    assert!(text_of(&there.join("050.txt")) == "older");
+    clean_folder(&there);
+    back(steps(&job));
+    assert!(all() == list);
+    clear();
+    // A folder merged into another, and an item chosen with its own folder.
+    fill();
+    let job = begin(&[&crowd], &disk, Operation::Move, false);
+    assert!(answer(&job, Choice::Merge, false) == Clash::Folders);
+    answer(&job, Choice::KeepBoth, false);
+    good(&job);
+    assert!(!crowd.exists() && there.join("050 (copy).txt").exists() && job.lock().completed == 1);
+    back(steps(&job));
+    assert!(all() == list && read(&there, true).unwrap().len() == 1);
+    fs::remove_file(there.join("050.txt")).unwrap();
+    let mut nested = vec![crowd.join("sub/inside")];
+    nested.extend(list.iter().cloned());
+    let refs: Vec<&Path> = nested.iter().map(|p| p.as_path()).collect();
+    let job = begin(&refs, &there, Operation::Move, false);
+    good(&job);
+    assert!(read(&crowd, true).unwrap().is_empty() && text_of(&there.join("inside")) == "inside" && there.join("sub").is_dir());
+    clear();
+    println!("Moving many items together passed");
     // One unreadable file among many keeps the whole original.
     let tree = home.join("locked");
     fs::create_dir(&tree).unwrap();
